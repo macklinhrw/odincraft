@@ -625,8 +625,8 @@ outside :: proc(planes: [4][3]f32, lo, hi: [3]f32, reach := [4]f32{}) -> bool {
 	return false
 }
 
-// Draw one frame. With `shot` set, also write the frame to that PNG file.
-render :: proc(g: ^Gpu, w: ^World, v: View, shot := "") {
+// A shot and a movie both read the resolved scene before presentation.
+render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	islands_upload(g, w.flood)
 	cmd := sdl.AcquireGPUCommandBuffer(g.dev)
 	swap: ^sdl.GPUTexture
@@ -967,7 +967,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "") {
 		sdl.EndGPURenderPass(pass)
 	}
 
-	if shot == "" && g.unseen {
+	if shot == "" && video == nil && g.unseen {
 		// As on a 120 Hz display. Two frames are in flight, as SDL keeps them, so the frame before this
 		// one must be drawn before the next is begun, and the GPU draws this one while the next is made.
 		// A frame goes up at the first refresh after that, and the refreshes come every 1/120 s whether
@@ -987,11 +987,17 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "") {
 		g.waited += f64(now - wait_from)/f64(sdl.GetPerformanceFrequency())
 		return
 	}
-	if shot == "" {
+	if shot == "" && video == nil {
 		_ = sdl.SubmitGPUCommandBuffer(cmd)
 		return
 	}
-	staging := sdl.CreateGPUTransferBuffer(g.dev, {usage = .DOWNLOAD, size = sw*sh*4})
+	staging: ^sdl.GPUTransferBuffer
+	if video != nil {
+		if sw != video.width || sh != video.height do panic("video size changed while recording")
+		staging = video.staging
+	} else {
+		staging = sdl.CreateGPUTransferBuffer(g.dev, {usage = .DOWNLOAD, size = sw*sh*4})
+	}
 	copy_pass := sdl.BeginGPUCopyPass(cmd)
 	sdl.DownloadFromGPUTexture(copy_pass, {texture = g.scene, w = sw, h = sh, d = 1}, {transfer_buffer = staging})
 	sdl.EndGPUCopyPass(copy_pass)
@@ -999,9 +1005,16 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "") {
 	_ = sdl.WaitForGPUFences(g.dev, true, &fence, 1)
 	sdl.ReleaseGPUFence(g.dev, fence)
 	pixels := (cast([^]u8)sdl.MapGPUTransferBuffer(g.dev, staging, false))[:sw*sh*4]
-	write_png(shot, pixels, int(sw), int(sh), g.format == .B8G8R8A8_UNORM)
+	if video != nil {
+		if _, err := os.write(video.input, pixels); err != nil {
+			fmt.eprintln("writing video to FFmpeg:", err)
+			os.exit(1)
+		}
+	} else {
+		write_png(shot, pixels, int(sw), int(sh), g.format == .B8G8R8A8_UNORM)
+	}
 	sdl.UnmapGPUTransferBuffer(g.dev, staging)
-	sdl.ReleaseGPUTransferBuffer(g.dev, staging)
+	if video == nil do sdl.ReleaseGPUTransferBuffer(g.dev, staging)
 }
 
 // Write four-byte pixels as an RGB PNG. The image data is stored without compression,

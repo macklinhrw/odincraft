@@ -23,6 +23,20 @@ Floating-point differences can change the plate history. Seed 7 on x86-64 glibc 
 
 On the i7-7700K used for those checks, `./build.sh native` builds with `-microarch:native` in `build/native/`. Run `build/native/odincraft --seed=7 --why=3196,-923` to check for the 11-island start and the abandoned bed. This depends on the CPU and compiler. The default build and tests keep using the default Odin target and their own cache.
 
+## Recording video
+
+Install FFmpeg with the libx264 encoder on your path. Build the game as usual, then give it a new output filename. These examples orbit the ground and fly over the trees.
+
+```sh
+mkdir -p out
+build/odincraft --video=out/orbit.mp4 --over=534,-2003 --seed=1 --span=96 --tilt=65 --turn=12 --sweep=20 --day=180 --after=4 --bare
+build/odincraft --video=out/dawn.mp4 --duration=8 --above=1300,90,-190 --look=86,-12 --hour=6.6 --speed=14 --sweep=16 --size=1920x1080
+```
+
+The game waits for the view to load, then streams the frames to FFmpeg without opening a window or saving temporary images. The result is silent H.264 in MP4. The duration defaults to six seconds. The camera starts still unless you set a forward speed in metres per second or a sweep in degrees. Positive angles turn right. From above, the view orbits its focus. In first person, the camera flies at a fixed altitude and turns about the eye.
+
+Use `--after` for seconds of simulation warm-up at the selected pace before the camera moves. Use `--pace=0` to move through a frozen scene. The game advances at 30 frames per second of video, or 60 at 4×. The time it takes to encode a frame does not affect the clock. Use `--bench` separately for timings.
+
 ## Offline tools
 
 The two scripts below are optional for building and playing.
