@@ -21,6 +21,7 @@ struct Frame {
     float4 cut;         // x: the level above which nothing is drawn, from the eye (far above everything for none); y: 1 where leaves are not drawn
     float4 mark;        // xyz: the low corner of the marked box of blocks, from the eye; w: 1 when there is one
     float4 mark_size;   // xyz: its size in blocks
+    float4 sunlight, skylight, bounce;   // daylight_colours, render.odin
 };
 
 struct Draw { float4 origin; };   // xyz: chunk origin, w: cell size in metres
@@ -59,14 +60,11 @@ static float vnoise(float2 p) {
 
 static float daylight(float3 sun) { return smoothstep(-0.12, 0.2, sun.y); }
 
-static float3 sun_light(float3 sun) {
-    float3 c = mix(float3(1.0, 0.42, 0.18), float3(1.0, 0.95, 0.88), smoothstep(0.0, 0.4, sun.y));
-    return c * 1.7 * smoothstep(-0.04, 0.12, sun.y);
-}
-
 // Sky radiance in direction d. Directions below the horizon return the horizon, which is
 // also what distant terrain fades into. Under cloud it greys.
-static float3 sky_color(float3 d, float3 sun, float cover) {
+static float3 sky_color(float3 d, constant Frame &f) {
+    float3 sun = f.sun.xyz;
+    float cover = f.weather.x;
     float day = daylight(sun);
     float3 zenith = mix(float3(0.004, 0.006, 0.016), float3(0.09, 0.24, 0.60), day);
     float3 warm = mix(float3(0.85, 0.42, 0.22), float3(0.44, 0.60, 0.84), smoothstep(-0.02, 0.38, sun.y));
@@ -74,15 +72,15 @@ static float3 sky_color(float3 d, float3 sun, float cover) {
     float up = saturate(d.y);
     float3 c = mix(horizon, zenith, 1.0 - pow(1.0 - up, 4.0));
     float toward = saturate(dot(normalize(float3(d.x, up, d.z)), sun));
-    c += sun_light(sun) * (0.05 * pow(toward, 6.0) + 0.25 * pow(toward, 96.0));
+    // A clear low sun warms the horizon more on its own side of the sky.
+    float dusk = (1.0 - smoothstep(0.0, 0.38, sun.y)) * day * (1.0 - cover);
+    c = mix(c, float3(0.23, 0.28, 0.49), dusk * (1.0 - toward) * (1.0 - up));
+    c += f.sunlight.xyz * (0.05 * pow(toward, 6.0) + 0.25 * pow(toward, 96.0));
     return mix(c, dot(c, float3(0.3, 0.5, 0.2)) * float3(1.0, 1.03, 1.08), 0.6 * cover);
 }
 
-static float3 sky_ambient(float3 N, float3 sun, float cover) {
-    float day = daylight(sun);
-    float3 sky = mix(float3(0.008, 0.011, 0.024), mix(float3(0.44, 0.55, 0.76), float3(0.62, 0.64, 0.68), cover), day);
-    float3 ground = mix(float3(0.003, 0.004, 0.006), float3(0.27, 0.25, 0.20), day);
-    return mix(ground, sky, N.y * 0.5 + 0.5);
+static float3 sky_ambient(float3 N, constant Frame &f) {
+    return mix(f.bounce.xyz, f.skylight.xyz, N.y * 0.5 + 0.5);
 }
 
 // Haze that thins with altitude, integrated along the view ray: how much of the sky's colour
@@ -158,7 +156,7 @@ static float4 clouds(float3 rd, float far, int steps, float start, constant Fram
     float2 span = cloud_span(rd, f);
     float lo = f.weather.y - f.cam.y, t0 = span.x, t1 = min(span.y, far);
     if (t1 <= t0) return float4(0, 0, 0, 1);
-    float3 lit = sun_light(f.sun.xyz), sky = sky_ambient(float3(0, 1, 0), f.sun.xyz, f.weather.x);
+    float3 lit = f.sunlight.xyz, sky = f.skylight.xyz;
     float dt = (t1 - t0) / float(steps), trans = 1.0, first = -1.0, t = t0 + dt * start;
     float bend = dot(rd.xz, rd.xz) / (2.0 * EARTH);   // the layer is round (cloud_span)
     float3 col = float3(0.0);
@@ -171,7 +169,7 @@ static float4 clouds(float3 rd, float far, int steps, float start, constant Fram
         trans *= 1.0 - a;
         if (first < 0.0) first = t;
     }
-    if (first > 0.0) col = mix(col, sky_color(float3(rd.x, max(rd.y, 0.0), rd.z), f.sun.xyz, f.weather.x) * (1.0 - trans), haze(rd * first, f));
+    if (first > 0.0) col = mix(col, sky_color(float3(rd.x, max(rd.y, 0.0), rd.z), f) * (1.0 - trans), haze(rd * first, f));
     return float4(col, trans);
 }
 
@@ -189,7 +187,7 @@ static float4 clouds_seen(float2 pixel, constant Frame &f, texture2d<float> seen
 static float3 apply_fog(float3 col, float3 rel, float2 pixel, constant Frame &f, texture2d<float> lifted, sampler smp, texture2d<float> seen) {
     float dist = length(rel);
     float3 rd = rel / max(dist, 1e-4);
-    col = mix(col, sky_color(float3(rd.x, max(rd.y, 0.0), rd.z), f.sun.xyz, f.weather.x), haze(rel, f));
+    col = mix(col, sky_color(float3(rd.x, max(rd.y, 0.0), rd.z), f), haze(rel, f));
     if (f.focus.w > 0.5) return col;
     float2 span = cloud_span(rd, f);
     if (dist <= span.x || span.y <= span.x) return col;
@@ -280,7 +278,8 @@ vertex TerrainV vs_terrain(QuadIn q [[stage_in]], uint vid [[vertex_id]],
     o.position = drawn(o.rel, f);
     o.ao = c.ao;
     o.cell = d.origin.w;
-    o.info = (uint(q.b.z) & 255u) | uint(k.mark == 2u ? q.m.y : q.m.x) << 8u | k.mark << 24u;
+    uint lighting = d.origin.w == 1.0 ? (uint(q.b.z) >> 8u) & 31u : 0u;
+    o.info = (uint(q.b.z) & 255u) | uint(k.mark == 2u ? q.m.y : q.m.x) << 8u | k.mark << 24u | lighting << 27u;
     // Light a face partly by the slope of the hill it is cut from: half its own direction,
     // half the smooth ground's. Faces with no ground slope (trees) keep their own.
     float3 N = FACE_N[q.b.z & 7u];
@@ -307,20 +306,40 @@ vertex ShadowV vs_shadow(QuadIn q [[stage_in]], uint vid [[vertex_id]],
 
 fragment void fs_shadow() {}
 
-static float shadow_at(float3 rel, float3 N, constant Frame &f, depth2d_array<float> map, sampler smp) {
-    float dist = length(rel - f.focus.xyz);   // the maps are centred on the eye, or from above on the ground under the view's middle
-    uint c = dist < f.cascade_r.x * 0.9 ? 0u : dist < f.cascade_r.y * 0.9 ? 1u : dist < f.cascade_r.z * 0.9 ? 2u : 3u;
-    float r = f.cascade_r[c];
-    if (dist > r * 0.9) return 1.0;
-    float texel = 2.0 * r / SHADOW_RES;
+static float shadow_layer(float3 rel, float3 N, uint c, constant Frame &f, depth2d_array<float> map, sampler smp, bool water) {
+    float texel = 2.0 * f.cascade_r[c] / SHADOW_RES;
     float4 lp = f.shadow_vp[c] * float4(rel + N * texel * 1.5, 1.0);
     float2 uv = float2(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
-    float lit = 0.0;
-    for (int y = -1; y <= 1; y++)
-        for (int x = -1; x <= 1; x++)
-            lit += map.sample_compare(smp, uv + float2(x, y) / SHADOW_RES, c, lp.z - 0.0006);
-    lit /= 9.0;
-    return c == 3u ? mix(lit, 1.0, smoothstep(0.75, 0.9, dist / r)) : lit;
+    float z = lp.z - 0.0006;
+    if (water) return map.sample_compare(smp, uv, c, z);
+
+    // Nine bilinear depth comparisons give weights (1-t, 1, 1, t)
+    // along each axis. Combine adjacent pairs in the hardware filter.
+    float2 p = uv * SHADOW_RES - 0.5, t = fract(p);
+    float2 a = 2.0 - t, b = 1.0 + t;
+    float2 lo = (floor(p) - 0.5 + 1.0 / a) / SHADOW_RES;
+    float2 hi = (floor(p) + 1.5 + t / b) / SHADOW_RES;
+    float ll = map.sample_compare(smp, lo, c, z);
+    float hl = map.sample_compare(smp, float2(hi.x, lo.y), c, z);
+    float lh = map.sample_compare(smp, float2(lo.x, hi.y), c, z);
+    float hh = map.sample_compare(smp, hi, c, z);
+    return (a.y * (a.x * ll + b.x * hl) + b.y * (a.x * lh + b.x * hh)) / 9.0;
+}
+
+static float shadow_at(float3 rel, float3 N, constant Frame &f, depth2d_array<float> map, sampler smp, bool water) {
+    if (f.sun.y <= -0.04) return 0.0;
+    float dist = length(rel - f.focus.xyz);
+    uint c = dist < f.cascade_r.x * 0.9 ? 0u : dist < f.cascade_r.y * 0.9 ? 1u : dist < f.cascade_r.z * 0.9 ? 2u : 3u;
+    if (water && c >= 2u) return 1.0;   // far maps no longer resolve a river bank
+    float r = f.cascade_r[c];
+    if (dist > r * 0.9) return 1.0;
+    float lit = shadow_layer(rel, N, c, f, map, smp, water);
+    if (c == 3u || (water && c == 1u)) return mix(lit, 1.0, smoothstep(0.75, 0.9, dist / r));
+    if (dist > r * 0.84) {
+        float next = shadow_layer(rel, N, c + 1u, f, map, smp, water);
+        lit = mix(lit, next, smoothstep(0.84, 0.9, dist / r));
+    }
+    return lit;
 }
 
 // A box of blocks shown on the faces of the blocks inside it: tinted, and lined where they meet
@@ -336,6 +355,20 @@ static float3 outlined(float3 col, float3 rel, float3 N, float4 box, float3 size
     return mix(col, line, max(tint, 0.85 * edge));
 }
 
+// The cut opens a roof and bare mode removes the crowns. Fade their
+// diffuse shade before the near volume gives way to columns.
+static float open_sky(float sky, uint shelter, float3 rel, constant Frame &f) {
+    if (f.cut.x < 1e8) return 1.0;
+    if (shelter == 0u || f.cut.y > 0.5) return sky;
+    float near = 1.0 - smoothstep(128.0, 224.0, length(rel - f.focus.xyz));
+    return sky * (1.0 - 0.065 * float(shelter) * near);
+}
+
+// A top turns in its tile. Its anisotropic sample footprint turns with it.
+static float2 turn_tile(float2 v, uint quarter) {
+    return quarter == 1u ? float2(-v.y, v.x) : quarter == 2u ? -v : quarter == 3u ? float2(v.y, -v.x) : v;
+}
+
 fragment float4 fs_terrain(TerrainV in [[stage_in]], constant Frame &f [[buffer(0)]],
                            depth2d_array<float> shadow_map [[texture(0)]], sampler shadow_smp [[sampler(0)]],
                            texture2d_array<float> blocks [[texture(1)]], sampler block_smp [[sampler(1)]],
@@ -343,7 +376,8 @@ fragment float4 fs_terrain(TerrainV in [[stage_in]], constant Frame &f [[buffer(
                            bool outside [[front_facing]]) {
     uint face = in.info & 7u;
     uint mat = (in.info >> 8u) & 0xFFFFu;
-    uint made = in.info >> 24u;   // what the cut made of this face (cut_corner)
+    uint lighting = in.info >> 27u;
+    uint made = (in.info >> 24u) & 7u;   // what the cut made of this face (cut_corner)
     float3 N = FACE_N[face];
     float dist = length(in.rel);
     float3 world = in.rel + f.cam.xyz;
@@ -360,7 +394,9 @@ fragment float4 fs_terrain(TerrainV in [[stage_in]], constant Frame &f [[buffer(
     if (face == 2u || face == 3u) {
         float2 turned = fract(uv) - 0.5;
         uint quarter = uint(hash21(floor(world.xz - N.xz * 0.01) + 3.0) * 4.0);
-        uv = (quarter == 1u ? float2(-turned.y, turned.x) : quarter == 2u ? -turned : quarter == 3u ? float2(turned.y, -turned.x) : turned) + 0.5;
+        uv = turn_tile(turned, quarter) + 0.5;
+        dx = turn_tile(dx, quarter);
+        dy = turn_tile(dy, quarter);
     }
     float4 tile = blocks.sample(block_smp, uv, mat * 2u + (face == 2u || face == 3u ? 0u : 1u), gradient2d(dx, dy));
     float3 albedo = tile.rgb;
@@ -388,11 +424,24 @@ fragment float4 fs_terrain(TerrainV in [[stage_in]], constant Frame &f [[buffer(
     bool turned = dot(N, sun) <= 0.0;
     float3 probe = turned ? in.rel + in.soft * (1.5 * in.cell) : in.rel;
     float shade = cloud_shade(in.rel, f, lifted, smp);   // under a cloud the sky round the sun is dimmed too
-    float lit = ndl > 0.0 && outside ? shadow_at(probe, turned ? in.soft : N, f, shadow_map, shadow_smp) * shade : 0.0;   // only a leaf is seen from inside, and the inside of a crown is in its own shade
+    // A low sun seen through the outermost block of a crown. Probe
+    // beyond that block, so a second block can still shade the leaf.
+    bool through = (lighting & 1u) != 0u && turned && outside && dist < LEAF_FAR;
+    if (through) {
+        ndl = 0.26 * saturate(-dot(N, sun)) * (1.0 - smoothstep(32.0, LEAF_FAR, dist));
+        probe = in.rel + sun * 1.35;
+    }
+    float lit = ndl > 0.0 && outside ? shadow_at(probe, through ? sun : turned ? in.soft : N, f, shadow_map, shadow_smp, false) * shade : 0.0;   // only a leaf is seen from inside, and the inside of a crown is in its own shade
     float ao = mix(0.5, 1.0, in.ao);
     float sky = 1.0 - float((in.info >> 4u) & 15u) / 15.0;   // the share of the sky a face under a roof sees (mesh.odin); far off, of the sunlight too
-    if (f.cut.x < 1e8) sky = 1.0;   // the cut has taken the roof off, for the light as well
-    float3 col = albedo * (sun_light(sun) * ndl * lit * mix(1.0, ao, 0.45) * (in.cell > 1.0 ? sky : 1.0) + sky_ambient(in.soft, sun, f.weather.x) * ao * sky * mix(0.7, 1.0, shade));
+    sky = open_sky(sky, lighting >> 2u, in.rel, f);
+    float3 col = albedo * (f.sunlight.xyz * ndl * lit * mix(1.0, ao, 0.45) * (in.cell > 1.0 ? sky : 1.0) + sky_ambient(in.soft, f) * ao * sky * mix(0.7, 1.0, shade));
+
+    if ((lighting & 2u) != 0u && dist < 120.0) {
+        float damp = 1.0 - smoothstep(60.0, 120.0, dist);
+        float gloss = pow(saturate(dot(reflect(normalize(in.rel), N), sun)), 24.0);
+        col = col * (1.0 - 0.16 * damp) + f.sunlight.xyz * (0.12 * damp * gloss * lit * saturate(dot(N, sun)));
+    }
 
     // Light lost on the way down through water.
     float depth = f.cam.w - world.y;
@@ -466,20 +515,23 @@ fragment float4 fs_plant(PlantV in [[stage_in]], constant Frame &f [[buffer(0)]]
     uint upper = in.uv.y >= 1.0 ? 1u : 0u;
     float2 uv = float2(in.uv.x, 1.0 - (in.uv.y - float(upper)));
     float2 dx = dfdx(in.uv), dy = dfdy(in.uv);   // from the whole plant, so the seam between its pictures is not a jump
+    dx.y = -dx.y;
+    dy.y = -dy.y;
     float4 tex = pictures.sample(pic_smp, uv, in.layer + upper, gradient2d(dx, dy));
-    // The smaller copies average the cut-out away, so far plants would thin and vanish: keep their
-    // coverage, then turn the edge into a sharp one a pixel wide (after Ben Golus, 2017).
-    float lod = max(log2(max(length(dx), length(dy)) * 16.0), 0.0);
-    float a = tex.a * (1.0 + 0.25 * lod);
-    a = saturate((a - 0.5) / max(fwidth(a), 1e-4) + 0.5);
+    // Near by sharpen the edge to a pixel. When several texels fit in a
+    // pixel their mean alpha already measures coverage, even for a thin stem.
+    float footprint = max(length(dx), length(dy)) * 16.0;
+    float edge = saturate((tex.a - 0.5) / max(fwidth(tex.a), 1e-4) + 0.5);
+    float a = mix(edge, tex.a, smoothstep(1.0, 3.0, footprint));
 
     float3 sun = f.sun.xyz;
     float ndl = saturate(dot(in.soft, sun)) * mix(0.55, 1.15, abs(dot(in.facing, normalize(sun.xz + 1e-4))));   // a picture turned to the sun takes more of it, as a block's faces do
     float shade = cloud_shade(in.rel, f, lifted, smp);
-    float lit = ndl > 0.0 ? shadow_at(in.rel, in.soft, f, shadow_map, shadow_smp) * shade : 0.0;
+    float lit = ndl > 0.0 ? shadow_at(in.rel, in.soft, f, shadow_map, shadow_smp, false) * shade : 0.0;
     float ao = mix(0.5, 1.0, in.ao) * mix(0.6, 1.0, saturate(in.up / 0.6));   // darker toward the root, in the plant's own shade
     float sky = 1.0 - float((in.info >> 4u) & 15u) / 15.0;
-    float3 col = tex.rgb * (sun_light(sun) * ndl * lit * mix(1.0, ao, 0.45) + sky_ambient(in.soft, sun, f.weather.x) * ao * sky * mix(0.7, 1.0, shade));
+    sky = open_sky(sky, in.info >> 10u, in.rel, f);
+    float3 col = tex.rgb * (f.sunlight.xyz * ndl * lit * mix(1.0, ao, 0.45) + sky_ambient(in.soft, f) * ao * sky * mix(0.7, 1.0, shade));
     return finish(apply_fog(col, in.rel, in.position.xy, f, lifted, smp, seen), in.position.xy, a);
 }
 
@@ -532,8 +584,8 @@ fragment float4 fs_box(BoxV in [[stage_in]], constant Frame &f [[buffer(0)]],
     float3 sun = f.sun.xyz;
     float ndl = saturate(dot(N, sun));
     float shade = cloud_shade(in.rel, f, lifted, smp);
-    float lit = ndl > 0.0 ? shadow_at(in.rel, N, f, shadow_map, shadow_smp) * shade : 0.0;
-    float3 col = albedo * (sun_light(sun) * ndl * lit + sky_ambient(N, sun, f.weather.x) * mix(0.7, 1.0, shade));
+    float lit = ndl > 0.0 ? shadow_at(in.rel, N, f, shadow_map, shadow_smp, false) * shade : 0.0;
+    float3 col = albedo * (f.sunlight.xyz * ndl * lit + sky_ambient(N, f) * mix(0.7, 1.0, shade));
     col *= exp(-in.wet * float3(0.30, 0.11, 0.08));   // light lost on the way down through water
     return finish(apply_fog(col, in.rel, in.position.xy, f, lifted, smp, seen), in.position.xy, 1.0);
 }
@@ -557,8 +609,9 @@ fragment float4 fs_sky(ScreenV in [[stage_in]], constant Frame &f [[buffer(0)]],
                        texture2d<float> seen [[texture(0)]], sampler smp [[sampler(0)]]) {
     float2 ndc = float2(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
     float3 d = normalize(f.cam_f.xyz + f.cam_r.xyz * ndc.x + f.cam_u.xyz * ndc.y);
-    float3 col = sky_color(d, f.sun.xyz, f.weather.x);
-    col += sun_light(f.sun.xyz) * 6.0 * smoothstep(0.99955, 0.9998, dot(d, f.sun.xyz)) * step(0.0, d.y);
+    float3 col = sky_color(d, f);
+    col += f.sunlight.xyz * 6.0 * smoothstep(0.99955, 0.9998, dot(d, f.sun.xyz)) * step(0.0, d.y);
+    if (f.focus.w > 0.5) return finish(col, in.position.xy, 1.0);   // no cloud pass from above
     float4 c = clouds_seen(in.position.xy, f, seen, smp);
     return finish(col * c.w + c.rgb, in.position.xy, 1.0);
 }
@@ -658,7 +711,8 @@ static float2 ripples(float2 p) {
 
 fragment float4 fs_water(WaterV in [[stage_in]], constant Frame &f [[buffer(0)]],
                          texture2d<float> simulated [[texture(0)]], sampler unused [[sampler(0)]],
-                         texture2d<float> lifted [[texture(1)]], sampler smp [[sampler(1)]], texture2d<float> seen [[texture(2)]]) {
+                         texture2d<float> lifted [[texture(1)]], sampler smp [[sampler(1)]], texture2d<float> seen [[texture(2)]],
+                         depth2d_array<float> shadow_map [[texture(3)]], sampler shadow_smp [[sampler(3)]]) {
     float dist = length(in.rel);
     float3 rd = in.rel / dist;
     float2 w = in.rel.xz + f.cam.xz;
@@ -671,6 +725,12 @@ fragment float4 fs_water(WaterV in [[stage_in]], constant Frame &f [[buffer(0)]]
         int2 away = chunk - int2(floor((f.cam.xz + f.focus.xz) / 32.0));
         if (all(abs(away) < 16) && simulated.read(uint2(chunk & 31)).r > 0.5) discard_fragment();
     }
+
+    // Water receives the banks' shadows, but the sky it reflects stays
+    // bright. Only direct light on the surface, spray and foam is occluded.
+    float cloud = cloud_shade(in.rel, f, lifted, smp);
+    float direct = shadow_at(in.rel, float3(0, 1, 0), f, shadow_map, shadow_smp, true);
+    float shade = cloud * direct;
 
     // A sheet carries position across the lip, seconds since leaving it,
     // lip half-width and discharge per metre. Sample the instant a parcel
@@ -690,9 +750,8 @@ fragment float4 fs_water(WaterV in [[stage_in]], constant Frame &f [[buffer(0)]]
         float edge = 1.0 - smoothstep(0.76, 1.03, abs(in.flow.x) + 0.2 * (swell - 0.5));
         float air = smoothstep(-0.05, 0.57, age);
         float opacity = edge * mix(0.55, smoothstep(0.22 + 0.16 * broken, 0.69, body), air);
-        float3 sky = sky_ambient(float3(0, 1, 0), f.sun.xyz, f.weather.x);
-        float shade = cloud_shade(in.rel, f, lifted, smp);
-        float3 white = float3(0.71, 0.79, 0.83) * (sun_light(f.sun.xyz) * 0.23 * shade + mix(sky, float3(dot(sky, float3(0.333))), 0.6));
+        float3 sky = f.skylight.xyz;
+        float3 white = float3(0.71, 0.79, 0.83) * (f.sunlight.xyz * 0.23 * shade + mix(sky, float3(dot(sky, float3(0.333))), 0.6));
         float3 fresh = 0.13 * white + float3(0.018, 0.060, 0.059) * daylight(f.sun.xyz);
         float3 col = mix(fresh, white, saturate(air * 0.69 + (body - 0.24) * 0.55));
         return finish(apply_fog(col, in.rel, in.position.xy, f, lifted, smp, seen), in.position.xy, opacity);
@@ -727,26 +786,25 @@ fragment float4 fs_water(WaterV in [[stage_in]], constant Frame &f [[buffer(0)]]
     float fresnel = 0.02 + 0.98 * pow(1.0 - max(saturate(dot(-rd, N)), rough), 5.0);
     // A river is shallower and clearer than the sea, and thins to nothing at its edges.
     float3 body = mix(float3(0.010, 0.045, 0.060), float3(0.022, 0.070, 0.058), in.river.y);
-    float3 mirrored = sky_color(float3(r.x, max(abs(r.y), 2.0 * rough), r.z), sun, f.weather.x) * (1.0 - 0.35 * in.river.y);   // banks and trees dim a river's sky
+    float3 mirrored = sky_color(float3(r.x, max(abs(r.y), 2.0 * rough), r.z), f) * (1.0 - 0.35 * in.river.y);   // banks and trees dim a river's sky
     float above = (f.weather.y - f.cam.y - in.rel.y) / max(abs(r.y), 0.02);   // the cloud base over the reflected ray
-    if (above > 0.0) mirrored = mix(mirrored, sky_ambient(float3(0, 1, 0), sun, f.weather.x) * 0.9 + sun_light(sun) * 0.3,
+    if (above > 0.0) mirrored = mix(mirrored, f.skylight.xyz * 0.9 + f.sunlight.xyz * 0.3,
                                     0.7 * smoothstep(0.0, 200.0, cloud_top(in.rel.xz + r.xz * above, f, lifted, smp, 0.0)) * (1.0 - haze(r * above, f)));
     mirrored *= 1.0 - 0.9 * in.roof;   // under a roof it mirrors the dark rock
-    float shade = cloud_shade(in.rel, f, lifted, smp);
-    float3 col = mix(body * (0.15 + 0.85 * daylight(sun)) * (0.5 + 0.5 * shade) * (1.0 - 0.7 * in.roof), mirrored, fresnel);
-    col += sun_light(sun) * 2.5 * shade * pow(saturate(dot(r, sun)), 600.0) * (1.0 - in.roof);
+    float3 col = mix(body * (0.15 + 0.85 * daylight(sun)) * (0.5 + 0.5 * cloud * mix(1.0, direct, f.sunlight.x / 1.7)) * (1.0 - 0.7 * in.roof), mirrored, fresnel);
+    col += f.sunlight.xyz * 2.5 * shade * pow(saturate(dot(r, sun)), 600.0) * (1.0 - in.roof);
     float alpha = mix(mix(0.80, 0.62, in.river.y), 1.0, max(fresnel, smoothstep(8000.0, 16000.0, dist) * (1.0 - in.river.y)));   // nothing shows through the sea past 16 km, where the rings coarser than COARSE draw no sea floor
     alpha = mix(alpha, 0.96, in.river.y * smoothstep(1.5, 7.0, in.kind.z));   // deep fresh water is dark: a lake hides its bed, a stream shows it
     alpha *= 1.0 - 0.8 * in.river.y * smoothstep(0.35, 0.85, abs(in.river.x));
     alpha *= 0.25 + 0.75 * smoothstep(0.0, 0.35, in.kind.z);
 
     float3 geometric = normalize(cross(dfdx(in.rel), dfdy(in.rel)));
-    float3 whitish = float3(0.55, 0.62, 0.68) * (sun_light(sun) * 0.3 * shade + sky_ambient(float3(0, 1, 0), sun, f.weather.x));
+    float3 whitish = float3(0.55, 0.62, 0.68) * (f.sunlight.xyz * 0.3 * shade + f.skylight.xyz);
     // Foam carried away from the impact.
     if (in.kind.y > 1.5) {
         float a = smoothstep(0.2, 0.5, carried - 0.6 + 0.8 * (in.kind.y - 2.0)) * (in.kind.y - 2.0);
-        float3 sky = sky_ambient(float3(0, 1, 0), sun, f.weather.x);   // broken water is white: it takes the sky's light, not its colour
-        float3 white = float3(0.86, 0.89, 0.91) * (sun_light(sun) * 0.35 * shade + mix(sky, float3(dot(sky, float3(0.333))), 0.6));
+        float3 sky = f.skylight.xyz;   // broken water is white: it takes the sky's light, not its colour
+        float3 white = float3(0.86, 0.89, 0.91) * (f.sunlight.xyz * 0.35 * shade + mix(sky, float3(dot(sky, float3(0.333))), 0.6));
         return finish(apply_fog(white * (0.75 + 0.35 * carried), in.rel, in.position.xy, f, lifted, smp, seen), in.position.xy, 0.92 * a);
     }
 

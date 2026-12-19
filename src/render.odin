@@ -21,6 +21,7 @@ SHADERS    :: #load("shaders.metal", string)
 BLOCKS     :: #load("../assets/blocks.png")   // the faces of every block, drawn by tools/blocks.py: a row for each material, its top then its side
 PLANTS     :: #load("../assets/plants.png")   // the ground plants' pictures, by tools/blocks.py: a row for each, its lower picture then any upper one
 TILE       :: 16
+TILE_LEVELS :: 5     // 16, 8, 4, 2, 1. SDL clamps sampling to level zero unless max_lod is set.
 SHADOW_RES :: 2048
 LEAF_FAR   :: 72     // metres within which leaves are seen through
 EARTH      :: 7.4e6  // metres: the world is drawn round (drawn, shaders.metal), on the Earth's radius lengthened for refraction
@@ -40,6 +41,42 @@ DARK       :: 150    // metres under the sea past which the ground is drawn blac
 CASCADE_RADIUS    :: [4]f32{64, 256, 1024, 4096}
 CASCADE_MIN_LEVEL :: [4]i32{0, 0, 1, 3}
 CASCADE_INTERVAL  :: [4]int{1, 2, 2, 4}
+
+// Casters are culled against the view as well as the sun. Even a turn in
+// place or a resize can expose ground missing from the previous map.
+Shadow_View :: struct {
+	eye, focus: [3]f64,
+	sun:        [3]f32,
+	yaw, pitch, tan_x, tan_y: f32,
+	level:      f64,
+	bare:       bool,
+	meshes, volume: int,
+}
+
+Shadow_Cache :: struct {
+	view: Shadow_View,
+	current: [4]bool,
+	day: bool,
+}
+
+// A moving view keeps the staggered schedule. After motion stops, each
+// layer gets its last turn. At first light every layer needs valid depth.
+shadow_updates :: proc(cache: ^Shadow_Cache, view: Shadow_View, frame: int) -> (draw: [4]bool) {
+	if view.sun.y <= -0.04 {   // daylight_colours and shadow_at
+		cache^ = {}
+		return
+	}
+	if view != cache.view {
+		cache.view = view
+		cache.current = {}
+	}
+	for interval, i in CASCADE_INTERVAL {
+		draw[i] = !cache.day || !cache.current[i] && frame % interval == i % interval
+		cache.current[i] ||= draw[i]
+	}
+	cache.day = true
+	return
+}
 
 Gpu :: struct {
 	dev:            ^sdl.GPUDevice,
@@ -72,6 +109,8 @@ Gpu :: struct {
 	plants_drawn:   int,
 	water_drawn:    int,   // quads of the simulated water
 	frame:          int,
+	shadows:        Shadow_Cache,
+	shadow_layers, shadow_quads: int,   // work submitted this frame
 	cascade_vp:     [4]matrix[4, 4]f32,   // each shadow map's view as it was last drawn
 	cascade_eye:    [4][3]f64,            // and the eye it was drawn round
 	waited:         f64,   // seconds the last frame spent waiting for the display
@@ -106,6 +145,7 @@ Frame :: struct {
 	view_proj: matrix[4, 4]f32,
 	shadow_vp: [4]matrix[4, 4]f32,
 	cascade_r, sun, cam, target, cam_r, cam_u, cam_f, screen, cloud, weather, focus, cut, mark, mark_size: [4]f32,
+	sunlight, skylight, bounce: [4]f32,
 	}
 
 	// Mirrors `ShadowU` in shaders.metal.
@@ -317,7 +357,7 @@ atlas_layers :: proc(g: ^Gpu, file: []u8, rows: int, wrong: string) -> (tex: ^sd
 	layers := u32(2*rows)
 	tex = sdl.CreateGPUTexture(g.dev, {
 		type = .D2_ARRAY, format = .R8G8B8A8_UNORM_SRGB, usage = {.SAMPLER, .COLOR_TARGET},
-		width = TILE, height = TILE, layer_count_or_depth = layers, num_levels = 5,
+		width = TILE, height = TILE, layer_count_or_depth = layers, num_levels = TILE_LEVELS,
 	})
 	staging := sdl.CreateGPUTransferBuffer(g.dev, {usage = .UPLOAD, size = layers*TILE*TILE*4})
 	mapped := (cast([^]u8)sdl.MapGPUTransferBuffer(g.dev, staging, false))[:layers*TILE*TILE*4]
@@ -364,12 +404,12 @@ gpu_init :: proc(g: ^Gpu, window: ^sdl.Window) {
 	g.blocks = atlas_layers(g, BLOCKS, len(Mat), "assets/blocks.png does not have a row of two tiles for each material")
 	g.plant_pics = atlas_layers(g, PLANTS, len(Plant_Kind), "assets/plants.png does not have a row of two pictures for each ground plant")
 	g.block_sampler = sdl.CreateGPUSampler(g.dev, {
-		min_filter = .LINEAR, mag_filter = .NEAREST, mipmap_mode = .LINEAR,
+		min_filter = .LINEAR, mag_filter = .NEAREST, mipmap_mode = .LINEAR, max_lod = TILE_LEVELS - 1,
 		address_mode_u = .REPEAT, address_mode_v = .REPEAT, address_mode_w = .REPEAT,
 		max_anisotropy = 4, enable_anisotropy = true,
 	})
 	g.plant_sampler = sdl.CreateGPUSampler(g.dev, {
-		min_filter = .LINEAR, mag_filter = .NEAREST, mipmap_mode = .LINEAR,
+		min_filter = .LINEAR, mag_filter = .NEAREST, mipmap_mode = .LINEAR, max_lod = TILE_LEVELS - 1,
 		address_mode_u = .CLAMP_TO_EDGE, address_mode_v = .CLAMP_TO_EDGE, address_mode_w = .CLAMP_TO_EDGE,
 		max_anisotropy = 4, enable_anisotropy = true,
 	})
@@ -402,19 +442,19 @@ gpu_init :: proc(g: ^Gpu, window: ^sdl.Window) {
 	})
 	g.sky = make_pipeline(g, {vs = "vs_screen", fs = "fs_sky", fs_uniforms = 1, fs_samplers = 1, color = g.format, samples = ._4, depth = true, compare = .GREATER_OR_EQUAL})   // drawn where the terrain left the depth cleared
 	g.water = make_pipeline(g, {
-		vs = "vs_water", fs = "fs_water", vs_uniforms = 1, fs_uniforms = 1, fs_samplers = 3,
+		vs = "vs_water", fs = "fs_water", vs_uniforms = 1, fs_uniforms = 1, fs_samplers = 4,
 		color = g.format, samples = ._4, depth = true, compare = .GREATER, blend = true,
 	})
 	// Simulated water writes depth, so a sheet of falling water is not seen through the pool in front of it.
 	g.pool = make_pipeline(g, {
-		vs = "vs_pool", fs = "fs_water", vs_uniforms = 2, fs_uniforms = 1, fs_samplers = 3, pool = true,
+		vs = "vs_pool", fs = "fs_water", vs_uniforms = 2, fs_uniforms = 1, fs_samplers = 4, pool = true,
 		color = g.format, samples = ._4, depth = true, depth_write = true, compare = .GREATER, blend = true,
 	})
 	g.present = make_pipeline(g, {vs = "vs_screen", fs = "fs_present", fs_uniforms = 1, fs_samplers = 1, color = g.format})
 	g.cloud_pipe = make_pipeline(g, {vs = "vs_screen", fs = "fs_clouds", fs_uniforms = 1, fs_samplers = 1, color = .R16G16B16A16_FLOAT})
 	// River water writes depth, so where two reaches meet the water is drawn once.
 	g.river = make_pipeline(g, {
-		vs = "vs_river", fs = "fs_water", vs_uniforms = 2, fs_uniforms = 1, fs_samplers = 3, ribbon = true,
+		vs = "vs_river", fs = "fs_water", vs_uniforms = 2, fs_uniforms = 1, fs_samplers = 4, ribbon = true,
 		color = g.format, samples = ._4, depth = true, depth_write = true, compare = .GREATER, blend = true,
 	})
 }
@@ -473,6 +513,24 @@ sun_dir :: proc(hour, day: f32) -> [3]f32 {
 	dec := math.to_radians(f32(23.44))*math.sin(2*math.PI*(day - 80)/365)
 	h, lat := (hour - 12)*math.PI/12, math.to_radians(f32(region.latitude))
 	return {-math.cos(dec)*math.sin(h), math.sin(dec)*math.sin(lat) + math.cos(dec)*math.cos(lat)*math.cos(h), math.cos(dec)*math.sin(lat)*math.cos(h) - math.sin(dec)*math.cos(lat)}
+}
+
+// Three colours shared by the terrain, clouds, water and creatures. At
+// low sun the open sky stays cool while the light off the ground warms.
+// A thick deck scatters direct light even from above where clouds are hidden.
+daylight_colours :: proc(f: ^Frame) {
+	y, cover := f.sun.y, f.weather.x
+	day := smoothstep(-0.12, 0.2, y)
+	high := smoothstep(0, 0.4, y)
+	overcast := smoothstep(0.65, 1, cover)
+	lerp :: proc(a, b: [3]f32, t: f32) -> [3]f32 { return a + (b - a)*t }
+	direct := lerp({1, 0.42, 0.18}, {1, 0.95, 0.88}, high)
+	f.sunlight.xyz = direct*(1.7*smoothstep(-0.04, 0.12, y)*(1 - 0.62*overcast))
+	sky := lerp({0.20, 0.29, 0.51}, {0.41, 0.53, 0.75}, high)
+	sky = lerp(sky, [3]f32{0.62, 0.65, 0.70}*(0.62 + 0.38*high), cover)
+	ground := lerp({0.22, 0.105, 0.055}, {0.25, 0.22, 0.17}, high)
+	f.skylight.xyz = lerp({0.008, 0.011, 0.024}, sky, day)
+	f.bounce.xyz = lerp({0.003, 0.004, 0.006}, lerp(ground, sky*0.38, cover), day)
 }
 
 // Draw each part of a chunk facing the ways its bits in `faces` say (+X to -Z; none leaves the part
@@ -614,6 +672,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "") {
 	near := island_near(v.eye.x, v.eye.z)
 	f.cloud = {f32(math.mod(v.eye.x + math.sin(from)*drift, 65536)), f32(math.mod(v.eye.z - math.cos(from)*drift, 65536)), f32(v.eye.x - f64(near.region.origin.x) + near.region.size/2), f32(v.eye.z - f64(near.region.origin.y) + near.region.size/2)}
 	f.weather = {cover, base, SKY.deck, f32(near.region.size)}
+	daylight_colours(&f)
 	if v.has_target {
 		f.target = {f32(f64(v.target.x) - v.eye.x), f32(f64(v.target.y) - v.eye.y), f32(f64(v.target.z) - v.eye.z), 2 if v.above else 1}
 	}
@@ -636,11 +695,13 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "") {
 	along :: proc(p: [3]f64, axis: [3]f32) -> f64 { return p.x*f64(axis.x) + p.y*f64(axis.y) + p.z*f64(axis.z) }
 	eye_lit := [3]f64{along(v.eye, l_right), along(v.eye, l_up), along(v.eye, light)}
 	mid_lit := [3]f64{along(v.focus, l_right), along(v.focus, l_up), along(v.focus, light)}
-	radius, interval := CASCADE_RADIUS, CASCADE_INTERVAL
+	radius := CASCADE_RADIUS
+	redraw := shadow_updates(&g.shadows, {
+		eye = v.eye, focus = v.focus, sun = sun, yaw = v.yaw, pitch = v.pitch, tan_x = tan_x, tan_y = tan_y,
+		level = v.level, bare = v.bare, meshes = w.meshes, volume = w.volume,
+	}, g.frame)
 	offset: [4][3]f32
-	redraw: [4]bool
 	for r, i in radius {
-		redraw[i] = g.frame == 0 || g.frame % interval[i] == i % interval[i]
 		if redraw[i] {
 			texel := f64(2*r/SHADOW_RES)
 			o := eye_lit - {math.floor(mid_lit.x/texel)*texel, math.floor(mid_lit.y/texel)*texel, mid_lit.z}
@@ -688,7 +749,8 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "") {
 	}
 
 	// Sun shadows.
-	if sun.y > -0.05 {
+	g.shadow_layers = 0
+	if redraw != {} {
 		min_level := CASCADE_MIN_LEVEL
 		// Only what can shade ground in view is drawn: a chunk's box, drawn out down the sunlight as
 		// far as its shadow can fall, is tried against the view, widened by what a turn of the head
@@ -703,6 +765,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "") {
 		}
 		for r, i in radius {
 			if !redraw[i] do continue
+			g.shadow_layers += 1
 			target := sdl.GPUDepthStencilTargetInfo {
 				texture = g.shadow, layer = u8(i), clear_depth = 1, load_op = .CLEAR, store_op = .STORE,
 				stencil_load_op = .DONT_CARE, stencil_store_op = .DONT_CARE,
@@ -725,27 +788,29 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "") {
 					}
 				}
 				draw_item(g, cmd, pass, &it, faces)
-				}
-				if min_level[i] == 0 do caps_draw(g, w, cmd, pass, v.eye)
-				sdl.EndGPURenderPass(pass)
-				}
-				}
-				shadow_quads := g.quads_drawn
+			}
+			if min_level[i] == 0 do caps_draw(g, w, cmd, pass, v.eye)
+			sdl.EndGPURenderPass(pass)
+		}
+	}
+	g.shadow_quads = g.quads_drawn
 
 	// The cloud layer along each line of sight, once for the frame at half size: the sky reads it,
 	// and so does whatever is seen through the layer (fs_clouds, shaders.metal).
 	lifted := sdl.GPUTextureSamplerBinding{near.lifted, g.linear}
 	seen := sdl.GPUTextureSamplerBinding{g.clouds, g.linear}
-	sdl.PushGPUFragmentUniformData(cmd, 0, &f, size_of(f))
-	// This target and the scene's are drawn whole on the GPU every frame, so none is cycled: SDL would
-	// keep spare copies, and a copy that has stood idle is wired again by the driver when it comes back,
-	// which at full screen held the scene back for 10 to 30 ms about once a second.
-	to_clouds := sdl.GPUColorTargetInfo{texture = g.clouds, load_op = .DONT_CARE, store_op = .STORE}
-	pass := sdl.BeginGPURenderPass(cmd, &to_clouds, 1, nil)
-	sdl.BindGPUGraphicsPipeline(pass, g.cloud_pipe)
-	sdl.BindGPUFragmentSamplers(pass, 0, &lifted, 1)
-	sdl.DrawGPUPrimitives(pass, 3, 1, 0, 0)
-	sdl.EndGPURenderPass(pass)
+	if !v.above {
+		sdl.PushGPUFragmentUniformData(cmd, 0, &f, size_of(f))
+		// This target and the scene's are drawn whole on the GPU every frame, so none is cycled: SDL would
+		// keep spare copies, and a copy that has stood idle is wired again by the driver when it comes back,
+		// which at full screen held the scene back for 10 to 30 ms about once a second.
+		to_clouds := sdl.GPUColorTargetInfo{texture = g.clouds, load_op = .DONT_CARE, store_op = .STORE}
+		pass := sdl.BeginGPURenderPass(cmd, &to_clouds, 1, nil)
+		sdl.BindGPUGraphicsPipeline(pass, g.cloud_pipe)
+		sdl.BindGPUFragmentSamplers(pass, 0, &lifted, 1)
+		sdl.DrawGPUPrimitives(pass, 3, 1, 0, 0)
+		sdl.EndGPURenderPass(pass)
+	}
 
 	// The scene.
 	color := sdl.GPUColorTargetInfo {
@@ -755,7 +820,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "") {
 		texture = g.depth, clear_depth = 0, load_op = .CLEAR, store_op = .DONT_CARE,
 		stencil_load_op = .DONT_CARE, stencil_store_op = .DONT_CARE,
 	}
-	pass = sdl.BeginGPURenderPass(cmd, &color, 1, &depth)
+	pass := sdl.BeginGPURenderPass(cmd, &color, 1, &depth)
 	sdl.PushGPUVertexUniformData(cmd, 0, &f, size_of(f))
 	sdl.PushGPUFragmentUniformData(cmd, 0, &f, size_of(f))
 
@@ -832,9 +897,9 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "") {
 	// Water. Near the player it is simulated and drawn chunk by chunk. Beyond that the
 	// rivers and the sea are drawn whole, and give way wherever the mask says a chunk has
 	// simulated water, so the two never lie over each other.
-	water_mask := [3]sdl.GPUTextureSamplerBinding{{w.water.mask, g.linear}, lifted, seen}
+	water_bindings := [4]sdl.GPUTextureSamplerBinding{{w.water.mask, g.linear}, lifted, seen, {g.shadow, g.shadow_sampler}}
 	sdl.BindGPUGraphicsPipeline(pass, g.pool)
-	sdl.BindGPUFragmentSamplers(pass, 0, &water_mask[0], 3)
+	sdl.BindGPUFragmentSamplers(pass, 0, &water_bindings[0], 4)
 	for &it in items {
 		water, count := it.chunk.water, it.chunk.water_count
 		if it.chunk.calm do water, count = w.water.calm, 1
@@ -849,7 +914,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "") {
 
 	for &island in formed do if island.ribbon != nil {
 		sdl.BindGPUGraphicsPipeline(pass, g.river)
-		sdl.BindGPUFragmentSamplers(pass, 0, &water_mask[0], 3)
+		sdl.BindGPUFragmentSamplers(pass, 0, &water_bindings[0], 4)
 		from_eye := [4]f32{f32(f64(island.region.origin.x) - v.eye.x), f32(-v.eye.y), f32(f64(island.region.origin.y) - v.eye.z), 0}   // each island's strip is stored relative to its region
 		sdl.PushGPUVertexUniformData(cmd, 1, &from_eye, size_of(from_eye))
 		binding := sdl.GPUBufferBinding{buffer = island.ribbon}
@@ -859,7 +924,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "") {
 		// both leave the drop to it.
 		if island.falls != nil {
 			sdl.BindGPUGraphicsPipeline(pass, g.pool)
-			sdl.BindGPUFragmentSamplers(pass, 0, &water_mask[0], 3)
+			sdl.BindGPUFragmentSamplers(pass, 0, &water_bindings[0], 4)
 			sdl.PushGPUVertexUniformData(cmd, 1, &from_eye, size_of(from_eye))
 			binding = {buffer = island.falls}
 			sdl.BindGPUVertexBuffers(pass, 0, &binding, 1)
@@ -868,10 +933,10 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "") {
 	}
 
 	sdl.BindGPUGraphicsPipeline(pass, g.water)
-	sdl.BindGPUFragmentSamplers(pass, 0, &water_mask[0], 3)
+	sdl.BindGPUFragmentSamplers(pass, 0, &water_bindings[0], 4)
 	sdl.DrawGPUPrimitives(pass, 4, SEA_GRID*SEA_GRID, 0, 0)
 	sdl.EndGPURenderPass(pass)
-	g.quads_drawn -= shadow_quads
+	g.quads_drawn -= g.shadow_quads
 
 	if swap != nil {
 		to_window := sdl.GPUColorTargetInfo{texture = swap, load_op = .DONT_CARE, store_op = .STORE}

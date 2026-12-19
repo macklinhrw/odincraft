@@ -23,6 +23,13 @@ Quad :: struct {
 	CANOPY :: 8        // the shift to those six bits
 	HUNG   :: 0x4000
 	CAP    :: 0x8000
+
+// The block volume has no column canopy. Use the low five bits of its
+// high byte for light instead. The upper three bits count leafy columns
+// overhead (0..5), the lower two mark the material of an exposed face.
+LEAF_FACE   :: 1 << 8
+WET_FACE    :: 2 << 8
+CROWN_SHIFT :: 10
 #assert(size_of(Quad) == 20 && size_of(Mat) == 2)   // as the shader reads it (QuadIn, shaders.metal; make_pipeline, render.odin)
 
 // Faces in the order +X -X +Y -Y +Z -Z, with axes chosen so that U x V points outward.
@@ -137,9 +144,15 @@ mesh_volume :: proc(blocks: []Mat, h: i32, c: ^Columns, out, plants: ^[dynamic]Q
 	leaf :: proc(blocks: []Mat, h, x, y, z: i32) -> bool { return y >= 0 && y < h && is(blocks[(x + 1) + (z + 1)*P + y*P*P], LEAVES) }
 	leaves, within := make([dynamic]Quad, context.temp_allocator), make([dynamic]Quad, context.temp_allocator)
 	cover: [P*P]i32   // the highest block in each column that is not part of a plant
+	crown: [P*P]i32
 	for k in 0..<P*P {
-		cover[k] = h - 1
-		for cover[k] >= 0 && (blocks[k + int(cover[k])*P*P] == .Air || is(blocks[k + int(cover[k])*P*P], PLANT_BLOCKS)) do cover[k] -= 1
+		cover[k], crown[k] = h - 1, -1
+		for cover[k] >= 0 {
+			m := blocks[k + int(cover[k])*P*P]
+			if m != .Air && !is(m, PLANT_BLOCKS) do break
+			if crown[k] < 0 && is(m, LEAVES) do crown[k] = cover[k]
+			cover[k] -= 1
+		}
 	}
 	for y in 0..<h {
 		for z in 0..<i32(CHUNK) {
@@ -173,18 +186,33 @@ mesh_volume :: proc(blocks: []Mat, h: i32, c: ^Columns, out, plants: ^[dynamic]Q
 						corners[c] = 0 if s1 && s2 else u16(3 - int(s1) - int(s2) - int(sc))*5
 					}
 					// Under a roof a face is lit by its own direction and by the share of the sky it sees.
+					face_slope := slope
 					closed: u16
 					if !solid(blocks, h, nx, ny, nz) && ny < cover[(nx + 1) + (nz + 1)*P] {
 						closed = u16(math.round(13*(1 - math.sqrt(sky_seen(blocks, h, &cover, at, nx, ny, nz, n)))))   // light the walls throw keeps the deepest from black
-						slope = {}
+						face_slope = {}
 					}
-					q := quad(x + max(n.x, 0), y + max(n.y, 0), z + max(n.z, 0), 1, 1, f, grain(blocks, h, x, y, z, n, m) if GRAIN[m] != {} else m, corners, slope)
+					q := quad(x + max(n.x, 0), y + max(n.y, 0), z + max(n.z, 0), 1, 1, f, grain(blocks, h, x, y, z, n, m) if GRAIN[m] != {} else m, corners, face_slope)
+					k := (z + 1)*P + x + 1
 					q.info |= closed << 4
+					if is(m, LEAVES) {
+						q.info |= LEAF_FACE
+					} else {
+						// Five columns fit even on a chunk edge. The cover is
+						// for diffuse light only. Direct sun uses the shadow map.
+						for d in ([5]i32{0, -1, 1, -P, P}) do if crown[k+d] > y do q.info += 1 << CROWN_SHIFT
+						// A dark, damp rim just above a persistent waterline.
+						if MATERIALS[m].strength > 0 || is(m, PEBBLES) {
+							wet := c.water[(nz + 1)*P + nx + 1]
+							if f == 2 do wet = max(wet, c.water[k-1], c.water[k+1], c.water[k-P], c.water[k+P])
+							if abs(f32(at.y + y + 1) - wet) < 1 do q.info |= WET_FACE
+						}
+					}
 					append(&leaves if is(m, LEAVES) else out, q)
-					if k := (z + 1)*P + x + 1; f == 2 && c.plant[k] > 0 && at.y + y == c.top[k] - 1 {
+					if f == 2 && c.plant[k] > 0 && at.y + y == c.top[k] - 1 {
 						row := GROUND_PLANTS[Plant_Kind(c.plant[k] - 1)]
 						if is(m, row.on) && (!row.tall || !solid(blocks, h, x, y + 2, z)) {
-							append(plants, plant_quad(x, y + 1, z, Plant_Kind(c.plant[k] - 1), at.x + x, at.z + z, (corners[0] + corners[1] + corners[2] + corners[3])/4 | closed << 4, slope))
+							append(plants, plant_quad(x, y + 1, z, Plant_Kind(c.plant[k] - 1), at.x + x, at.z + z, (corners[0] + corners[1] + corners[2] + corners[3])/4 | (q.info & 0xfff0), face_slope))
 						}
 					}
 				}

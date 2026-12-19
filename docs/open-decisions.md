@@ -6,6 +6,21 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
+**2026-12-19, Codex's call** (first renderer pass, visual judgment open)
+
+- Keep native resolution, 4× MSAA, nearest magnification and the existing frame pacing. Allow all five atlas levels and orient texture footprints with the art. Test thin foliage separately from opaque ground.
+- Reuse a sun map only once drawn for the same view, sunlight, cut and loaded meshes. Keep the moving schedule. Let a settled paused game wait for input. Leave timed benches and picture taking active.
+- Combine the nine filtered shadow taps into four with the same weights. Blend neighbouring maps at their boundaries. Skip the cloud pass from above and sun lookups at night. Stop easing within a micrometre of the intended camera height so the view can settle even over sea level.
+- Try the existing sun maps on water, a warmer low sun with cooler open shade, sheltered forest light, and highlights on exposed leaves and wet stone. Preserve the cut and the single scene pass. Local lights await a source of light in play. Check the result on the Mac before accepting the look or any power saving.
+
+**2026-12-19, by the owner** (renderer work)
+
+- Proceed with the improvements in the [renderer review](rendering.md), keeping generation separate and the Mac comfortable.
+
+**2026-12-19, by the owner** (rendering research)
+
+- Review the engine, lighting and anti-aliasing and investigate recent rendering techniques, including Unreal Engine's. Keep this separate from generation. Smooth play on the owner's Mac matters alongside modest sustained GPU load and fan noise. The [renderer review](rendering.md) proposes experiments. No change of look or refresh rate has been chosen.
+
 **2026-12-19, by the owner** (second natural world pass on `main`)
 
 - Proceed with connected underground water and caves, living rivers and floodplains, wetland habitats, mountain evolution and forest ecology. Judge the results in game.
