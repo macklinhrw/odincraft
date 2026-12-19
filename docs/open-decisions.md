@@ -6,6 +6,10 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
+**2026-12-19, Codex's call** (judging the forest in motion)
+
+- The owner saw lost detail in the foliage. Offer a lossless RGB recording for close inspection. Keep every displayed colour sample and the exact pixel dimensions, including odd heights. Keep the smaller, widely playable MP4 as the default. Check the encoded frames against the pixels the renderer sent.
+
 **2026-12-19, by the owner** (pictures and video of the merged work, capture choices by Codex)
 
 - For a video, load the island once and send resolved frames straight to FFmpeg. Keep the game hidden. The camera can move through a paused scene or follow the running world. Advance the existing clock one frame at a time after loading so encoding speed cannot change the action. Record at 30 frames per second, or 60 at 4× so water keeps up. Leave normal play, single pictures and timed benches on their existing clocks.

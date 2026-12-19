@@ -33,6 +33,7 @@ import "core:strings"
 //                   1000, too high for a cap); otherwise both are drawn from the seed, the day and the hour
 //   shot=file.png   wait for the world to load, save one frame and exit
 //   video=file.mp4  record unseen through FFmpeg after loading. See tools/README.md.
+//   lossless        with video, keep every RGB sample and the exact drawable size (large files)
 //   duration=N      seconds of video (default 6). With video, speed is forward m/s (default 0).
 //   sweep=degrees   total turn over the clip, about the focus from above or the eye in flight
 //   after=seconds   with shot: let this much time pass first, so water can move; with bench as
@@ -77,6 +78,7 @@ Options :: struct {
 	width, height: i32,
 	shot:          string,
 	video:         string,
+	lossless:      bool,
 	duration:      f64,
 	sweep:         f32,
 	after:         f64,
@@ -150,6 +152,7 @@ options :: proc() -> Options {
 		case "known": o.known = value
 		case "shot":  o.shot = value
 		case "video": o.video = value; ok = value != ""
+		case "lossless": o.lossless = true; ok = value == ""
 		case "duration": ok = numbers(value, ",", v[:1]) && v.x > 0; o.duration = v.x
 		case "sweep": ok = numbers(value, ",", v[:1]); o.sweep = f32(v.x)
 		case "after": ok = numbers(value, ",", v[:1]); o.after = v.x
@@ -196,6 +199,10 @@ options :: proc() -> Options {
 			fmt.eprintln("bad option:", arg)
 			os.exit(2)
 		}
+	}
+	if o.lossless && o.video == "" {
+		fmt.eprintln("--lossless requires --video=file.mp4")
+		os.exit(2)
 	}
 	if o.video != "" {
 		if o.show || o.shot != "" || o.bench > 0 || o.after < 0 {

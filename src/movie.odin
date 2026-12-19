@@ -26,14 +26,17 @@ movie_start :: proc(opt: Options, g: ^Gpu) -> Movie {
 		os.exit(1)
 	}
 	defer os.close(read)
+	// RGB needs no chroma subsampling or padding, even at odd sizes.
+	codec, filter, quality, pixels := "libx264", "pad=ceil(iw/2)*2:ceil(ih/2)*2,setsar=1", "16", "yuv420p"
+	if opt.lossless do codec, filter, quality, pixels = "libx264rgb", "setsar=1", "0", "rgb24"
 	// Pass arguments directly. Never replace an earlier recording.
 	encoder, start_err := os.process_start({
 		command = {"ffmpeg", "-v", "error", "-n", "-f", "rawvideo",
 		           "-pixel_format", "bgra" if bgr else "rgba",
 		           "-video_size", fmt.tprintf("%dx%d", width, height),
 		           "-framerate", fmt.tprintf("%d", fps), "-i", "pipe:0",
-		           "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "libx264",
-		           "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p",
+		           "-vf", filter, "-c:v", codec,
+		           "-preset", "veryfast", "-crf", quality, "-pix_fmt", pixels,
 		           "-movflags", "+faststart", "-f", "mp4", fmt.tprintf("file:%s", opt.video)},
 		stdin = read, stderr = os.stderr,
 	})
