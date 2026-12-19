@@ -33,6 +33,7 @@ import "core:strings"
 //                   1000, too high for a cap); otherwise both are drawn from the seed, the day and the hour
 //   shot=file.png   wait for the world to load, save one frame and exit
 //   video=file.mp4  record unseen through FFmpeg after loading. See tools/README.md.
+//   compact         with video, write 10-bit HEVC at the requested size (default 1920x1080)
 //   lossless        with video, keep every RGB sample and the exact drawable size (large files)
 //   duration=N      seconds of video (default 6). With video, speed is forward m/s (default 0).
 //   sweep=degrees   total turn over the clip, about the focus from above or the eye in flight
@@ -78,6 +79,7 @@ Options :: struct {
 	width, height: i32,
 	shot:          string,
 	video:         string,
+	compact:       bool,
 	lossless:      bool,
 	duration:      f64,
 	sweep:         f32,
@@ -119,7 +121,7 @@ Options :: struct {
 	}
 
 options :: proc() -> Options {
-	has_speed := false
+	has_speed, has_size := false, false
 	o := Options{duration = 6, hour = 9.5, day = 80, weather = {-1, -1}, width = 1280, height = 720, speed = 60, near = 64, span = 160, tilt = 50, pace = 1}
 	numbers :: proc(s, sep: string, out: []f64) -> bool {
 		parts := strings.split(s, sep, context.temp_allocator)
@@ -141,7 +143,7 @@ options :: proc() -> Options {
 		case "island": ok = numbers(value, ",", v[:1]); o.island = int(v.x)
 		case "near":  ok = numbers(value, ",", v[:1]); o.near = v.x
 		case "look":  ok = numbers(value, ",", v[:2]); o.yaw, o.pitch, o.has_look = f32(v.x), f32(v.y), true
-		case "size":  ok = numbers(value, "x", v[:2]); o.width, o.height = i32(v.x), i32(v.y)
+		case "size":  ok = numbers(value, "x", v[:2]); o.width, o.height, has_size = i32(v.x), i32(v.y), true
 		case "hour":  ok = numbers(value, ",", v[:1]); o.hour = f32(v.x)
 		case "day":   ok = numbers(value, ",", v[:1]); o.day, o.has_day = f32(v.x), true
 		case "weather":
@@ -152,6 +154,7 @@ options :: proc() -> Options {
 		case "known": o.known = value
 		case "shot":  o.shot = value
 		case "video": o.video = value; ok = value != ""
+		case "compact": o.compact = true; ok = value == ""
 		case "lossless": o.lossless = true; ok = value == ""
 		case "duration": ok = numbers(value, ",", v[:1]) && v.x > 0; o.duration = v.x
 		case "sweep": ok = numbers(value, ",", v[:1]); o.sweep = f32(v.x)
@@ -199,6 +202,13 @@ options :: proc() -> Options {
 			fmt.eprintln("bad option:", arg)
 			os.exit(2)
 		}
+	}
+	if o.compact {
+		if o.video == "" || o.lossless {
+			fmt.eprintln("--compact requires --video=file.mp4 and cannot be combined with --lossless")
+			os.exit(2)
+		}
+		if !has_size do o.width, o.height = 1920, 1080
 	}
 	if o.lossless && o.video == "" {
 		fmt.eprintln("--lossless requires --video=file.mp4")

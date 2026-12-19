@@ -26,18 +26,31 @@ movie_start :: proc(opt: Options, g: ^Gpu) -> Movie {
 		os.exit(1)
 	}
 	defer os.close(read)
-	// RGB needs no chroma subsampling or padding, even at odd sizes.
-	codec, filter, quality, pixels := "libx264", "pad=ceil(iw/2)*2:ceil(ih/2)*2,setsar=1", "16", "yuv420p"
-	if opt.lossless do codec, filter, quality, pixels = "libx264rgb", "setsar=1", "0", "rgb24"
+	args := make([dynamic]string, 0, 48)
+	defer delete(args)
+	append(&args,
+		"ffmpeg", "-v", "error", "-n", "-f", "rawvideo",
+		"-pixel_format", "bgra" if bgr else "rgba",
+		"-video_size", fmt.tprintf("%dx%d", width, height),
+		"-framerate", fmt.tprintf("%d", fps), "-i", "pipe:0",
+	)
+	PAD :: "pad=ceil(iw/2)*2:ceil(ih/2)*2,setsar=1"
+	if opt.compact {
+		// A Retina drawable can be twice the requested dimensions. Scale before chroma subsampling.
+		filter := fmt.tprintf("scale=%d:%d:flags=lanczos+accurate_rnd:out_color_matrix=bt709:out_range=tv,format=yuv420p10le,%s", opt.width, opt.height, PAD)
+		append(&args, "-vf", filter, "-c:v", "libx265", "-preset", "medium", "-crf", "23",
+		       "-x265-params", "log-level=error:aq-mode=3:no-sao=1", "-tag:v", "hvc1",
+		       "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709")
+	} else if opt.lossless {
+		// RGB needs no chroma subsampling or padding, even at odd sizes.
+		append(&args, "-vf", "setsar=1", "-c:v", "libx264rgb", "-preset", "veryfast", "-crf", "0", "-pix_fmt", "rgb24")
+	} else {
+		append(&args, "-vf", PAD, "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p")
+	}
+	append(&args, "-movflags", "+faststart", "-f", "mp4", fmt.tprintf("file:%s", opt.video))
 	// Pass arguments directly. Never replace an earlier recording.
 	encoder, start_err := os.process_start({
-		command = {"ffmpeg", "-v", "error", "-n", "-f", "rawvideo",
-		           "-pixel_format", "bgra" if bgr else "rgba",
-		           "-video_size", fmt.tprintf("%dx%d", width, height),
-		           "-framerate", fmt.tprintf("%d", fps), "-i", "pipe:0",
-		           "-vf", filter, "-c:v", codec,
-		           "-preset", "veryfast", "-crf", quality, "-pix_fmt", pixels,
-		           "-movflags", "+faststart", "-f", "mp4", fmt.tprintf("file:%s", opt.video)},
+		command = args[:],
 		stdin = read, stderr = os.stderr,
 	})
 	if start_err != nil {
