@@ -36,6 +36,7 @@ Mat :: enum u16 {
 	Red_Sandstone_Broken, Chalk_Broken, Coal_Broken, Breccia_Broken, Dolerite_Broken, Granite_Broken, Slate_Broken, Schist_Broken, Gneiss_Broken, Quartzite_Broken, Hornfels_Broken, Marble_Broken,
 	Mudstone_Gravel, Siltstone_Gravel, Sandstone_Gravel, Grit_Gravel, Limestone_Gravel, Basalt_Gravel, Scoria_Gravel, Rhyolite_Gravel, Tuff_Gravel, Reef_Gravel,
 	Red_Sandstone_Gravel, Chalk_Gravel, Coal_Gravel, Breccia_Gravel, Dolerite_Gravel, Granite_Gravel, Slate_Gravel, Schist_Gravel, Gneiss_Gravel, Quartzite_Gravel, Hornfels_Gravel, Marble_Gravel,
+	Birch_Leaves, Alder_Leaves, Peat,
 }
 
 Material :: struct {
@@ -170,6 +171,9 @@ MATERIALS := [Mat]Material{
 	.Gneiss_Gravel         = {{0.176, 0.151, 0.140}, 0, 0, .Air},
 	.Quartzite_Gravel      = {{0.291, 0.286, 0.269}, 0, 0, .Air},
 	.Hornfels_Gravel       = {{0.067, 0.063, 0.060}, 0, 0, .Air},
+	.Birch_Leaves = {{0.090, 0.166, 0.031}, 0, 0, .Air},
+	.Alder_Leaves = {{0.038, 0.109, 0.035}, 0, 0, .Air},
+	.Peat         = {{0.042, 0.022, 0.012}, 0, 0, .Air},
 	.Marble_Gravel         = {{0.337, 0.333, 0.317}, 0, 0, .Air},
 }
 
@@ -205,7 +209,7 @@ Trait :: enum u8 {
 	.Grass = {.Cover, .Grass}, .Litter = {.Cover, .Litter}, .Susuki = {.Cover, .Susuki}, .Dune = {.Cover, .Dune}, .Dirt = {.Cover},   // the dirt is the earth of a trail
 	.Sand = {.Sand}, .Silt = {.Silt},
 	.Wood = {.Bark}, .Shii_Bark = {.Bark}, .Grey_Bark = {.Bark}, .Pine_Bark = {.Bark},
-	.Leaves = {.Leaf}, .Shii_Leaves = {.Leaf}, .Camellia_Leaves = {.Leaf}, .Hisakaki_Leaves = {.Leaf}, .Pine_Needles = {.Leaf}, .Scrub_Leaves = {.Leaf},
+	.Leaves = {.Leaf}, .Shii_Leaves = {.Leaf}, .Camellia_Leaves = {.Leaf}, .Hisakaki_Leaves = {.Leaf}, .Pine_Needles = {.Leaf}, .Scrub_Leaves = {.Leaf}, .Birch_Leaves = {.Leaf}, .Alder_Leaves = {.Leaf},
 	.Sandstone = {.Passes}, .Grit = {.Passes}, .Limestone = {.Passes}, .Basalt = {.Passes}, .Scoria = {.Passes}, .Tuff = {.Passes}, .Reef = {.Passes, .Sinks},
 	.Red_Sandstone = {.Passes}, .Chalk = {.Passes}, .Granite = {.Passes}, .Gneiss = {.Passes}, .Quartzite = {.Passes}, .Marble = {.Passes},   // through their pores, or the cracks of the hard ones
 	.Mudstone_Scree = {.Rubble}, .Siltstone_Scree = {.Rubble}, .Sandstone_Scree = {.Rubble}, .Grit_Scree = {.Rubble}, .Limestone_Scree = {.Rubble},
@@ -250,6 +254,7 @@ Columns :: struct {
 	under:  [P*P]Under, // what lies under the ground: the rock stack's base, which places the beds, and any cover or body (rock.odin)
 	slope:  [P*P][2]u8, // the smooth ground normal's x and z, packed; zero in the border
 	hollow: [P*P][2]i32, // the floor and roof of a hollow carved under the top here (events.odin); far off, of its mouth
+	forest: ^[P*P]Forest_Floor, // nearest level only, until meshing
 	plant:  [P*P]u8,    // at the nearest level, 1 + the ground plant standing here (plants.odin), or 0
 	lo, hi: i32,        // lowest ground and highest top
 }
@@ -371,7 +376,7 @@ Ledge :: struct {
 ledges :: proc(h, steep: f32, u: Under, x, z, cell: f64) -> (l: Ledge) {
 	l.h, l.rise = h, 1
 	if h < u.roof do return   // a dike, plug or pluton stands whole, with no beds to step
-	y := h - stack_base(h, u) - STACK_LO
+	y := stack_position(h, u)
 	n := int(rocks.bed[clamp(int(y), 0, STACK_LEN - 1)])
 	if n == 0 || n + 2 >= len(rocks.beds) do return
 	bed, floor := rocks.beds[n], rocks.floor[n]
@@ -634,7 +639,7 @@ surface_at :: proc(x, z, cell: f64, at: ^Point = nil) -> (g: Ground, m: Mat, pla
 		k, _ := community_at(x, z, cell)
 		m, plants = COMMUNITIES[k].cover, k
 	}
-	if m == .Air do m = p.cover if p.cover != .Air else crushed(rock_in(p.h - 0.5, p.under, rock_level(cell)), p.under)
+	if m == .Air do m = p.cover if p.cover != .Air else block_rock(p.h - 0.5, p.under, rock_level(cell))
 	if m == .Sand || m == .Shingle do m = shore_of(m, rock_in(p.h - p.laid - 0.5, p.under, rock_level(cell)))
 	if m == .Gravel && len(land.pebble) > 0 do if k := land.pebble[land_cell(x, z)]; k != .Air do m = FORMS[k].gravel   // of the rock upstream
 	return p.g, m, plants
@@ -663,6 +668,7 @@ open_sea :: proc(key: Key) -> bool {
 gen_columns :: proc(level, cx, cz: i32, c: ^Columns) {
 	s := i32(1) << u32(level)
 	cell := f64(s)
+	if level == 0 do c.forest = new([P*P]Forest_Floor, context.temp_allocator)
 	heights: [P*P]f32
 	for j in 0..<i32(P) {
 		for i in 0..<i32(P) {
@@ -676,7 +682,10 @@ gen_columns :: proc(level, cx, cz: i32, c: ^Columns) {
 			p: Point
 			g, m, plants := surface_at(x, z, cell, &p)
 			heights[k], c.water[k], c.under[k], c.mat[k], c.floor[k] = g.h, g.water, g.under, m, m
-			if s == 1 do if kind, ok := plant_at(&p, m, plants); ok && g.water - g.h <= GROUND_PLANTS[kind].wet do c.plant[k] = u8(kind) + 1
+			if s == 1 {
+				c.forest[k].height = g.h
+				if com, ok := plants.?; ok do c.forest[k].community = 1 + u8(com)
+			}
 			c.top[k] = i32(math.round(heights[k]))
 			if heights[k] < SEA_SURFACE do c.top[k] = min(c.top[k], SEA_LEVEL - 1)   // what the land says is under the sea is drawn under it: a shoal is a shallow, not a raft of sand
 			c.ground[k] = c.top[k]
@@ -685,9 +694,13 @@ gen_columns :: proc(level, cx, cz: i32, c: ^Columns) {
 			// the height of that tree's crown.
 			if com, ok := plants.?; ok && s >= 8 {
 				r := hash(i32(math.floor(x/cell)), i32(math.floor(z/cell)), seed + 160 + u32(level))
-				spacing, tall, old := stand(land.age[dithered(x, z, r)])
-				if gap, _, _ := gap_at(x, z, old); !gap && f32(r & 0xFFFF)/65536 < cover(com, spacing) {
-					sp := SPECIES[pick_species(com, f32((r >> 16) & 0xFF)/256)]
+				at := dithered(x, z, r)
+				if land.community[at] != 255 do com = Community_Kind(land.community[at])
+				spacing, tall, old := stand(land.age[at])
+				gap, _, ago := gap_at(x, z, old, land.age[at])
+				if gap do tall *= 1 - math.exp(-ago/STANDS.grows)
+				if (!gap || ago > 26) && f32(r & 0xFFFF)/65536 < cover(com, at, spacing) {
+					sp := SPECIES[pick_species(com, at, f32((r >> 16) & 0xFF)/256)]
 					c.top[k] += i32(f32(sp.height[0] + i32((r >> 24) % u32(sp.height[1] - sp.height[0] + 1)))*tall) - 1
 					c.mat[k] = sp.leaf
 				}
@@ -746,9 +759,11 @@ gen_columns :: proc(level, cx, cz: i32, c: ^Columns) {
 // where the rock was read from the island's setting, BROKEN blocks of the rock broken in place.
 BROKEN :: 2
 
-// The rock as a fault's crushed core has it at the nearest level: broken.
-crushed :: #force_inline proc(m: Mat, u: Under) -> Mat {
-	if u.crush do if b := FORMS[m].broken; b != .Air do return b
+// The faults displace only the lower stack. Their crushed cores stop
+// where the younger cover was laid on the worn surface.
+block_rock :: #force_inline proc(y: f32, u: Under, level: int) -> Mat {
+	m := rock_in(y, u, level)
+	if u.crush && y < u.cover do if b := FORMS[m].broken; b != .Air do return b
 	return m
 }
 
@@ -800,26 +815,16 @@ gen_volume :: proc(cx, cz: i32, c: ^Columns, lo, hi: i32) -> (blocks: []Mat, y_b
 		debris := slid_at(f64(x) + 0.5, f64(z) + 0.5)   // a slide's broken rock lies over the beds
 		for y in y_base..<t {
 			stone := hash01(x + y*131, z, seed + 190) < soil.stones
-			bed := (landslide.rock if c.mat[k] == landslide.rock && t - y <= 6 else MATERIALS[landslide.rock].loose) if f32(t - y) <= debris else crushed(rock_in(f32(y) + 0.5, c.under[k], 0), c.under[k])   // a block of the cap is whole
+			bed := (landslide.rock if c.mat[k] == landslide.rock && t - y <= 6 else MATERIALS[landslide.rock].loose) if f32(t - y) <= debris else block_rock(f32(y) + 0.5, c.under[k], 0)   // a block of the cap is whole
 			b := block_below(c.mat[k], t - 1 - y, bed, soil, deep, stone)
 			blocks[k + int(y - y_base)*P*P] = shore_of(b, bed)
 		}
 		for y in c.hollow[k][0]..<min(c.hollow[k][1], t) do blocks[k + int(y - y_base)*P*P] = .Air   // a hollow under a roof of the beds
 	}
 	for t in trees {
-		put :: proc(blocks: []Mat, x, y, z: i32, m: Mat, replace: bool) {
-			if x < 0 || x >= P || z < 0 || z >= P || y < 0 do return   // below y is this chunk's solid ground: a tree at a cliff's foot
-			k := int(x) + int(z)*P + int(y)*P*P
-			if replace || blocks[k] == .Air do blocks[k] = m
-		}
-		if t.form != .Fallen {
-			grow(blocks, t, {x0, y_base, z0}, c)
-			continue
-		}
-		// A stump, and the trunk lying beyond it (trees_in).
-		bark := SPECIES[t.kind].bark
-		put(blocks, t.x - x0, t.base - y_base, t.z - z0, bark, false)
-		for d in 2..<2 + t.height do put(blocks, t.x - x0 + i32(t.fall.x)*d, t.base - y_base, t.z - z0 + i32(t.fall.y)*d, bark, false)
+		if t.form == .Fallen do fallen_blocks(blocks, t, {x0, y_base, z0}, c)
+		else do grow(blocks, t, {x0, y_base, z0}, c)
 	}
+	if !sea do forest_floor(blocks, c, {x0, y_base, z0})
 	return
 }

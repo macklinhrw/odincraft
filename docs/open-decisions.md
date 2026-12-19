@@ -6,6 +6,37 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
+**2026-12-19, by the owner** (second natural world pass on `main`)
+
+- Proceed with connected underground water and caves, living rivers and floodplains, wetland habitats, mountain evolution and forest ecology. Judge the results in game.
+
+**2026-12-19, Codex's call** (second pass, visual judgment open)
+
+- Use the volcanic front or a regional crust gradient to orient the initial coastline and uplift of long islands. Leave the prevailing wind alone. Try later offset growth on older volcanoes, with erosion between pulses. Compare shoulders, land area, slope and landings.
+- Keep the existing one water surface and one hollow interval per column. Route limestone passages along groundwater drainage with a wet floor only below dry land. Look for lava tubes along the recorded vent flank where the basalt survives. Leave entrances and collapse scars where cover fails.
+- Split excess precipitation into quick flow and delayed groundwater. Route both in drainage order. Return the slow share once at exposed contacts or as baseflow to a channel, with deep export at the coast and in closed sinks. Use wet and dry seasons in balance over a repeating year. The seasonal flood follows connected low ground. Test it through the existing day option.
+- Carry coarse and fine sediment separately. Let low gradients, available room and supply govern deposition and channel movement. Let the wetland communities read flooding, persistent saturation, spring influence and a route to salt water. Record old gravel under finer sediments and peat only on ground that stays wet.
+- Use generated foliage for local understory cover and moss, stand estimates farther off, and the age of a storm gap for regeneration and decay. Use the existing calendar day for seasonal shade and colour. Give birch, alder and peat their own material rows.
+
+**2026-12-19, by the owner** (natural world on `main`)
+
+- Go ahead with the work in [What a valley remembers](interesting-world/notes/natural-processes.md). Investigate biomes, river sizes and their fit to the land, moving water and falls, caves, mountains, geology, and trees and the small details of each habitat. The owner finds the current caves particularly poor and wants them reworked.
+
+**2026-12-19, Codex's call** (first experiments, for the owner to judge)
+
+- Route present-day water through the existing drainage after the rain sweep. Estimate annual loss to the air with the Japanese forest fit in the note, limited to the rain that falls, and account separately for water lost into porous rock and closed craters. Keep the older landscape's erosion, the area that sizes the flood bed, and the local water simulation independent of this estimate. Seasonal storage, transfers between valleys and flood peaks need separate evidence.
+- Keep the sea cave host, strike and shared metre spans. Replace the tapering half-ellipse with a wave-cut base, uneven loss along joints and cross-joints, and a roof shaped by the beds. Check for rock overhead and a way to the open sea. Judge the entrance from the sea, the passage from within and its roof in a cut before extending it to other kinds of cave.
+- Keep the minimum catchment for a sediment fan even where a spring starts a smaller brook. The first water trial gave five extra fans to the start island.
+- Let the site decide where wood stands and the climate and straits decide which trees fill it. Try birch and fir in cool woods, tree ferns on sheltered subtropical ground, and different cover in the wettest and driest woods. Give the new trees their own forms, using existing blocks for this test. The crossing distances and shares are hypotheses. Keep the old plant map for the site and show the climate mix separately.
+- At a confluence let the two arms share position and stage. Each brings its own discharge and bed up to the join. Keep the blocks the channel centre crosses low enough for a visible thread of water, including small brooks. Keep the upper side of a fall's lip out of the plunge pool.
+- Carry a fall's pattern from the lip along the same flight as the sheet. Use discharge per metre to break it into strands. Centre the far water mask on the ground in the view from above. Refresh the current after the solver first runs, even when a supplied reach holds a fixed level.
+- Keep the regional uplift and vent trials separate for visual review. Rotating the relief now would move the controls for water, woods and caves.
+- Across the shallows, prefer a route to deep water connected to the rim. Keep it in mapped sea. Report isolated outlets separately. Cutting through dry land needs an account of the barrier and of the water behind it, especially in a crater.
+- A later lava cover starts at its own first bed, including where the buried stack's total thickness ends between metres. Merge thin beds on each side separately. An earlier fault can break the buried rock, but leaves the cap it never displaced intact. For a cut, explain the selected height separately from the ground overhead.
+- Have stems and limbs cross voxel faces in order. Let small shii spread sideways and small tabu grow upright. Leave scrub and tree ferns out of the storm timber and describe a lone stump as such. Keep bamboo on windy ground, add it under cool trees and try lower evergreen wood and more ferns on wet shoulders. Actual crown projection over the forest floor still needs a costed trial.
+- Extend the repeat-formation check to include the tree mixes, annual flow, channel and waterfall geometry and carved spans. Update `GOLDEN` for this wider check. The original check missed even a complete change of cave shape. The [combined review](interesting-world/notes/world-generation-review.md) separates what is in the build from the trials.
+- Distinguish potential soil from the cover actually present. Describe only the layers that fit under the cover at this depth, following the same order as the blocks in a cut.
+
 **2026-11-17, by the owner** (the play track moved onto its own branch)
 
 - **`main` holds the world's making and the view from above, and play is on the branch `play`.** The owner asked that all the interface and play work be put on a branch, and that `main` end at the view from above and the islands' improvements. `main` now ends at 4649d5b (P1, the view from above, with the cut, the cursor and the clock), after steps 25 and 27 and the interface's design notes. Everything merged after it is on `play`, at f6a7f5e: P2 to P4, I-1 and I-2, E-1, the goods, winter's food, a first year played through, and also step 21's three parts (land larger than a region formed as land, kept, drawn from afar and reached from inside the game), which were built on top of the play work and touch it. Nothing was lost: `play` holds every commit `main` had. Neither is pushed.

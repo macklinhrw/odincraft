@@ -259,7 +259,7 @@ block_made :: proc(w: ^World, b: [3]i32) -> Mat {
 	x, z := f64(b.x) - f64(region.origin.x) + 0.5, f64(b.z) - f64(region.origin.y) + 0.5
 	g, m, _ := surface_at(x, z, 1)
 	top := i32(math.round(g.h))
-	return .Air if b.y >= top else m if b.y == top - 1 else crushed(rock_in(f32(b.y) + 0.5, g.under, 0), g.under)
+	return .Air if b.y >= top else m if b.y == top - 1 else block_rock(f32(b.y) + 0.5, g.under, 0)
 }
 
 // What why_block says of a block, as words for a panel to show: its lines are caught on their way to
@@ -302,5 +302,9 @@ why_block :: proc(w: ^World, b: [3]i32) {
 	if b.y < top - 1 do fmt.printf(", %d m under the ground", top - 1 - b.y)
 	else if b.y >= top do fmt.printf(", %d m over the ground", b.y - top + 1)
 	fmt.println()
+	if b.y < top - 1 {
+		rock_words(f64(b.x - region.origin.x) + 0.5, f64(b.z - region.origin.y) + 0.5, f64(b.y) + 1, true)
+		fmt.println("At the surface above this block")
+	}
 	why_at(f64(b.x), f64(b.z))
 }

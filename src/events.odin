@@ -329,9 +329,9 @@ feature_words :: proc(x, z: f64, h: f32) {
 			fmt.tprintf("; below it the stream runs %.0f m in the gorge the fall cut as it wore back", f.reach) if f.reach > 8 else "")
 	}
 	for f in region.features do if f.kind == .Spring && math.hypot(x - f.at.x, z - f.at.y) < 30 {
-		c := land_cell(f.at.x, f.at.y)
+		u := rock_base(f.at.x, f.at.y, 1)
 		fmt.printfln("by a spring %.0f m off: rain soaking down through %v comes out where it meets %v, which holds it, and %.2f km² of land above feed it %.4f m³/s; a brook starts here.",
-			math.hypot(x - f.at.x, z - f.at.y), rock_in(f.level + 3, grid_under(land.grid, c), ROCK_SIM), rock_in(f.level - 2, grid_under(land.grid, c), ROCK_SIM), f.measured[0].value, f.size)
+			math.hypot(x - f.at.x, z - f.at.y), rock_in(f.level + 3, u, 0), rock_in(f.level - 2, u, 0), f.measured[0].value, f.size)
 	}
 	if f, _ := fan_at(x, z); f != nil {
 		grade := f.measured[1].value
@@ -378,7 +378,7 @@ Hollow_Row :: struct {
 HOLLOWS := #partial [Feature_Kind]Hollow_Row{
 	.Notch   = {"the waves cut it at the sea's level into the foot of a cliff open to the swell", {{.Swell, 0.15, ANY, 0.1}, {.Inland, -ANY, 24, 16}, {.Slope, 1.5, ANY, 0.5}}, {1, 3}, 400, {50, 110}, {2.5, 5}, {2.5, 4}, -1},
 	.Shelter = {"a weak bed weathered back under a strong one at the foot of a face", {{.Contact, 0.25, ANY, 0.1}, {.At_Limit, 0.8, ANY, 0.2}, {.Inland, 150, ANY, 100}}, {2, 4}, 400, {16, 40}, {4, 16}, {2, 4}, 0},
-	.Cave    = {"the waves drove it into a headland open to the swell along one of its cracks", {{.Headland, 0.5, ANY, 0.1}, {.Swell, 0.15, ANY, 0.1}, {.Slope, 1.5, ANY, 0.5}, {.Strength, 0.5, ANY, 0.1}}, {1, 2}, 300, {18, 40}, {4, 7}, {8, 14}, -2},
+	.Cave    = {"the waves widened a crack in the headland and broke into a second one across it", {{.Headland, 0.5, ANY, 0.1}, {.Swell, 0.15, ANY, 0.1}, {.Slope, 1.5, ANY, 0.5}, {.Strength, 0.5, ANY, 0.1}}, {1, 2}, 300, {18, 40}, {7, 13}, {8, 16}, -2},
 	// A stack is not a hollow but is placed the same way: `reach` is how far off the cliff's foot it
 	// stands, `deep` its radius and `high` the share of the cliff's height it keeps.
 	.Stack   = {"the waves cut the cliff back round it and left its harder rock standing", {{.Headland, 0.5, ANY, 0.15}, {.Swell, 0.2, ANY, 0.1}, {.Strength, 0.5, ANY, 0.15}, {.Slope, 1, ANY, 0.5}}, {2, 6}, 250, {5, 40}, {6, 13}, {0.4, 0.9}, 0},
@@ -490,7 +490,7 @@ stack_at :: proc(x, z, cell: f64, ground: f32, under: Under) -> (h: f32, rubble:
 		ragged := 0.25*fbm(x, z, f64(1.5*p.r), cell, 3, seed + 732)
 		top := p.top*(1 - 0.15*(1 + fbm(x, z, f64(p.r), cell, 2, seed + 733)))
 		for y := top; y > ground; y -= 1 {   // from the top down, the first bed that reaches out to here
-			n := rocks.bed[clamp(int(y - stack_base(y, under) - STACK_LO), 0, STACK_LEN - 1)]
+			n := rocks.bed[stack_index(y, under)]
 			wide := (0.6 + 0.5*MATERIALS[rocks.beds[n].kind if y >= under.roof else under.body].strength + 0.3*(hash01(i32(n), 0, seed + 734) - 0.5))*(1 + 0.7*(1 - y/p.top)*(1 - y/p.top))
 			if du, dv := u - 0.3*(hash01(i32(n), 1, seed + 734) - 0.5), v - 0.3*(hash01(i32(n), 2, seed + 734) - 0.5); math.sqrt(du*du + dv*dv)*(1 + ragged) < wide {
 				if y > h do h, rubble = y, false
@@ -513,6 +513,85 @@ stack_words :: proc(x, z: f64) {
 	}
 }
 
+// The sea works furthest along a steep joint running into the cliff. At a crossing it can
+// pluck a piece out of one wall and follow the next joint inland. Metres along and across the
+// first joint. See interesting-world/notes/cave-redesign.md for the sections measured in Japan.
+cave_section :: proc(c: int, t, across, reach, wide, high: f32, under: Under) -> (floor, roof: f32) {
+	if t < -5 || t >= reach do return
+	draw :: proc(c: int, k: i32) -> f32 { return hash01(i32(c), k, seed + 724) }
+	stone := MATERIALS[rock_in(0, under, 0)]
+	gap := clamp(2.5*stone.crack, 2, 5)
+	q := max(t/reach, 0)
+	cross := reach*(0.38 + 0.32*draw(c, 0))
+	turn := smoothstep(cross - 3, cross + 3, t)
+	a := across*(1 if draw(c, 1) < 0.5 else -1) - turn*(1 + 0.35*wide*draw(c, 2))
+	side := i32(1) if a > 0 else -1
+	slab := i32(math.floor(t/gap + draw(c, side + 4)))
+	broken := hash01(slab, side, seed + u32(c) + 725) - 0.5
+	// A flared mouth, a throat and a recess on the side the joint steps to. The two
+	// walls break independently, more deeply where the bed at the waterline is weak.
+	mouth := 1 - smoothstep(0.1, 0.5, q)
+	bay := 1 - smoothstep(1, 3 + 0.3*wide, abs(t - cross))
+	end := math.sqrt(1 - smoothstep(0.80, 1, q))
+	wall := wide*(0.29 + 0.22*mouth + 0.18*(0.65 - stone.strength))
+	wall += gap*0.6*broken + bay*(1 + wide*draw(c, 6)*0.6 if a > 0 else 0.6)
+	wall *= 1 + f32(side)*(draw(c, 7) - 0.5)*0.6
+	wall = max(wall, 1.8)*end
+	if abs(a) >= wall do return
+
+	// The crown leans to one side. The waves cut further out under the other wall at
+	// water level. Above the cut a weak bed can fall away to a stronger one overhead.
+	r := abs(a)/wall
+	crown := (high + HOLLOWS[.Cave].floor)*(0.60 + 0.40*mouth + 0.32*bay)*end
+	lean := (draw(c, 8) - 0.5)*0.85
+	roof = crown*(1 - r*r + lean*a/wall) + gap*broken
+	roof = max(roof, 2, 1.5 + 2*land.swell[c] + (0.7 - stone.strength)*2)
+	for y := math.round(roof); y <= roof + 3; y += 1 {
+		if MATERIALS[rock_in(y + 0.5, under, 0)].strength - MATERIALS[rock_in(y - 0.5, under, 0)].strength > 0.2 {
+			roof = y
+			break
+		}
+	}
+	// A scoured run of water past rock benches, rising onto a dry floor at the back.
+	floor = min(1, HOLLOWS[.Cave].floor + 3*smoothstep(0.62, 0.94, q) + (2.5 - f32(side))*r*r - broken*min(gap, 2.5))
+	return
+}
+
+// At block resolution a diagonal crack can leave isolated pockets. The water code supplies
+// every cut below sea level, so keep only water the sea reaches, then the dry shelves beside
+// it. All sections share open air at a metre above the sea.
+cave_open :: proc(h: Hollow, middle: [2]f64) -> (at: [2]f64, ok: bool) {
+	n := int(h.w)
+	seen := make([]bool, n*n, context.temp_allocator)
+	queue := make([dynamic]int, 0, n*n, context.temp_allocator)
+	for s, k in h.span do if s[2] < 0 && (k < n || k >= n*n - n || k%n == 0 || k%n == n - 1) {
+		seen[k] = true
+		append(&queue, k)
+	}
+	for wet in ([2]bool{true, false}) do for i := 0; i < len(queue); i += 1 {
+		k := queue[i]
+		for j in ([4]int{k - n, k + n, k - 1, k + 1}) {
+			if j < 0 || j >= n*n || abs(j%n - k%n) > 1 || seen[j] do continue
+			s := h.span[j]
+			if s[2] >= 0 && (s[1] <= s[0] || (s[0] < 0) != wet) do continue
+			seen[j] = true
+			append(&queue, j)
+		}
+	}
+	// Demand a patch of water under sound rock. On a low headland the whole cut
+	// can otherwise be an open trench across the beach. Mark the nearest such block
+	// to the middle, so the printed coordinates still work with --why after a bend.
+	roofed, nearest := 0, f64(1e9)
+	for &s, k in h.span {
+		if !seen[k] do s[0], s[1] = 0, 0
+		if s[0] >= 0 || s[1] < 3 || s[2] - s[1] < 2 do continue
+		roofed += 1
+		p := [2]f64{f64(h.x0) + f64(k%n), f64(h.z0) + f64(k/n)}
+		if d := math.hypot(p.x - middle.x, p.y - middle.y); d < nearest do nearest, at = d, p
+	}
+	return at, roofed >= 12
+}
+
 // Draw a hollow's size from the seed, find its outline in the ground and record it. False if
 // no rock is left to carve.
 hollow_carve :: proc(kind: Feature_Kind, c: int, at: [2]f64) -> bool {
@@ -533,16 +612,25 @@ hollow_carve :: proc(kind: Feature_Kind, c: int, at: [2]f64) -> bool {
 		}
 		middle = mouth + along*f64(reach/2)
 	}
-	half := i32(reach/2 + deep + 6) if kind != .Cave else i32(reach/2 + 8)
+	half := i32(reach/2 + deep + 6)
 	h := Hollow{feature = len(region.features), x0 = i32(math.floor(middle.x)) - half, z0 = i32(math.floor(middle.y)) - half, w = 2*half}
 	n := int(h.w)
 	h.span = make([][3]i16, n*n)
-	far := make([]f32, n*n, context.temp_allocator)   // metres from where the open air reaches the floor
+	far: []f32   // metres from where the open air reaches the floor
+	if kind != .Cave do far = make([]f32, n*n, context.temp_allocator)
 	contrast, contact := contact_at(c)
-	strong := int(rocks.bed[clamp(int(contact + 0.5 - stack_base(contact + 0.5, grid_under(g, c)) - STACK_LO), 0, STACK_LEN - 1)])
+	strong := int(rocks.bed[stack_index(contact + 0.5, grid_under(g, c))])
 	for k in 0..<n*n {
 		x, z := f64(h.x0 + i32(k%n)) + 0.5, f64(h.z0 + i32(k/n)) + 0.5
 		gr := ground(x, z, 1)
+		if kind == .Cave {
+			t, a := f32((x - mouth.x)*along.x + (z - mouth.y)*along.y), f32((z - mouth.y)*along.x - (x - mouth.x)*along.y)
+			floor, roof := cave_section(c, t, a, reach, deep, high, gr.under)
+			top := i16(math.round(gr.h))
+			if gr.h < SEA_SURFACE do top = min(top, -1)   // as in gen_columns
+			h.span[k] = {i16(math.round(floor)), i16(math.round(roof)), top}
+			continue
+		}
 		floor, roof := row.floor, row.floor + high*(1 + 0.25*fbm(x, z, 16, 1, 2, seed + 723))
 		if kind == .Shelter {   // its roof is the underside of the strong bed, wherever that lies here
 			b := bed_base(strong, gr.under)
@@ -554,7 +642,7 @@ hollow_carve :: proc(kind: Feature_Kind, c: int, at: [2]f64) -> bool {
 		far[k] = 0 if h.span[k][2] <= h.span[k][0] + 1 else 1e9
 	}
 	// How far each metre lies from the open air, by two sweeps across the square.
-	for pass in 0..<2 do for j in 0..<n do for i in 0..<n {
+	if kind != .Cave do for pass in 0..<2 do for j in 0..<n do for i in 0..<n {
 		x, y := i if pass == 0 else n - 1 - i, j if pass == 0 else n - 1 - j
 		s := 1 if pass == 0 else -1
 		for o in ([4][3]f32{{-1, 0, 1}, {0, -1, 1}, {-1, -1, 1.41}, {1, -1, 1.41}}) {
@@ -562,18 +650,21 @@ hollow_carve :: proc(kind: Feature_Kind, c: int, at: [2]f64) -> bool {
 			if u >= 0 && v >= 0 && u < n && v < n do far[y*n + x] = min(far[y*n + x], far[v*n + u] + o.z)
 		}
 	}
+	if kind == .Cave {
+		ok: bool
+		middle, ok = cave_open(h, middle)
+		if !ok {
+			delete(h.span)
+			return false
+		}
+	}
 	carved: f32
 	for k in 0..<n*n {
 		x, z := f64(h.x0 + i32(k%n)) + 0.5, f64(h.z0 + i32(k/n)) + 0.5
 		s := &h.span[k]
 		floor, roof := f32(s[0]), f32(s[1])
-		if kind == .Cave {   // a slot along the crack, wandering a little, narrowing and rising to its end
-			t, a := f32((x - mouth.x)*along.x + (z - mouth.y)*along.y), f32((z - mouth.y)*along.x - (x - mouth.x)*along.y) - 1.5*fbm(x*along.x + z*along.y, 0, 12, 1, 2, seed + 724)
-			wide := deep/2*(1 - math.pow(clamp(t/reach, 0, 1), 3))*(0.8 + 0.4*fbm(x, z, 3, 1, 2, seed + 725))
-			q := clamp(t/reach, 0, 1)
-			floor += 3*smoothstep(0.6, 1, q)
-			roof = row.floor + high*math.sqrt(max(1 - a*a/max(wide*wide, 0.01), 0))*(1 - 0.5*q*q) + 1.5*fbm(x, z, 4, 1, 1, seed + 727)   // a tall slot, ragged where blocks broke from its roof
-			if t < -6 || abs(a) >= wide do roof = floor
+		if kind == .Cave {
+			if roof <= floor do continue
 		} else {   // deepest at its middle and tapering to its ends, its back ragged, rounded in section
 			ends := smoothstep(0, 0.4, 1 - f32(math.hypot(x - at.x, z - at.y))/(reach/2))
 			q := far[k]/max(deep*ends*(0.8 + 0.4*fbm(x, z, 5, 1, 2, seed + 726)), 0.01)

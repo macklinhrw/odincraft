@@ -37,15 +37,15 @@ GROUND_PLANTS := [Plant_Kind]Ground_Plant{
 		{{.Over_Water, 0.3, 1.4, 0.4}}},
 	.Susuki = {"susuki", "tall susuki grass stands where wind, salt or a slide keep the wood open", true, {0.65, 0.8}, 0.5, 9, 0, SOIL_COVERS, {.Windy, .Fresh, .Alder},
 		{{.Canopy, -ANY, 0.5, 0.25}}},
-	.Bamboo = {"dwarf bamboo", "dwarf bamboo spreads in dense patches through the grass of windy ground", false, {1, 1.3}, 0.45, 18, 0, SOIL_COVERS, {.Windy}, {}},
+	.Bamboo = {"dwarf bamboo", "dwarf bamboo spreads in dense patches through windy grass and cool woods", false, {1, 1.3}, 0.45, 18, 0, SOIL_COVERS, {.Windy} + FORESTS, {}},
 	.Bracken = {"bracken", "bracken takes the light of open grass and of gaps in the wood", true, {0.6, 0.8}, 0.3, 12, 0, SOIL_COVERS, FORESTS + {.Windy, .Alder},
 		{{.Canopy, -ANY, 0.35, 0.2}}},
-	.Fern = {"ferns", "evergreen ferns of the laurel forest's floor, thick in its half shade and thinning where the canopy closes", false, {0.8, 1}, 0.35, 7, 0, {.Litter, .Grass}, FORESTS + {.Alder},
+	.Fern = {"ferns", "ferns thicken on wet ground in half shade and thin where the canopy closes", false, {0.8, 1}, 0.55, 7, 0, {.Litter, .Grass}, FORESTS + {.Alder},
 		{{.Canopy, 0.2, 0.75, 0.35}}},
 	.Shrub = {"evergreen shrubs", "aoki and other shrubs that keep their leaves grow up in the forest's shade", false, {0.9, 1.2}, 0.08, 10, 0, {.Litter, .Grass}, FORESTS,
-		{{.Canopy, 0.4, ANY, 0.3}}},
+		{{.Warmth, 85, ANY, 6}, {.Canopy, 0.4, ANY, 0.3}}},
 	.Ardisia = {"manryō", "manryō, a knee-high shrub that holds red berries through the winter, in deep shade", false, {0.7, 0.9}, 0.05, 6, 0, {.Litter, .Grass}, FORESTS,
-		{{.Canopy, 0.6, ANY, 0.3}}},
+		{{.Warmth, 85, ANY, 6}, {.Canopy, 0.6, ANY, 0.3}}},
 	.Forest_Grass = {"forest grass", "mondo grass, sedges and grasses on the moist floor of valley woods", false, {0.6, 0.8}, 0.3, 6, 0, {.Grass}, {.Valley}, {}},
 	.Grass = {"grass", "short grasses and chigaya between the susuki", false, {0.7, 0.9}, 0.35, 5, 0, SOIL_COVERS, {.Windy, .Fresh, .Alder}, {}},
 	.Knotweed = {"itadori", "itadori, a knotweed, is first onto the rubble and raw ground a slide laid bare, with the susuki", false, {0.9, 1.2}, 0.25, 8, 0, SOIL_COVERS + RUBBLE, {},
@@ -55,6 +55,13 @@ GROUND_PLANTS := [Plant_Kind]Ground_Plant{
 		{{.Beach, -ANY, -0.3, 0.3}, {.Inland, -ANY, 60, 30}}},
 	.Vitex = {"hamagō", "hamagō, a low shrub that creeps over the dunes behind the sedge", false, {0.8, 1}, 0.15, 8, 0, {.Dune}, {.Coast}, {{.Inland, 20, ANY, 20}}},
 	.Flower = {"nigana", "nigana and other yellow daisies flower in open grass in spring", false, {0.8, 1}, 0.03, 4, 0, {.Susuki, .Dune, .Grass}, {.Windy, .Coast, .Fresh}, {}},
+}
+
+// Within the wood, as distinct from the same plants in open grass.
+// Bamboo keeps its windy sites. Ferns thin out on the dry side of a ridge.
+WOOD_FLOOR := #partial [Plant_Kind][]Window{
+	.Bamboo = {{.Warmth, -ANY, 85, 6}},
+	.Fern = {{.Dryness, -ANY, 0.25, 0.55}},
 }
 
 // The plant standing on a column, if one does, and the chance each row had there. `m` is what
@@ -70,6 +77,7 @@ plant_at :: proc(p: ^Point, m: Mat, com: Maybe(Community_Kind), chances: ^[Plant
 		// patches and is missing from others, as plants spreading by runners and seed do.
 		clumps := 1.6*smoothstep(0.3, 0.7, 0.5 + fbm(p.x, p.z, f64(row.clump), 1, 2, seed + 820 + u32(i)))
 		chance := min(row.share*clumps*host(row.host, p), 1)
+		if grows && k in FORESTS do chance *= host(WOOD_FLOOR[i], p)
 		if chances != nil do chances[i] = chance
 		if u < chance && chances == nil do return i, true
 		if u < chance && !ok do kind, ok = i, true
@@ -83,8 +91,8 @@ canopy_at :: proc(x, z: f64) -> f32 {
 	k, c := community_at(x, z, 1)
 	if land.community[c] == 255 do return 0
 	spacing, _, old := stand(land.age[c])
-	if gap, _, ago := gap_at(x, z, old); gap do return cover(k, spacing)*ago/STANDS.refill
-	return cover(k, spacing)
+	if gap, _, ago := gap_at(x, z, old, land.age[c]); gap do return cover(k, c, spacing)*ago/STANDS.refill
+	return cover(k, c, spacing)
 }
 
 // Metres of the ground over the still water it lies in or beside, or else over a slow stream
@@ -144,6 +152,10 @@ plants_upload :: proc(dev: ^sdl.GPUDevice, c: ^Chunk, wt: ^Water) -> (drowned: i
 
 // The ground plant at a point, in a sentence, as --why prints it.
 plant_words :: proc(p: ^Point, m: Mat, com: Maybe(Community_Kind)) {
+	f := floor_at(p.x, p.z)
+	p.roof = f.roof
+	if f.roof > 0 do fmt.printfln("above the forest floor, %d of 9 columns hold leaves at least three metres up", f.roof - 1)
+	if f.moss > 0 do fmt.printfln("moss on the sheltered surface, cover strength %d of 15", f.moss)
 	chances: [Plant_Kind]f32
 	kind, ok := plant_at(p, m, com, &chances)
 	best := Plant_Kind.Reed

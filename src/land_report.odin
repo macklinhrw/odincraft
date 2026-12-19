@@ -200,6 +200,7 @@ land_map :: proc(path, overlay: string) {
 					case .Kinds: col = map_colour(Mat(v))*shade
 					case .Soils: col = SOILS[int(v)].colour*shade
 					case .Plants: col = COMMUNITIES[Community_Kind(v)].colour*shade
+					case .Floras: col = FLORAS[int(v)].colour*shade
 					case .Zones: col = ZONES[int(v)].colour*shade
 					case .Wheel:
 						a := math.to_radians(v)

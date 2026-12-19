@@ -46,6 +46,7 @@ Water :: struct {
 	awake:          [WATER_SPAN*WATER_SPAN]bool,     // something is still moving here
 	wet:            [WATER_SPAN*WATER_SPAN]bool,     // there is water here
 	stale:          [WATER_SPAN*WATER_SPAN]bool,     // the surface no longer matches the water
+	refresh:        [WATER_SPAN*WATER_SPAN]bool,     // rebuild after first solving newly opened edges
 	unbuilt:        [WATER_SPAN*WATER_SPAN]bool,     // loaded, and its surface has not been built yet
 	turn:           int,      // where the next round of rebuilding starts
 	behind:         f64,      // seconds of stepping owed
@@ -103,8 +104,12 @@ column_floor :: proc(blocks: []Mat, h, y_base, x, z: i32) -> (floor: f32, roofed
 	return f32(y_base), false
 }
 
-water_wake :: proc(wt: ^Water, cx, cz: i32) {
-	for dz in i32(-1)..=1 do for dx in i32(-1)..=1 do wt.awake[water_slot(cx + dx, cz + dz)] = true
+water_wake :: proc(wt: ^Water, cx, cz: i32, changed := false) {
+	for dz in i32(-1)..=1 do for dx in i32(-1)..=1 {
+		s := water_slot(cx + dx, cz + dz)
+		wt.awake[s] = true
+		wt.refresh[s] ||= changed
+	}
 }
 
 // Ground moved under a column. Water standing on ground that rose is pushed out.
@@ -135,7 +140,7 @@ water_load :: proc(wt: ^Water, c: ^Chunk, b: ^Built) {
 	wt.stale[s], wt.mask_stale = true, true
 	wt.wet[s] = true   // until a step finds otherwise
 	if fresh do wt.unbuilt[s] = true
-	water_wake(wt, c.key.x, c.key.z)
+	water_wake(wt, c.key.x, c.key.z, true)
 }
 
 // Chunks whose water has not been drawn yet.
@@ -153,10 +158,11 @@ water_unload :: proc(wt: ^Water, dev: ^sdl.GPUDevice, c: ^Chunk) {
 		for x in 0..<i32(CHUNK) {
 			i := water_cell(c.key.x*CHUNK + x, c.key.z*CHUNK + z)
 			wt.floor[i], wt.depth[i] = WALL, 0
+			wt.flow_x[i], wt.flow_z[i] = 0, 0
 		}
 	}
 	wt.mask_stale = true
-	water_wake(wt, c.key.x, c.key.z)
+	water_wake(wt, c.key.x, c.key.z, true)
 }
 
 // A block changed at a column: find its ground again.
@@ -169,7 +175,7 @@ water_refloor :: proc(wt: ^Water, x, z: i32) {
 	water_set_floor(wt, water_cell(x, z), floor)
 	wt.roof[water_cell(x, z)] = roofed
 	wt.stale[s] = true
-	water_wake(wt, cx, cz)
+	water_wake(wt, cx, cz, true)
 }
 
 // Depth of water crossing from column a to column b in one step; negative the other way.
@@ -257,7 +263,10 @@ water_step :: proc(wt: ^Water) {
 		s := water_slot(cx, cz)
 		wt.awake[s] = change > 0.0002
 		wt.wet[s] = wet
-		wt.stale[s] ||= redraw
+		// Supplied columns can have the same depth before and after a
+		// neighbour loads, while their velocity changed from zero.
+		wt.stale[s] ||= redraw || wt.refresh[s] && wet
+		wt.refresh[s] = false
 	}
 	for c in work do if wt.awake[water_slot(c.key.x, c.key.z)] do water_wake(wt, c.key.x, c.key.z)
 }

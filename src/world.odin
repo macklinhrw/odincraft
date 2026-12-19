@@ -413,7 +413,7 @@ world_block :: proc(w: ^World, x, y, z: i32) -> (m: Mat, known: bool) {
 // is solid: what gen_volume would have put there. The chunk's island must be bound; the open sea,
 // where there is none, is sand to the bottom.
 under_rock :: proc(c: ^Chunk, k: int, y: i32, sea: bool) -> Mat {
-	return .Sand if sea else crushed(rock_in(f32(y) + 0.5, c.under[k], 0), c.under[k])
+	return .Sand if sea else block_rock(f32(y) + 0.5, c.under[k], 0)
 }
 
 // Change one block. The edit is remembered for as long as the program runs.

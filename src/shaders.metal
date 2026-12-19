@@ -580,7 +580,7 @@ struct WaterV {
     float3 rel;
     float2 river;   // x: -1 to 1 across a river ribbon, y: 1 for river water down to 0 for the sea
     float2 flow;    // metres a second, where the water is simulated
-    float3 kind;    // x: 1 for simulated water, y: 0 for level water to 1 for falling, z: depth
+    float3 kind;    // x: local, y: 0..1 churn, 2..3 impact foam, 4+ discharge per metre, z: depth or lip half-width
     float roof;     // the share of it under a roof of rock
     float clip [[clip_distance]];
 };
@@ -665,11 +665,37 @@ fragment float4 fs_water(WaterV in [[stage_in]], constant Frame &f [[buffer(0)]]
     float t = f.sun.w;
 
     // Drawn water gives way to simulated water, chunk by chunk. The record of which chunks
-    // are simulated wraps around every 32 chunks, so only the 32 around the camera count.
+    // are simulated wraps around every 32 chunks, so only those around the streaming focus count.
     if (in.kind.x < 0.5) {
         int2 chunk = int2(floor(w / 32.0));
-        int2 away = chunk - int2(floor(f.cam.xz / 32.0));
+        int2 away = chunk - int2(floor((f.cam.xz + f.focus.xz) / 32.0));
         if (all(abs(away) < 16) && simulated.read(uint2(chunk & 31)).r > 0.5) discard_fragment();
+    }
+
+    // A sheet carries position across the lip, seconds since leaving it,
+    // lip half-width and discharge per metre. Sample the instant a parcel
+    // left, so the strands accelerate with the falling sheet and spray.
+    if (in.kind.y > 3.5) {
+        float age = in.flow.y, left = t - age;
+        float u = in.flow.x * in.kind.z;
+        float seed = in.kind.z * 43.3;
+        float broken = smoothstep(0.2, 2.7, age);
+        float swell = vnoise(float2(u * 2.9 + seed, left * 2.7));
+        u += 0.085 * (swell - 0.5) * (1.0 + broken);
+        float feeds = vnoise(float2(u * 2.8 + seed, left * 0.43));
+        float strands = vnoise(float2(u * 13.0, left * 6.6 + seed));
+        float fine = mix(vnoise(float2(u * 28.0 + seed, left * 17.1)), 0.5, smoothstep(0.012, 0.045, fwidth(u)));
+        float body = feeds * 0.38 + swell * 0.22 + strands * 0.25 + fine * 0.15;
+        body += 0.10 * smoothstep(0.004, 0.03, in.kind.y - 4.0);
+        float edge = 1.0 - smoothstep(0.76, 1.03, abs(in.flow.x) + 0.2 * (swell - 0.5));
+        float air = smoothstep(-0.05, 0.57, age);
+        float opacity = edge * mix(0.55, smoothstep(0.22 + 0.16 * broken, 0.69, body), air);
+        float3 sky = sky_ambient(float3(0, 1, 0), f.sun.xyz, f.weather.x);
+        float shade = cloud_shade(in.rel, f, lifted, smp);
+        float3 white = float3(0.71, 0.79, 0.83) * (sun_light(f.sun.xyz) * 0.23 * shade + mix(sky, float3(dot(sky, float3(0.333))), 0.6));
+        float3 fresh = 0.13 * white + float3(0.018, 0.060, 0.059) * daylight(f.sun.xyz);
+        float3 col = mix(fresh, white, saturate(air * 0.69 + (body - 0.24) * 0.55));
+        return finish(apply_fog(col, in.rel, in.position.xy, f, lifted, smp, seen), in.position.xy, opacity);
     }
 
     // Still water: a few crossing ripples.
@@ -716,19 +742,12 @@ fragment float4 fs_water(WaterV in [[stage_in]], constant Frame &f [[buffer(0)]]
 
     float3 geometric = normalize(cross(dfdx(in.rel), dfdy(in.rel)));
     float3 whitish = float3(0.55, 0.62, 0.68) * (sun_light(sun) * 0.3 * shade + sky_ambient(float3(0, 1, 0), sun, f.weather.x));
-    // A fall's own water (falls_make, rivers.odin): strands streaming down, nearly solid where
-    // much water crosses the lip, with gaps where little does; and where it lands, foam carried
-    // off by the flow, thinning away from the fall.
+    // Foam carried away from the impact.
     if (in.kind.y > 1.5) {
-        float y = in.rel.y + f.cam.y;
-        float u = dot(w, normalize(float2(-geometric.z, geometric.x) + 1e-4));
-        float strands = 0.6 * vnoise(float2(u * 2.5, y * 0.15 + t * 1.8)) + 0.4 * vnoise(float2(u * 8.0, y * 0.5 + t * 5.0));
-        float solid = smoothstep(0.4, 1.3, speed);
-        float a = in.kind.y > 3.5 ? mix(smoothstep(0.3, 0.65, strands), 0.6 + 0.4 * strands, solid)
-                                  : smoothstep(0.2, 0.5, carried - 0.6 + 0.8 * (in.kind.y - 2.0)) * (in.kind.y - 2.0);
+        float a = smoothstep(0.2, 0.5, carried - 0.6 + 0.8 * (in.kind.y - 2.0)) * (in.kind.y - 2.0);
         float3 sky = sky_ambient(float3(0, 1, 0), sun, f.weather.x);   // broken water is white: it takes the sky's light, not its colour
         float3 white = float3(0.86, 0.89, 0.91) * (sun_light(sun) * 0.35 * shade + mix(sky, float3(dot(sky, float3(0.333))), 0.6));
-        return finish(apply_fog(white * (0.75 + 0.35 * strands), in.rel, in.position.xy, f, lifted, smp, seen), in.position.xy, 0.92 * a);
+        return finish(apply_fog(white * (0.75 + 0.35 * carried), in.rel, in.position.xy, f, lifted, smp, seen), in.position.xy, 0.92 * a);
     }
 
     // White water. On a fall it runs down in streaks. On the level it is foam carried by

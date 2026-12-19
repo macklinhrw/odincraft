@@ -24,6 +24,8 @@ LIFT, RICH = 1.12, 1.18   # the game's colours, a little brighter and richer on 
 # material: (top tile, side tile, turns of a quarter, contrast kept). A tile's name is its file.
 OAK, DARK, GREY, SPRUCE = "default_tree", "mcl_core_log_big_oak", "default_acacia_tree", "mcl_core_log_spruce"
 TILES = {
+    "Birch_Leaves": ("mcl_core_leaves_birch", None, 0, 1), "Alder_Leaves": ("default_acacia_leaves", None, 0, 1),
+    "Peat": ("mcl_core_dirt_podzol_top", "mcl_lush_caves_rooted_dirt", 0, 0.82),
     "Grass": ("mcl_lush_caves_moss_block", None, 0, 1), "Susuki": ("mcl_core_grass_block_top", None, 0, 1), "Dune": ("mcl_pale_oak_moss", None, 0, 1),
     "Dirt": ("mcl_core_coarse_dirt", None, 0, 1), "Loam": ("mcl_lush_caves_rooted_dirt", None, 0, 1), "Litter": ("mcl_core_dirt_podzol_top", None, 0, 1),
     "Silt": ("mcl_mud_packed_mud", "mcl_mud", 0, 1), "Red_Clay": ("hardened_clay", None, 0, 1), "Ash": ("mcl_colorblocks_concrete_powder_grey", None, 0, 1),

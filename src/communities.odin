@@ -39,13 +39,13 @@ soil_at :: proc(p: ^Point) -> (row: int, depth: f32) {
 // A species: its bark and leaf blocks, the envelope its crown fills, its height to the crown's
 // top and the crown's radius in metres, and how the tree grower (grow) builds it: stems from
 // the ground, which fork into limbs or keep a leader the limbs leave in tiers, each limb carrying
-// a lobe of leaves at its end. The cast is the evergreen wood of the warm islands of southern
-// Japan, and the forms are from docs/interesting-world/notes/real-vegetation.md.
-Tree_Kind :: enum u8 { Tabu, Shii, Camellia, Hisakaki, Pine, Scrub, Alder }
+// a lobe of leaves at its end. See docs/interesting-world/notes/real-vegetation.md and
+// woods-up-close.md for the reference forms.
+Tree_Kind :: enum u8 { Tabu, Shii, Camellia, Hisakaki, Pine, Scrub, Alder, Birch, Fir, Tree_Fern }
 Species :: struct {
 	name:           string,
 	bark, leaf:     Mat,
-	crown:          enum u8 { Broad, Dome, Oval, Flat, Bush },   // the envelope, which far crowns draw
+	crown:          enum u8 { Broad, Dome, Oval, Flat, Bush, Spire, Fronds },   // the envelope, which far crowns draw
 	height, radius: [2]i32,
 	stems:          [2]i32,   // stems from the ground
 	fork:           f32,      // share of the height where a stem gives out into its limbs, or where a leader's first tier leaves it
@@ -74,7 +74,12 @@ SPECIES := [Tree_Kind]Species{
 	// tobira and other bushes, rounded from the ground up, cut into a wedge by the wind
 	.Scrub    = {"scrub", .Wood, .Scrub_Leaves, .Bush, {1, 3}, {1, 2}, {1, 1}, 0, false, {0, 0}, 0, 1, 1, 0, 0.6, 0},
 	// Alnus sieboldiana: a sinuous grey stem forking low, spreading limbs, a rounded crown
-	.Alder    = {"alder", .Grey_Bark, .Scrub_Leaves, .Dome, {6, 10}, {2, 3}, {1, 1}, 0.35, false, {2, 3}, 0.6, 0.55, 0.8, 0.1, 0.1, 0.4},
+	.Alder    = {"alder", .Grey_Bark, .Alder_Leaves, .Dome, {6, 10}, {2, 3}, {1, 1}, 0.35, false, {2, 3}, 0.6, 0.55, 0.8, 0.1, 0.1, 0.4},
+	// The cool mixed forest and the sheltered subtropical understory. These
+	// share the existing bark and leaf blocks, but have their own silhouettes.
+	.Birch = {"birch", .Grey_Bark, .Birch_Leaves, .Oval, {9, 15}, {3, 4}, {1, 1}, 0.42, false, {3, 5}, 0.58, 0.47, 1.2, 0.09, 0.14, 0.45},
+	.Fir = {"fir", .Pine_Bark, .Pine_Needles, .Spire, {13, 20}, {3, 4}, {1, 1}, 0.28, true, {10, 15}, 0.7, 0.53, 0.75, 0.025, 0.04, 0.1},
+	.Tree_Fern = {"tree fern", .Wood, .Scrub_Leaves, .Fronds, {5, 9}, {2, 3}, {1, 1}, 0.8, false, {6, 9}, 1, 0, 0, 0.08, 0.1, 0.15},
 }
 
 // The plant communities, which compete for ground in a race (race, fields.odin). A row brings
@@ -87,43 +92,98 @@ Community :: struct {
 	weight, patch:   f32,          // its weight in the race, and the size of its patches, metres
 	hosts:           [][]Window,   // it takes the best of them; with none it holds everywhere
 	density, bushes: f32,
-	trees:           [len(Tree_Kind)]f32,   // tabu, shii, camellia, hisakaki, pine, scrub, alder
+	trees:           Shares,
 	cover:           Mat,
 	colour:          [3]f32,
 }
 
 COMMUNITIES := [Community_Kind]Community{
-	.Valley = {"valley forest", "tall tabu trees stand in the deep moist soil of valley floors and hollows", 4, 150,
-		{{{.Cold, -ANY, 3, 3}, {.Slope, -ANY, 0.2, 0.1}}, {{.Humped, -ANY, -8, 4}, {.Wetness, 0.35, ANY, 0.1}}}, 0.7, 0.08, {0.8, 0.2, 0, 0, 0, 0, 0}, .Grass, {0.45, 0.85, 0.30}},
-	.Slope = {"laurel forest", "shii and tabu close over the slopes wherever nothing else does better, with camellia under them", 1, 400,
-		{}, 0.85, 0.1, {0.15, 0.7, 0.15, 0, 0, 0, 0}, .Litter, {0.10, 0.42, 0.16}},
+	.Valley = {"valley forest", "deep moist soil on valley floors and in hollows supports tall trees", 4, 150,
+		{{{.Cold, -ANY, 3, 3}, {.Slope, -ANY, 0.2, 0.1}}, {{.Humped, -ANY, -8, 4}, {.Wetness, 0.35, ANY, 0.1}}}, 0.7, 0.08, #partial Shares{.Tabu = 0.8, .Shii = 0.2}, .Grass, {0.45, 0.85, 0.30}},
+	.Slope = {"laurel forest", "wood closes over the slopes wherever nothing else does better", 1, 400,
+		{}, 0.85, 0.1, #partial Shares{.Tabu = 0.15, .Shii = 0.7, .Camellia = 0.15}, .Litter, {0.10, 0.42, 0.16}},
 	// A hump or thin soil is dry where the rain is not so much for the warmth that it stays moist: where
 	// the year's warmth could draw under a third of the rain (dryness), about 3,000 to 4,500 mm a year at
 	// 17 °C, a crest carries the slope's forest, as the windward ridges of Yakushima's wet east do (a
 	// guess at where; climate.odin).
-	.Ridge = {"ridge wood", "a low wood of small-leaved evergreens and pine holds dry humps and thin soil over rock", 3, 250,
-		{{{.Humped, 4, ANY, 3}, {.Wetness, -ANY, 0.25, 0.1}, {.Dryness, 0.35, ANY, 0.12}}, {{.Soil_Depth, -ANY, 0.5, 0.25}, {.Dryness, 0.35, ANY, 0.12}}}, 0.6, 0.1, {0, 0.1, 0.1, 0.6, 0.2, 0, 0}, .Litter, {0.20, 0.55, 0.60}},
+	.Ridge = {"ridge wood", "a low wood holds dry humps and thin soil over rock", 3, 250,
+		{{{.Humped, 4, ANY, 3}, {.Wetness, -ANY, 0.25, 0.1}, {.Dryness, 0.35, ANY, 0.12}}, {{.Soil_Depth, -ANY, 0.5, 0.25}, {.Dryness, 0.35, ANY, 0.12}}}, 0.6, 0.1, #partial Shares{.Shii = 0.1, .Camellia = 0.1, .Hisakaki = 0.6, .Pine = 0.2}, .Litter, {0.20, 0.55, 0.60}},
 	.Windy = {"susuki grass and scrub", "sea wind and salt keep the trees out: tall grass, dwarf bamboo and wind-cut bushes", 4, 200,
-		{{{.Exposure, 0.8, ANY, 0.08}}}, 0.35, 0, {0, 0, 0, 0.1, 0.05, 0.85, 0}, .Susuki, {0.80, 0.80, 0.45}},
+		{{{.Exposure, 0.8, ANY, 0.08}}}, 0.35, 0, #partial Shares{.Hisakaki = 0.1, .Pine = 0.05, .Scrub = 0.85}, .Susuki, {0.80, 0.80, 0.45}},
 	.Coast = {"coast strand", "salt and blown sand behind the shore: black pine and tobira scrub over dune grass", 5, 150,
-		{{{.Inland, -ANY, 50, 40}, {.Cold, -ANY, 12, 8}}}, 0.3, 0, {0, 0, 0, 0, 0.55, 0.45, 0}, .Dune, {0.95, 0.85, 0.45}},
+		{{{.Inland, -ANY, 50, 40}, {.Cold, -ANY, 12, 8}}}, 0.3, 0, #partial Shares{.Pine = 0.55, .Scrub = 0.45}, .Dune, {0.95, 0.85, 0.45}},
 	// Raw ground a slide laid bare is taken first by susuki, then by alder, then by a young wood
 	// of tabu, and the old forest of shii is back after some eight centuries (Miyakejima's lava
 	// flows of known age; interesting-world/notes/real-vegetation.md).
 	.Fresh = {"susuki on raw ground", "susuki grass is first onto rock and rubble a slide laid bare", 40, 60,
-		{{{.Disturbed, -ANY, 30, 30}}}, 0.04, 0, {0, 0, 0, 0, 0, 1, 0}, .Susuki, {1.00, 0.55, 0.55}},
+		{{{.Disturbed, -ANY, 30, 30}}}, 0.04, 0, #partial Shares{.Scrub = 1}, .Susuki, {1.00, 0.55, 0.55}},
 	.Alder = {"alder scrub", "alders follow the grass onto raw ground and shade it for the forest to return", 12, 80,
-		{{{.Disturbed, -ANY, 120, 180}}}, 0.6, 0.1, {0, 0, 0, 0, 0, 0.2, 0.8}, .Susuki, {0.80, 1.00, 0.30}},
-	.Young = {"young wood", "tabu and small evergreens grow up through the alders, a darker and lower wood than the old forest round it", 8, 100,
-		{{{.Disturbed, -ANY, 400, 500}}}, 0.8, 0.12, {0.45, 0, 0.1, 0.25, 0, 0, 0.2}, .Litter, {0.30, 0.65, 0.55}},
+		{{{.Disturbed, -ANY, 120, 180}}}, 0.6, 0.1, #partial Shares{.Scrub = 0.2, .Alder = 0.8}, .Susuki, {0.80, 1.00, 0.30}},
+	.Young = {"young wood", "the returning trees grow up through the alders, a darker and lower wood than the old forest round it", 8, 100,
+		{{{.Disturbed, -ANY, 400, 500}}}, 0.8, 0.12, #partial Shares{.Tabu = 0.45, .Camellia = 0.1, .Hisakaki = 0.25, .Alder = 0.2}, .Litter, {0.30, 0.65, 0.55}},
 	// Where the water in the ground stands within a metre of the surface, on a valley floor or the flat
 	// at a bay's head, the trees of the forest cannot root: reeds and sedges take it, with a few alders.
 	.Marsh = {"reed marsh", "the water stands at the ground on this flat, too wet for the forest's trees to root: reeds and sedges, and a few alders", 40, 80,
-		{{{.Water_Table, -ANY, 1, 0.5}, {.Slope, -ANY, MARSH_FLAT, 0.01}}}, 0.03, 0, {0, 0, 0, 0, 0, 0, 1}, .Susuki, {0.80, 0.40, 0.75}},
+		{{{.Water_Table, -ANY, 1, 0.5}, {.Slope, -ANY, MARSH_FLAT, 0.01}}}, 0.03, 0, #partial Shares{.Alder = 1}, .Susuki, {0.80, 0.40, 0.75}},
 }
-crowns: [Community_Kind]f32   // the mean radius of a community's crowns, metres
+Shares :: [Tree_Kind]f32
+Mix :: struct {
+	trees:  Shares,
+	radius: f32,   // mean crown radius, for the canopy seen from far off
+}
+mix_of :: proc "contextless" (shares: Shares) -> (m: Mix) {
+	m.trees = shares
+	for share, s in shares do m.radius += share*f32(SPECIES[s].radius[0] + SPECIES[s].radius[1])/2
+	return
+}
+local_mix: [Community_Kind]Mix
 @(init) crowns_init :: proc "contextless" () {
-	for com, k in COMMUNITIES do for share, s in com.trees do crowns[k] += share*f32(SPECIES[Tree_Kind(s)].radius[0] + SPECIES[Tree_Kind(s)].radius[1])/2
+	for com, k in COMMUNITIES do local_mix[k] = mix_of(com.trees)
+}
+
+// Keep the site (marsh, ridge, recovering wood, ...) even where the trees
+// change. The first matching row replaces its usual mix. The same land cell
+// supplies the near trees, far crowns, shade, place names and --why.
+Flora :: struct {
+	name: string,
+	within: bit_set[Community_Kind],
+	host: []Window,
+	trees: Shares,
+	colour: [3]f32,
+}
+FLORAS := [?]Flora{
+	{"local mix", {}, {}, {}, {0.45, 0.48, 0.40}},
+	{"high birch scrub", FORESTS, {{.Warmth, -ANY, 45, 4}}, #partial Shares{.Birch = 0.45, .Scrub = 0.55}, {0.8, 0.8, 0.4}},
+	{"cool ridge", {.Ridge, .Young}, {{.Warmth, -ANY, 85, 6}}, #partial Shares{.Birch = 0.6, .Fir = 0.15, .Scrub = 0.25}, {0.75, 0.62, 0.22}},
+	{"cool mixed wood", {.Valley, .Slope}, {{.Warmth, -ANY, 85, 6}}, #partial Shares{.Birch = 0.55, .Fir = 0.45}, {0.22, 0.56, 0.75}},
+	{"dry thicket", FORESTS, {{.Dryness, 1, ANY, 0.08}}, #partial Shares{.Hisakaki = 0.45, .Scrub = 0.55}, {0.85, 0.62, 0.35}},
+	{"subtropical ravine", {.Valley, .Slope}, {{.Warmth, 180, ANY, 6}, {.Wetness, 0.32, ANY, 0.12}, {.Exposure, -ANY, 0.55, 0.15}}, #partial Shares{.Tabu = 0.35, .Shii = 0.30, .Tree_Fern = 0.35}, {0.12, 0.60, 0.25}},
+	{"southern evergreen wood", {.Valley, .Slope, .Young}, {{.Warmth, 180, ANY, 6}}, #partial Shares{.Tabu = 0.30, .Shii = 0.55, .Hisakaki = 0.15}, {0.50, 0.78, 0.25}},
+	{"wet shoulder", {.Slope, .Ridge}, {{.Dryness, -ANY, 0.25, 0.035}, {.Exposure, 0.45, ANY, 0.12}, {.Humped, 0, ANY, 4}}, #partial Shares{.Shii = 0.35, .Hisakaki = 0.45, .Camellia = 0.20}, {0.25, 0.72, 0.63}},
+	{"rain-soaked wood", {.Slope, .Ridge}, {{.Dryness, -ANY, 0.25, 0.035}}, #partial Shares{.Shii = 0.60, .Tabu = 0.25, .Camellia = 0.15}, {0.05, 0.55, 0.52}},
+}
+
+// A failed crossing leaves room for the trees that reached the island.
+// Where no canopy species reached it the low scrub remains.
+island_mix :: proc(shares: Shares, missing: bit_set[Tree_Kind]) -> Mix {
+	left, total := shares, f32(0)
+	for &v, s in left {
+		if s in missing do v = 0
+		total += v
+	}
+	if total == 0 do left[.Scrub] = 1
+	else do for &v in left do v /= total
+	return mix_of(left)
+}
+
+wood_at :: proc(k: Community_Kind, c: int) -> Mix {
+	if f := land.flora[c]; f != 0 do return land.mix[f]
+	return local_mix[k]
+}
+
+flora_at :: proc(p: ^Point, k: Community_Kind, draw: f32) -> u8 {
+	for f, i in FLORAS do if k in f.within && host(f.host, p) > draw do return u8(i)
+	return 0
 }
 
 // The community at a point: the race's winner on the land's grid, read a little way off by
@@ -139,6 +199,10 @@ plants_init :: proc() {
 	started := time.now()
 	n := land.n
 	land.community, land.age = make([]u8, n*n), make([]f32, n*n)
+	land.flora = make([]u8, n*n)
+	missing: bit_set[Tree_Kind]
+	for sp, s in SPECIES do if dispersal_of(sp.name) >= 0 && !came(sp.name).reached do missing += {s}
+	for f, i in FLORAS do if i > 0 do land.mix[i] = island_mix(f.trees, missing)
 	soil := make([]u8, n*n, context.temp_allocator)   // each cell's row in SOILS
 	shared(n, rows(n), &soil, proc(soil: ^[]u8, lo, hi: int) {
 		n := land.n
@@ -148,6 +212,7 @@ plants_init :: proc() {
 			p := Point{x = (f64(c%n) + 0.5)*LAND_CELL - region.size/2, z = (f64(c/n) + 0.5)*LAND_CELL - region.size/2, cell = LAND_CELL}
 			k, _, _ := race(&p)
 			land.community[c] = u8(k)
+			land.flora[c] = flora_at(&p, k, hash01(i32(c%n), i32(c/n), seed + 602))
 			land.age[c] = stand_draw(p.x, p.z, c)
 			row, _ := soil_at(&p)
 			soil[c] = u8(row)
@@ -157,10 +222,13 @@ plants_init :: proc() {
 	for c in 0..<n*n do if !land.grid.sea[c] {
 		ages[0 if land.age[c] < 50 else 1 if land.age[c] < 200 else 2] += 1
 		count[Community_Kind(land.community[c])] += 1
+		land.flora_count[land.flora[c]] += 1
 		soils[soil[c]] += 1
 	}
 	fmt.printf("plants in %.0f ms:", time.duration_milliseconds(time.since(started)))
 	for k, i in count do fmt.printf(" %s %.0f%%", COMMUNITIES[i].name, 100*f32(k)/f32(len(land.grid.order)))
+	fmt.print("; woods by climate:")
+	for cells, i in land.flora_count do if i > 0 && cells > 0 do fmt.printf(" %s %d cells", FLORAS[i].name, cells)
 	fmt.print("; soil:")
 	for k, i in soils do fmt.printf(" %s %.0f%%", SOILS[i].name, 100*f32(k)/f32(len(land.grid.order)))
 	fmt.printfln("; stands: young (under 50 years) %.0f%%, middle %.0f%%, old (200 and more) %.0f%%", 100*f32(ages[0])/f32(len(land.grid.order)), 100*f32(ages[1])/f32(len(land.grid.order)), 100*f32(ages[2])/f32(len(land.grid.order)))

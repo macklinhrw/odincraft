@@ -172,7 +172,7 @@ places_make :: proc() {
 	for f, i in region.features do #partial switch f.kind {
 	case .Fall:
 		h, area := f.measured[0].value, f.measured[1].value
-		add(.Fall, f.at, f.level + 1, h*math.sqrt(river_half(area*1e6)/2), math.sqrt(h*2*river_half(area*1e6)), i, fall_rock(f), fmt.aprintf("a fall %.0f m high over %v, draining %.2f km² (%.2f m³/s)%s", h, fall_rock(f), area, f.size,
+		add(.Fall, f.at, f.level + 1, h*math.sqrt(river_half(f.size)/2), math.sqrt(h*2*river_half(f.size)), i, fall_rock(f), fmt.aprintf("a fall %.0f m high over %v, draining %.2f km² (%.2f m³/s)%s", h, fall_rock(f), area, f.size,
 			fmt.tprintf(", into a gorge %.0f m long", f.reach) if f.reach > 30 else ""))
 	case .Lake:
 		add(.Lake, f.at, f.level + 1, f.size/1e4, math.sqrt(f.size), i, landslide.rock, fmt.aprintf("a lake of %.1f ha, %.0f m deep, dammed %s years ago", f.size/1e4, f.measured[0].value, years(f.age)))
@@ -298,7 +298,7 @@ places_make :: proc() {
 // (its rock's colour, the tree of its wood, its size, what happened there, the wind, where it lies
 // on the island) and then its own word, each drawn by the place's own key, and none used twice.
 COLOURS := #partial [Mat]string{.Mudstone = "Grey", .Siltstone = "Brown", .Sandstone = "Yellow", .Grit = "Red", .Limestone = "White", .Basalt = "Black", .Scoria = "Red", .Rhyolite = "Pale", .Tuff = "White", .Reef = "White"}
-TREE_WORDS := [Tree_Kind]string{.Tabu = "Tabu", .Shii = "Shii", .Camellia = "Camellia", .Hisakaki = "", .Pine = "Pine", .Scrub = "", .Alder = "Alder"}   // a small tree with a long name, and bushes of no one kind, name nothing
+TREE_WORDS := [Tree_Kind]string{.Tabu = "Tabu", .Shii = "Shii", .Camellia = "Camellia", .Hisakaki = "", .Pine = "Pine", .Scrub = "", .Alder = "Alder", .Birch = "Birch", .Fir = "Fir", .Tree_Fern = "Fern"}   // a small tree with a long name, and bushes of no one kind, name nothing
 COUNTS := [?]string{"", "", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten"}
 JOINS :: " Grey White Pale Wind Slip Pine Old New High "   // words that join the one after them: Greytop, Windgap, from Windy; never Redhead or Blacktop
 
@@ -316,9 +316,9 @@ place_name :: proc(i: int) -> string {
 	if c.kind == .Slide && ponds >= 3 do return fmt.aprintf("the %s Ponds", COUNTS[min(ponds, 10)])
 	append(&words, Word{COLOURS[c.rock], 1.5})
 	if k := land.community[cell]; k != 255 && c.kind != .Crater {
-		share, tree := f32(0), 0
-		for s, t in COMMUNITIES[Community_Kind(k)].trees do if s > share do share, tree = s, t
-		append(&words, Word{TREE_WORDS[Tree_Kind(tree)], 3 if c.kind == .Wood else 1})
+		share, tree := f32(0), Tree_Kind.Tabu
+		for s, t in wood_at(Community_Kind(k), cell).trees do if s > share do share, tree = s, t
+		append(&words, Word{TREE_WORDS[tree], 3 if c.kind == .Wood else 1})
 	}
 	r := c.m/row.worth
 	if r >= 4 do append(&words, Word{row.big, 2})

@@ -319,7 +319,7 @@ Body :: struct {
 }
 
 // A land cell's cover and body (Grid.bodies, land.odin).
-Grid_Body :: struct { cover, roof: f32, body: Mat }
+Grid_Body :: struct { cover, roof: f32, body: Mat, weak: f32 }
 
 // Whether the island's rock has a cover or a body wide enough for the land's cells to hold, so its
 // grids keep them beside the stack's base: a dike is narrower than a cell and drops out.
@@ -469,10 +469,14 @@ rock_init :: proc(full: bool) {
 		return at
 	}
 	rocks.cover_at, rocks.cover_from = STACK_LEN, max(int)
+	split := max(int)
 	if rocks.cover == nil {
 		lay(&beds, story, STACK_LO, STACK_LO + STACK_LEN, seed + 301)
 	} else {
-		rocks.cover_at = lay(&beds, story, STACK_LO, STACK_LO + COVER_AT, seed + 301) - STACK_LO
+		// Begin the cover at an integral table entry. Its physical height
+		// remains the worn surface u.cover, independent of this padding.
+		rocks.cover_at = math.ceil(lay(&beds, story, STACK_LO, STACK_LO + COVER_AT, seed + 301) - STACK_LO)
+		split = len(beds)
 		lay(&beds, rocks.cover, 0, STACK_LEN - rocks.cover_at, seed + 305)
 	}
 
@@ -486,18 +490,24 @@ rock_init :: proc(full: bool) {
 			for b, i in beds do if b.thick < cell && (thin < 0 || b.thick < beds[thin].thick) do thin = i
 			if thin < 0 do break
 			into := thin + 1
-			if thin == len(beds) - 1 || (thin > 0 && beds[thin - 1].thick > beds[thin + 1].thick) do into = thin - 1
+			// A younger cover and the beds it cuts across are separate stacks.
+			if thin + 1 == split || thin == len(beds) - 1 || (thin > 0 && thin != split && beds[thin - 1].thick > beds[thin + 1].thick) do into = thin - 1
+			if split < len(beds) && thin < split do split -= 1
 			beds[into].thick += beds[thin].thick
 			ordered_remove(&beds, thin)
 		}
 		i, top := 0, f32(0)
 		for b, n in beds {
+			if n == split {
+				top, i = rocks.cover_at, int(rocks.cover_at)
+				if level == 0 do rocks.cover_from = split
+			}
 			if level == 0 {
 				append(&rocks.beds, b)
 				append(&rocks.floor, top)
-				if rocks.cover != nil && top >= rocks.cover_at - 0.5 && rocks.cover_from == max(int) do rocks.cover_from = n
 			}
 			top += b.thick
+			if n + 1 == split do top = rocks.cover_at
 			for ; i < STACK_LEN && f32(i) < top; i += 1 {
 				rocks.table[level][i] = b.kind
 				if level == 0 do rocks.bed[i] = u16(n)
@@ -597,7 +607,7 @@ rock_base :: proc(x, z, cell: f64) -> (u: Under) {
 }
 
 // How much faster water cuts the ground at a point than its rock alone says: up to three times
-// along a fault, whose crushed rock it follows (Rock_Law; land.odin multiplies it into `soft`).
+// along a fault. Under a younger cover, apply it only when incision reaches the older beds.
 rock_weak :: proc(x, z: f64) -> (w: f32) {
 	w = 1
 	for b in rocks.bodies do if b.what == .Fault {
@@ -626,9 +636,14 @@ rock_strike :: proc(x, z: f64) -> [2]f64 {
 	return [2]f64{-d.y, d.x}/l if l > 1e-6 else {1, 0}
 }
 
-// The base of the stack a height reads: the stack's own below the cover's surface, the cover's above it.
-stack_base :: #force_inline proc(y: f32, u: Under) -> f32 {
-	return u.base if y < u.cover else u.cover - rocks.cover_at - STACK_LO
+// Subtract the physical contact first, so a point exactly on the
+// contact always belongs to the cover, even at a fractional height.
+stack_position :: #force_inline proc(y: f32, u: Under) -> f32 {
+	return y - u.base - STACK_LO if y < u.cover else (y - u.cover) + rocks.cover_at
+}
+
+stack_index :: #force_inline proc(y: f32, u: Under) -> int {
+	return clamp(int(stack_position(y, u)), 0, STACK_LEN - 1)
 }
 
 // The base of the stack bed `n` belongs to.
@@ -639,14 +654,14 @@ bed_base :: #force_inline proc(n: int, u: Under) -> f32 {
 // The bed of the stacks at a height, or -1 inside a body.
 bed_at :: #force_inline proc(y: f32, u: Under) -> int {
 	if y < u.roof do return -1
-	return int(rocks.bed[clamp(int(y - stack_base(y, u) - STACK_LO), 0, STACK_LEN - 1)])
+	return int(rocks.bed[stack_index(y, u)])
 }
 
 // The rock at height y over a point, from one level's table: the body there, or the bed, baked
 // near a pluton's roof.
 rock_in :: #force_inline proc(y: f32, u: Under, level: int) -> Mat {
 	if y < u.roof do return u.body
-	m := rocks.table[level][clamp(int(y - stack_base(y, u) - STACK_LO), 0, STACK_LEN - 1)]
+	m := rocks.table[level][stack_index(y, u)]
 	if y < u.roof + AUREOLE do if b := FORMS[m].baked; b != .Air do m = b
 	return m
 }
@@ -726,11 +741,11 @@ bodies_words :: proc() {
 }
 
 // The rock at a point in the region and the bodies near it, as --why says them.
-rock_words :: proc(x, z, h: f64) {
+rock_words :: proc(x, z, h: f64, selected := false) {
 	u := rock_base(x, z, 1)
 	y := f32(h) - 0.5
 	m := rock_in(y, u, 0)
-	fmt.printf("the rock under the ground is %v", m)
+	fmt.printf("%s is %v", "the parent rock at this depth" if selected else "the rock under the ground", m)
 	if y < u.roof {
 		fmt.printf(", %s", "a dike or plug that cuts the beds" if u.roof >= ROOF_ALL else "the pluton itself")
 	} else {
@@ -738,7 +753,7 @@ rock_words :: proc(x, z, h: f64) {
 		if b := FORMS[rock_in(y, {base = u.base, cover = u.cover, roof = NO_ROOF}, 0)].baked; y < u.roof + AUREOLE && b != .Air do fmt.printf(", baked from the bed by the pluton %.0f m under it", y - u.roof)
 		else if n := bed_at(y, u); n >= 0 do fmt.printf(", a bed %.0f m thick", rocks.beds[n].thick)
 	}
-	if u.crush do fmt.printf(", broken in the crushed core of a fault")
+	if u.crush && y < u.cover do fmt.printf(", broken in the crushed core of a fault")
 	for b in rocks.bodies do if b.what == .Fault {
 		across, _, share := fault_at(b, x, z, 1)
 		if share > 0 && abs(across) < 300 do fmt.printf("; %.0f m from a fault %.1f km long, which lifts the beds %.0f m here on %s", abs(across), b.long/1000, b.size*share, "this side" if across > 0 else "its far side")

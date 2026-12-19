@@ -153,6 +153,26 @@ land_rain :: proc() {
 	land.rained = sum/max(cells, 1)
 }
 
+// Long-term water balance, mm/year. Komatsu, Maita & Otsuki (2008), 43 Japanese
+// forest catchments. A proxy across all cover here, applied before the rock takes
+// its share. See docs/interesting-world/notes/natural-processes.md.
+water_yield :: proc(rain, temperature, runs: f32) -> (surface, deep, air: f32) {
+	air = clamp(376 + 31.4*temperature, 0, rain)
+	surface = (rain - air)*runs
+	deep = rain - air - surface
+	return
+}
+
+yield_at :: proc(p: ^Point) -> (surface, deep, air: f32) {
+	g, c := land.grid, land_cell(p.x, p.z)
+	if g.sea[c] do return
+	m := rock_in(g.z[c] - 0.5, grid_under(g, c), ROCK_SIM)
+	// The fraction entering temporary storage is a working estimate.
+	// Only the sinks used by the erosion model lose most of their yield.
+	runs := 1 - SOAKS if is(m, SINKS) else 0.48 if is(m, PASSES) else f32(0.91)
+	return water_yield(rain_at(p), temperature_at(p), runs)
+}
+
 // The climate zones, as an ordered catalogue over the fields: the first row whose host holds. A zone
 // names what grows in it in Japan's islands, which floras will read (step 26).
 Zone :: struct {

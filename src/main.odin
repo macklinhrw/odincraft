@@ -43,7 +43,7 @@ find_start :: proc() -> (pos: [3]f64, yaw: f32) {
 			append(&spots, Spot{{f32(at.x), g.z[c], f32(at.y)}, math.to_radians(land.facing[c]), -land.inland[c]})
 		}
 	}
-	slice.sort_by(spots[:], proc(a, b: Spot) -> bool { return a.area > b.area })
+	slice.sort_by(spots[:], proc(a, b: Spot) -> bool { return a.rank > b.rank })
 	trees: [dynamic]Tree
 	defer delete(trees)
 	for clear_of in ([2]f32{6, 3}) do for steep in ([2]f32{0.2, 1e9}) do for s in spots {

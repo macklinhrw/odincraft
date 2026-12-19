@@ -419,7 +419,7 @@ creature_words :: proc(x, z: f64) {
 		else if what == "pond" do fmt.printf("; no %s: no stream joins the pond to the sea", row.name)
 		else if what == "lake" && !row.lakes do fmt.printf("; no %s: it lives in running water", row.name)
 		else if fauna.barrier[c] > row.climb do fmt.printf("; no %s: it gets past no fall over %.1f m%s", row.name, row.climb, ", and did not get up this stream first" if row.reached > 0 else "")
-		else do fmt.printf("; no %s: the stream runs %.3f m³/s, under what it needs", row.name, discharge(land.valley[c]))
+		else do fmt.printf("; no %s: the stream runs %.3f m³/s, under what it needs", row.name, stream_flow(c))
 	}
 	fmt.println(".")
 }

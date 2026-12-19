@@ -6,23 +6,23 @@ import "core:math"
 import "core:strings"
 import "core:time"
 
-// Who reached which island (foundations/living-world.md, the world rung; step 28). Every kind of
-// animal the islands have lives on the continent, a guess while the continent is not formed. An
+// Who reached which island (foundations/living-world.md, the world rung; step 28). Every kind in
+// this catalogue lives on the continent, a guess while the continent is not formed. An
 // island has a kind only if the kind could get there from land that has it: by walking over the
-// land the sea bared when it stood lowest, or across open sea by swimming, flying or drifting as
-// larvae, from the continent or from an island it reached first. A strait no wider than a kind's
+// land the sea bared when it stood lowest, or by swimming, flying or drifting as larvae,
+// seeds or spores, from the continent or an island it reached first. A strait no wider than a kind's
 // `sure` is crossed in time; one wider than its `most` never; between them the chance falls
 // evenly, and the world's seed draws it once for each island and kind. It is decided once, at world
 // creation, from the islands' records, the continent's coast and the world's field `depth`, so an
-// island has the same animals formed alone or beside others. Whether the island can keep what
-// reached it is the region's to say: DEER (trails.odin) and CREATURES (creatures.odin).
+// island has the same arrivals formed alone or beside others. Whether the island can keep what
+// reached it is the region's to say: DEER (trails.odin) and CREATURES (creatures.odin) and FLORAS (communities.odin).
 //
 // The figures are the real islands' (interesting-world/notes/real-animals.md and real-creatures.md):
 // of the reference islands only Tsushima, on a shelf joined to the continent while the sea stood
 // low, has deer; the Izu and Ogasawara islands, never joined, have birds, gobies and what drifted.
-Way :: enum u8 { Walked, Swam, Flew, Drifted }
-WAYS   := [Way]string{.Walked = "walked", .Swam = "swam", .Flew = "flew", .Drifted = "drifted as larvae"}
-ACROSS := [Way]string{.Walked = "walks", .Swam = "swims", .Flew = "flies", .Drifted = "drifts as a larva"}
+Way :: enum u8 { Walked, Swam, Flew, Drifted, Seed, Spore }
+WAYS   := [Way]string{.Walked = "walked", .Swam = "swam", .Flew = "flew", .Drifted = "drifted as larvae", .Seed = "came as windblown seed", .Spore = "came as windblown spores"}
+ACROSS := [Way]string{.Walked = "walks", .Swam = "swims", .Flew = "flies", .Drifted = "drifts as a larva", .Seed = "travels as seed", .Spore = "travels as spores"}
 Dispersal :: struct {
 	name:       string,
 	walks:      bool,   // over land the sea bared when it stood lowest
@@ -36,6 +36,11 @@ DISPERSAL := [?]Dispersal{
 	{"osprey", false, .Flew, 1000, 3000, "it migrates over the sea and breeds on the Izu islands, and on Ogasawara (from memory)"},
 	{"ayu", false, .Drifted, 10, 50, "a guess: its larvae keep to brackish and coastal water near their river for four months (Hirano 2022; Kishino and Shinomiya 2005); it lives on seven of eight islands of the Tsushima current, all joined to larger land when the sea stood low (Sawashi 1998), and on none of the Izu islands (from memory)"},
 	{"yoshinobori", false, .Drifted, 100, 1000, "a guess: its larvae drift at sea, and gobies of its kind live in the streams of every high island looked at, Yakushima's and, 1,000 km out, the Ogasawara islands' (from memory)"},
+	// Whole lowstands, not single flights. Trial distances only, in order of
+	// propagule size. Use the same possible sources as for the animals.
+	{"birch", false, .Seed, 50, 600, "trial distances for light winged seeds, with the climate of a cool or high wood required on arrival"},
+	{"fir", false, .Seed, 15, 350, "trial distances for heavier winged seeds reaching cool wood"},
+	{"tree fern", false, .Spore, 250, 1200, "trial distances for airborne spores, with warm sheltered moist ground required on arrival"},
 }
 
 // How a kind came to an island, or the nearest it came: the land it came from or the nearest that
@@ -169,7 +174,15 @@ arrival_words :: proc(name: string) -> string {
 arrivals_say :: proc() {
 	fmt.printf("who reached it, over the straits as they stood when the sea was lowest, %.0f m under today's:", risen())
 	missed, said := strings.builder_make(context.temp_allocator), 0
-	for k in DISPERSAL do if a := came(k.name); a.reached {
+	for k in DISPERSAL do if a := came(k.name); k.way == .Seed || k.way == .Spore {
+		fmt.printf("%s ", "" if said == 0 else ";")
+		if !a.reached do fmt.printf("no %s, %s", k.name, arrival_words(k.name))
+		else {
+			fmt.print(arrival_words(k.name))
+			if !kept(k.name) do fmt.print(" but no suitable wood won ground")
+		}
+		said += 1
+	} else if a.reached {
 		fmt.printf("%s %s", "" if said == 0 else ";", arrival_words(k.name))
 		said += 1
 	} else do fmt.sbprintf(&missed, "%s the %s", "" if strings.builder_len(missed) == 0 else ",", k.name)
@@ -181,6 +194,10 @@ arrivals_say :: proc() {
 // fish in a stream or lake.
 kept :: proc(name: string) -> bool {
 	if name == DEER.name do return len(trails.segments) > 0
+	for sp, s in SPECIES do if sp.name == name {
+		for n, i in land.flora_count do if n > 0 && land.mix[i].trees[s] > 0 do return true
+		return false
+	}
 	for row, k in CREATURES do if row.name == name {
 		for h in fauna.haunts do if h.row == k do return true
 		for bits in fauna.fish do if bits >> uint(k) & 1 != 0 do return true
@@ -199,10 +216,13 @@ lives_words :: proc() -> string {
 // Who reached the island and why, and whether it keeps them, as --why prints it.
 arrivals_why :: proc() {
 	is := here.island
-	fmt.printfln("who reached island %d, %s on the %s: the straits to its neighbours and the continent as they stood when the sea was lowest over it, %.0f m under today's (risen), against how far each animal crosses the sea (DISPERSAL, arrivals.odin)", is.id, KINDS[is.kind].name, SETTINGS[is.setting], risen())
+	fmt.printfln("who reached island %d, %s on the %s: the straits to its neighbours and the continent as they stood when the sea was lowest over it, %.0f m under today's (risen), against how far each kind crosses the sea (DISPERSAL, arrivals.odin)", is.id, KINDS[is.kind].name, SETTINGS[is.setting], risen())
 	for k in DISPERSAL {
 		a := came(k.name)
-		if a.reached do fmt.printfln("  %s; %s. [%s]", arrival_words(k.name), "it lives here" if kept(k.name) else "but the island cannot keep it, as its start-up line says", k.why)
-		else do fmt.printfln("  no %s: %s. [%s]", k.name, arrival_words(k.name), k.why)
+		if a.reached {
+			status := "it lives here" if kept(k.name) else "but the island cannot keep it, as its start-up line says"
+			if k.way == .Seed || k.way == .Spore do status = "a wood here can support it" if kept(k.name) else "no suitable wood won ground here"
+			fmt.printfln("  %s; %s. [%s]", arrival_words(k.name), status, k.why)
+		} else do fmt.printfln("  no %s: %s. [%s]", k.name, arrival_words(k.name), k.why)
 	}
 }

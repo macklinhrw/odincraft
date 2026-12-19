@@ -495,6 +495,9 @@ Land :: struct {
 	above:   []f32,    // metres over the stream or shore a cell drains to; the cold air of a still night pools from there up
 	table:   []f32,    // metres under the ground the water in it stands: `above`, where the water runs off to that stream or shore; SANK where it sinks into the rock or a crater's floor
 	soil:    []f32,    // metres of soil over the rock
+	flora: []u8,       // index into FLORAS, zero keeps the community's mix
+	mix: [len(FLORAS)]Mix,
+	flora_count: [len(FLORAS)]int,
 	community: []u8,   // the plant community that won the race for each land cell (plants_init), 255 at sea
 	age:     []f32,    // years since a storm or slide last threw the canopy of the stand a cell lies in (plants_init)
 	valley:  []f32,    // m² drained by the stream a cell drains to
@@ -507,6 +510,8 @@ Land :: struct {
 	pebble:  []Mat,    // the rock a stream's gravel is of (pebbles_make, rock.odin), or Air; none where the rock was not read from the island's setting
 	mouth:   []u16,    // 1 + the stream mouth whose fan a cell lies in (mouths_make, rivers.odin), or 0
 	rain:    []f32,    // mm a year, on the 64 m grid (land_rain, climate.odin)
+	hydro:   []Hydrology,
+	flow:    []f32,    // mean m³/s reaching each cell through the surface drainage (land_flow)
 	rained:  f32,      // and its mean over the land
 }
 
@@ -561,10 +566,11 @@ grid_make :: proc(n: int) -> ^Grid {
 			// next, which keeps streams from running in straight lines along the grid, and is
 			// crushed along a fault.
 			g.soft[c] = math.exp(0.8*(hash01(ix, iz, seed + 6 + u32(n)) - 0.5))
-			if len(rocks.bodies) > 0 do g.soft[c] *= rock_weak(x, z)
+			weak := rock_weak(x, z) if len(rocks.bodies) > 0 else f32(1)
+			if rocks.cover == nil do g.soft[c] *= weak
 			u := rock_base(x, z, LAND_CELL)
 			g.base[c] = u.base
-			if g.bodies != nil do g.bodies[c] = {u.cover, u.roof, u.body}
+			if g.bodies != nil do g.bodies[c] = {u.cover, u.roof, u.body, weak}
 			g.z[c] = -2 - 60*smoothstep(0, 0.2, -s) + (SEA_BED + 62)*smoothstep(0.2, 0.5, -s)   // sea bed, falling away steeply as off a real high island
 			g.sea[c] = s <= 0
 			g.uplift[c] = uplift_at(x, z, s)
@@ -871,6 +877,7 @@ land_local :: proc(g: ^Grid) {
 		}
 	})
 	land_rain()
+	land_flow(g)
 	for ci in g.order do if g.next[ci] == -1 && g.area[ci] >= CHANNEL_AREA {
 		x, y, r := int(ci)%n, int(ci)/n, 20
 		for j in max(y - r, 0)..=min(y + r, n - 1) do for i in max(x - r, 0)..=min(x + r, n - 1) {
