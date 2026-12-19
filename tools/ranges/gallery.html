@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Odincraft · Mountain trials</title>
+<style>
+* {box-sizing:border-box}
+body {margin:24px auto 48px; width:min(95%,1280px); color:#233d3b; background:#f6f6f1; font:16px/1.5 system-ui,sans-serif}
+h1 {font:500 clamp(28px,4vw,48px)/1.1 Georgia,serif;letter-spacing:-.03em;margin:0 0 20px}
+nav,.legend {display:flex;align-items:end;gap:10px;flex-wrap:wrap}
+label {font-size:13px;font-weight:600;flex:auto}
+select {display:block;width:100%;margin-top:4px;min-height:40px;background:white;border:1px solid #c4cdc4;border-radius:5px;font:15px system-ui;color:inherit;padding:6px}
+#pair {position:relative;--seam:50%;border-radius:8px;overflow:hidden;background:#274c54;touch-action:pan-y}
+img {display:block;width:100%;user-select:none;pointer-events:none}
+#after {position:absolute;inset:0;clip-path:inset(0 0 0 var(--seam))}
+#divider {position:absolute;top:0;bottom:0;left:var(--seam);border-left:2px solid white;filter:drop-shadow(0 1px 3px #0006)}
+#divider:after {content:"◀   ▶";white-space:pre;background:white;color:#253732;font:11px system-ui;position:absolute;top:50%;padding:10px;border-radius:30px;transform:translate(-50%,-50%)}
+input {display:block;width:100%;margin:10px 0 0;accent-color:#316f69;cursor:ew-resize}
+#pair {cursor:ew-resize}
+.legend {margin:14px 0 7px;justify-content:space-between}
+a {color:#215e59;font-weight:650}
+p {margin:12px 0;max-width:86ch}
+#table {overflow:auto}
+table {text-align:right;border-collapse:collapse;white-space:nowrap;width:100%;font-variant-numeric:tabular-nums}
+th,td {padding:8px 10px;border-bottom:1px solid #d7ded9}
+th {font-size:13px}
+th:first-child,td:first-child {text-align:left;padding-left:0}
+small {display:block;color:#4e6562;margin:10px 0}
+</style>
+<main>
+<h1>Odincraft · Mountain trials</h1>
+<nav>
+<label>Generator<select id="rev"><option value="strike">Regional strike · 2ee5769</option><option value="ranges">Earlier terrain · 098bdb8</option></select></label>
+<label>Seed / island<select id="site"></select></label>
+<label>Experiment<select id="mode"></select></label>
+<label>Camera<select id="view"></select></label>
+</nav>
+<p id="explain"></p>
+<div class="legend"><a id="left">Control</a><a id="right"></a></div>
+<div id="pair">
+<img id="before" alt="Control"><img id="after" alt="Experiment"><div id="divider"></div>
+</div>
+<input type="range" min="0" max="100" value="50" id="slider" aria-label="Share of control visible">
+<small>Drag across the picture to compare. Open either image from its label. Both views use the same camera within a pair.</small>
+<div id="table">
+<table>
+<thead><tr><th>Island</th><th>Summit</th><th>Peaks</th><th>Second peak prominence</th><th>Livable</th><th>Landings</th><th>Moved &gt;100 m</th></tr></thead>
+<tbody id="figures"></tbody>
+</table>
+</div>
+<p id="method"></p>
+<small>Peaks count the highest point and other summits on the same landmass at least half as high, with a drop of at least a quarter of the island’s height to the connecting pass. The prominence column uses the most prominent other summit above half height, even if it misses the drop threshold. The final column counts only land in both versions.</small>
+</main>
+<script>
+const runs=/*RESULTS*/
+const names={
+  base:['Control',''],
+  blocks:['Split range','Two offset sections and a third strand on the long flank share the original uplift.'],
+  fork:['Forked range','One belt divides into two narrower arms towards one end of the island.'],
+  surge:['Split + late rise','The same split with 12% of the first phase’s uplift moved to the last 90,000 years before the sea rises.'],
+  pulse:['Late rise','Delay 12% of the first phase’s uplift without splitting the ridge.'],
+  heads:['Weaker headwater erosion','Streams cut less where the land feeding them is small and more in larger catchments.'],
+  both:['Split + weaker headwater erosion','Combine weaker headwater erosion with three offset sections.'],
+  graded:['Stronger headwater erosion','Incision depends less on drainage area. Small streams cut more and large rivers cut less.'],
+  shoulders:['Split + stronger headwater erosion','Use the split range, stronger headwater erosion and a 5% late rise.']
+}
+const el=id=>document.getElementById(id)
+const [rev,site,mode,view,pair,slider]=['rev','site','mode','view','pair','slider'].map(el)
+if(runs.arm)rev.add(new Option('ARM64 plate history · 2ee5769','arm'))
+function options(select, items, preferred){
+  select.replaceChildren(...items.map(([value,text])=>new Option(text,value)))
+  if(items.some(([v])=>v===preferred))select.value=preferred
+}
+function setRevision(){
+  const entries=Object.entries(runs[rev.value]).filter(([s,r])=>Object.keys(r.modes).length>1)
+  entries.sort(([a],[b])=>a.localeCompare(b,'en',{numeric:true}))
+  options(site, entries.map(([s,r])=>[s,s.replace('-',' / ')+' · '+r.kind+(r.game?' · game':'')]), site.value||'7-1')
+  setSite()
+}
+function setSite(){
+  const r=runs[rev.value][site.value]
+  options(mode,Object.keys(names).filter(m=>m!=='base' && r.modes[m]).map(m=>[m,names[m][0]]),mode.value)
+  const views=[['sea','Offshore relief'],['air','Aerial relief']]
+  if(r.game)views.unshift(['game','In game'])
+  options(view,views,view.value)
+  show()
+}
+function show(){
+  const island=runs[rev.value][site.value]
+  const src=m=>view.value==='game'?island.game+'/'+site.value+'-'+m+'.png':
+    rev.value+'/views/'+site.value+'-'+m+'-'+view.value+'.jpg'
+  el('before').src=el('left').href=src('base')
+  el('after').src=el('right').href=src(mode.value)
+  el('right').textContent=names[mode.value][0]
+  el('explain').textContent=names[mode.value][1]
+  el('method').textContent=view.value==='game'?
+    'Hidden Vulkan shots on Linux. Day 80 at 09:00 with clear weather and a fixed flight camera.':
+    'Shaded relief from the game’s 16 m height grid, looking north with no vertical exaggeration. Colour represents slope, elevation and water depth. Trees and buildings are omitted.'
+  const body=el('figures')
+  body.replaceChildren()
+  for(const m of ['base',mode.value]){
+    const r=island.modes[m],row=body.insertRow()
+    for(const v of [names[m][0],r.high+' m',r.peaks,r.drop+' m',r.live+'%',r.landings,r.change100+'%'])
+      row.insertCell().textContent=v
+  }
+}
+function slide(){pair.style.setProperty('--seam',slider.value+'%')}
+function drag(e){
+  const box=pair.getBoundingClientRect()
+  slider.value=100*(e.clientX-box.left)/box.width
+  slide()
+}
+rev.onchange=setRevision
+site.onchange=setSite
+mode.onchange=view.onchange=show
+slider.oninput=slide
+pair.onpointerdown=e=>{pair.setPointerCapture(e.pointerId);drag(e)}
+pair.onpointermove=e=>{if(pair.hasPointerCapture(e.pointerId))drag(e)}
+setRevision()
+</script>
+</html>
