@@ -22,7 +22,7 @@ Tree :: struct {
 }
 // Its place in the stand. Only canopy trees and the trees between them are drawn far off; small
 // trees under the canopy, standing dead trunks and fallen ones are drawn only near by.
-Tree_Form :: enum u8 { Canopy, Between, Under, Dead, Fallen }
+Tree_Form :: enum u8 { Canopy, Between, Under, Dead, Fallen, Stump }
 
 TREE_GRID   :: 3     // at most one tree stands in a square of this many metres
 TREE_REACH  :: 6     // the farthest a crown reaches from its trunk
@@ -147,6 +147,7 @@ trees_in :: proc(x0, z0, x1, z1: i32, out: ^[dynamic]Tree, near := false) {
 			inside := x >= x0 && x <= x1 && z >= z0 && z <= z1
 			if !inside && (x < x0 - m || x > x1 + m || z < z0 - m || z > z1 + m) || trail_near(f64(x) + 0.5, f64(z) + 0.5) < 2.5 do continue   // nothing grows within a stride of a trail
 			fx, fz := f64(x) + 0.5, f64(z) + 0.5
+			if opened_hollow(x, z) do continue
 			cell := dithered(fx, fz, r >> 8)
 			if land.community[cell] == 255 do continue
 			spacing, tall, old := stand(land.age[cell])
@@ -182,7 +183,7 @@ trees_in :: proc(x0, z0, x1, z1: i32, out: ^[dynamic]Tree, near := false) {
 			if !near && form > .Between || !inside && form != .Fallen do continue
 			com := Community_Kind(land.community[cell])
 			c := COMMUNITIES[com]
-			if f32((u >> 10) & 0xFF)/255 >= (STANDS.young if young else c.density if form != .Under else c.bushes) do continue
+			if f32((u >> 10) & 0xFF)/255 >= (min(STANDS.young, c.density) if young else c.density if form != .Under else c.bushes) do continue
 			p := point_at(fx, fz, 1)
 			soil, g := surface_row(&p) == len(SURFACES) - 1, p.g
 			t := Tree{x = x, z = z, base = i32(math.round(g.h)), form = form, opened = ago}
@@ -205,12 +206,14 @@ trees_in :: proc(x0, z0, x1, z1: i32, out: ^[dynamic]Tree, near := false) {
 			case .Between: t.height, t.radius = max(i32(0.65*full), 3), clamp(t.radius - 1, 1, 2)
 			case .Under:   t.height, t.radius = clamp(1 + i32((w >> 16)%2) if t.kind == .Scrub else 4 + i32((w >> 16)%3), 1, max(i32(full), 2)), 1
 			case .Dead:    t.height = clamp(i32(0.3*full), 2, 6)   // broken off by the storm that killed it
+			case .Stump: unreachable()   // set below when no stretch of trunk remains
 			case .Fallen:
 				// Moist wood decomposes sooner. The surviving length is
 				// also limited by the original tree and its support.
 				t.decay = min(ago/STANDS.refill*(0.8 + 0.5*land.wet[cell]), 1)
 				if t.decay >= 1 do continue
 				fallen_span(&t, fall, min(i32(full) - 1, 4 + i32((w >> 16)%4)))
+				if t.height == 0 do t.form, t.height = .Stump, 1
 			}
 			if young {
 				t.height = max(2, i32(full*(1 - math.exp(-years_free/STANDS.grows))))
@@ -260,7 +263,7 @@ fallen_span :: proc(t: ^Tree, wind: [2]f32, length: i32) {
 			g := ground(x, z, 1)
 			h := i32(math.round(g.h))
 			if n == 0 && h == t.base - 1 do y = h
-			if h != y || g.water > f32(h) || trail_near(x, z) < 1 do break
+			if h != y || g.water > f32(h) || trail_near(x, z) < 1 || opened_hollow(at.x, at.y) do break
 			n += 1
 		}
 		if n >= 2 && n > t.height do t.height, t.log_y, t.fall = n, y, [2]f32{f32(dir.x), f32(dir.y)}

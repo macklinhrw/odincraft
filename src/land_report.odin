@@ -220,8 +220,8 @@ land_map :: proc(path, overlay: string) {
 					col = math.lerp(col, map_colour(bed)*shade, 0.8*bare)
 					// A slide's debris is tinted ochre and its scar pale.
 					if s := land_at(land.slid, land.n, x, z); abs(s) > 0.5 do col = math.lerp(col, ([3]f32{0.80, 0.50, 0.20} if s > 0 else {0.90, 0.88, 0.84})*shade, f32(0.5))
-					// A reed marsh is tinted the colour of reeds.
-					if land.community[land_cell(x, z)] == u8(Community_Kind.Marsh) do col = math.lerp(col, [3]f32{0.70, 0.72, 0.40}*shade, f32(0.6))
+					// Colour the wet ground by the community that took it.
+					if k := land.community[land_cell(x, z)]; k != 255 && Community_Kind(k) in WETLANDS do col = math.lerp(col, COMMUNITIES[Community_Kind(k)].colour*shade, f32(0.6))
 				}
 				if r, near := river_near(f32(x), f32(z)); near && r.d < max(r.half, 4) do col = {0.10, 0.30, 0.75}
 				else if near && r.d < r.bed do col = [3]f32{0.78, 0.76, 0.70}*shade   // the bed of stones round the water
@@ -251,11 +251,11 @@ land_map :: proc(path, overlay: string) {
 		if paint.paint == .Log do lo, hi = math.pow(10, lo), math.pow(10, hi)
 		write(pixels, SIZE, 20, SIZE - 54, strings.to_upper(fmt.tprintf("%s %.4g to %.4g%s. the wind from %.0f", paint.name, lo, hi, paint.unit, region.shape.swell), context.temp_allocator), 2, {255, 255, 255})
 	}
-	// Each roofed place and stack (events.odin) is ringed, in orange for a notch, white for a shelter, red for a sea cave and yellow for a stack.
-	for f in region.features do if f.kind >= .Notch && f.kind <= .Cave || f.kind == .Stack {
+	// Each roofed place and stack (events.odin) is ringed, in orange for a notch, white for a shelter, red for a sea cave, yellow for a stack, blue for karst and violet for a lava tube.
+	for f in region.features do if f.kind >= .Notch && f.kind <= .Cave || f.kind == .Stack || f.kind == .Karst || f.kind == .Tube {
 		cx, cy := int((f.at.x + region.size/2)*SIZE/region.size), int((f.at.y + region.size/2)*SIZE/region.size)
 		for dy in -6..=6 do for dx in -6..=6 do if r := dx*dx + dy*dy; r >= 16 && r <= 36 && cx + dx >= 0 && cy + dy >= 0 && cx + dx < SIZE && cy + dy < SIZE {
-			ring := #partial [Feature_Kind][3]u8{.Notch = {255, 140, 0}, .Shelter = {255, 255, 255}, .Cave = {230, 20, 20}, .Stack = {255, 230, 0}}
+			ring := #partial [Feature_Kind][3]u8{.Notch = {255, 140, 0}, .Shelter = {255, 255, 255}, .Cave = {230, 20, 20}, .Stack = {255, 230, 0}, .Karst = {70, 200, 255}, .Tube = {220, 90, 255}}
 			for k in 0..<3 do pixels[((cy + dy)*SIZE + cx + dx)*4 + k] = ring[f.kind][k]
 		}
 	}

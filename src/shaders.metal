@@ -14,11 +14,11 @@ struct Frame {
     float4 cam_r;       // camera right * tan(half horizontal fov)
     float4 cam_u;       // camera up * tan(half vertical fov)
     float4 cam_f;       // camera forward
-    float4 screen;      // xy: size in pixels
+    float4 screen;      // xy: size in pixels, z: crosshair, w: calendar day
     float4 cloud;       // xy: camera in the drifting cloud field, zw: camera from the region's corner
     float4 weather;     // x: cover 0..1, y: cloud base, z: depth of the deck, w: region size, metres
     float4 focus;       // xyz: the point the shadows and the ground plants are centred on, from the eye; w: 1 in the view from above
-    float4 cut;         // x: the level above which nothing is drawn, from the eye (far above everything for none); y: 1 where leaves are not drawn
+    float4 cut;         // x: the level above which nothing is drawn, from the eye (far above everything for none); y: 1 where leaves are not drawn, zw: birch and alder leaf materials
     float4 mark;        // xyz: the low corner of the marked box of blocks, from the eye; w: 1 when there is one
     float4 mark_size;   // xyz: its size in blocks
 };
@@ -281,6 +281,7 @@ vertex TerrainV vs_terrain(QuadIn q [[stage_in]], uint vid [[vertex_id]],
     o.ao = c.ao;
     o.cell = d.origin.w;
     o.info = (uint(q.b.z) & 255u) | uint(k.mark == 2u ? q.m.y : q.m.x) << 8u | k.mark << 24u;
+    if (d.origin.w < 1.5) o.info |= ((uint(q.b.z) >> 8u) & 31u) << 27u;
     // Light a face partly by the slope of the hill it is cut from: half its own direction,
     // half the smooth ground's. Faces with no ground slope (trees) keep their own.
     float3 N = FACE_N[q.b.z & 7u];
@@ -343,7 +344,7 @@ fragment float4 fs_terrain(TerrainV in [[stage_in]], constant Frame &f [[buffer(
                            bool outside [[front_facing]]) {
     uint face = in.info & 7u;
     uint mat = (in.info >> 8u) & 0xFFFFu;
-    uint made = in.info >> 24u;   // what the cut made of this face (cut_corner)
+    uint made = (in.info >> 24u) & 7u;   // what the cut made of this face (cut_corner)
     float3 N = FACE_N[face];
     float dist = length(in.rel);
     float3 world = in.rel + f.cam.xyz;
@@ -369,6 +370,25 @@ fragment float4 fs_terrain(TerrainV in [[stage_in]], constant Frame &f [[buffer(
     float cut = max(saturate((tile.a - 0.5) / max(fwidth(tile.a), 1e-4) + 0.5), smoothstep(0.6 * LEAF_FAR, LEAF_FAR, dist));   // and whole by where the far leaves are drawn whole
     float patches = vnoise(inside.xz / 41.0) * 0.6 + vnoise(inside.xz / 11.0) * 0.4;
     albedo *= 1.0 + (patches - 0.5) * 0.24 + (block - 0.5) * 0.10 * saturate(1.0 - dist / (in.cell * 200.0));
+    // Deciduous crowns turn in patches. The clock changes colour, never occupancy.
+    if (mat == uint(f.cut.z) || mat == uint(f.cut.w)) {
+        bool birch = mat == uint(f.cut.z);
+        float day = f.screen.w + (patches - 0.5) * 32.0 + (block - 0.5) * 6.0;
+        float green = smoothstep(65.0, 111.0, day) * (1.0 - smoothstep(253.0, 296.0, day));
+        float gold = smoothstep(252.0, 279.0, day) * (1.0 - smoothstep(296.0, 331.0, day));
+        float3 late = mix(float3(0.57, 0.42, 0.23), birch ? float3(1.62, 1.03, 0.15) : float3(0.94, 0.81, 0.26), gold);
+        albedo = mix(albedo.g * late, albedo, green);
+    }
+    uint growth = in.info >> 27u;
+    if (growth != 0u) {
+        if ((growth & 16u) != 0u) albedo *= float3(0.61, 0.58, 0.48);
+        float moss = float(growth & 15u) / 15.0;
+        float3 pixel = floor(world * 16.0) / 16.0;
+        float2 at = pixel.xz + float2(0.71, 0.63) * pixel.y;
+        float patch = vnoise(at * 3.5) * 0.8 + hash21(at) * 0.2;
+        float cover = smoothstep(0.88, 1.13, patch + moss * (N.y > 0.0 ? 0.82 : 0.60));
+        albedo = mix(albedo, float3(0.46, 0.86, 0.19) * (0.045 + albedo.g), cover);
+    }
     // Where the cut passes through solid blocks, the face it makes is ruled block by block while a
     // block is a few pixels wide, so it reads as a cut and its blocks can be counted. Beyond the block
     // volume the ground is columns, whose rock at the level is not known: the cut there is one plain
@@ -467,6 +487,10 @@ fragment float4 fs_plant(PlantV in [[stage_in]], constant Frame &f [[buffer(0)]]
     float2 uv = float2(in.uv.x, 1.0 - (in.uv.y - float(upper)));
     float2 dx = dfdx(in.uv), dy = dfdy(in.uv);   // from the whole plant, so the seam between its pictures is not a jump
     float4 tex = pictures.sample(pic_smp, uv, in.layer + upper, gradient2d(dx, dy));
+    if ((in.info & 256u) != 0u) {
+        float straw = 1.0 - smoothstep(45.0, 106.0, f.screen.w) + smoothstep(253.0, 315.0, f.screen.w);
+        tex.rgb = mix(tex.rgb, tex.g * float3(1.12, 0.82, 0.37), straw);
+    }
     // The smaller copies average the cut-out away, so far plants would thin and vanish: keep their
     // coverage, then turn the edge into a sharp one a pixel wide (after Ben Golus, 2017).
     float lod = max(log2(max(length(dx), length(dy)) * 16.0), 0.0);

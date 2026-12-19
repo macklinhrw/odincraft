@@ -13,15 +13,20 @@ Forest_Floor :: struct {
 	moss: u8,      // 0..15, the amount of moss on wood or exposed rock
 }
 
+moss_ground :: #force_inline proc(m: Mat, site: Forest_Floor) -> bool {
+	return MATERIALS[m].strength > 0 || is(m, RUBBLE) || m == .Peat || site.community == 1 + u8(Community_Kind.Bog) || site.community == 1 + u8(Community_Kind.Fen)
+}
+
 fallen_blocks :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns) {
-	for d in i32(0)..=t.height + 1 {
+	end := 0 if t.form == .Stump else t.height + 1
+	for d in i32(0)..=end {
 		if d == 1 do continue   // the break beyond the stump
 		x, z := t.x - o.x + i32(t.fall.x)*d, t.z - o.z + i32(t.fall.y)*d
 		y := (t.base if d == 0 else t.log_y) - o.y
 		if x < 0 || x >= P || z < 0 || z >= P || y < 0 || y >= i32(len(blocks)/(P*P)) do continue
 		k := z*P + x
 		j := y*P*P + k
-		if blocks[j] != .Air || c.top[k] != y + o.y do continue
+		if blocks[j] != .Air || c.top[k] != y + o.y || y == 0 || blocks[j - P*P] == .Air do continue
 		blocks[j] = SPECIES[t.kind].bark
 		c.forest[k].decay = 1 + u8(100*t.decay)
 	}
@@ -60,6 +65,7 @@ forest_floor :: proc(blocks: []Mat, c: ^Columns, o: [3]i32) {
 	for z in 1..<P - 1 do for x in 1..<P - 1 {
 		k := z*P + x
 		f, m := &c.forest[k], c.mat[k]
+		if c.hollow[k][1] >= c.top[k] && c.hollow[k][1] > c.hollow[k][0] do continue
 		if f.height < SEA_SURFACE do continue
 		p := Point{x = f64(o.x) + f64(x) + 0.5, z = f64(o.z) + f64(z) + 0.5, cell = 1, roof = f.roof}
 		p.h, p.water = f.height, c.water[k]
@@ -69,7 +75,7 @@ forest_floor :: proc(blocks: []Mat, c: ^Columns, o: [3]i32) {
 
 		// Only where the surface may carry a mat, or where bark meets it.
 		i := k + int(c.top[k] - o.y)*P*P
-		if m != .Peat && MATERIALS[m].strength == 0 && !is(m, RUBBLE) && !is(blocks[i], {.Bark}) do continue
+		if !moss_ground(m, f^) && !is(blocks[i], {.Bark}) do continue
 		if p.water > p.h || FIELDS[.Salinity].at(&p) > 0.35 do continue
 		wet: f32
 		for windows in MOSS do wet = max(wet, host(windows, &p))
@@ -82,14 +88,18 @@ forest_floor :: proc(blocks: []Mat, c: ^Columns, o: [3]i32) {
 
 // Recreate the same square for a point inspection, including the
 // neighbouring trees. This is a query, never part of the forming pass.
-floor_at :: proc(x, z: f64) -> Forest_Floor {
+floor_at :: proc(x, z: f64) -> (site: Forest_Floor, blocked: bool) {
 	wx, wz := i32(math.floor(x)) + region.origin.x, i32(math.floor(z)) + region.origin.y
-	if island_at(f64(wx), f64(wz)) != here do return {}
+	if island_at(f64(wx), f64(wz)) != here do return
 	bound(here)
 	cx, cz := wx >> CHUNK_SHIFT, wz >> CHUNK_SHIFT
 	c := new(Columns, context.temp_allocator)
 	gen_columns(0, cx, cz, c)
-	blocks, _, _ := gen_volume(cx, cz, c, max(i32), min(i32))
-	delete(blocks)
-	return c.forest[1 + wx - cx*CHUNK + (1 + wz - cz*CHUNK)*P]
+	blocks, base, _ := gen_volume(cx, cz, c, max(i32), min(i32))
+	defer delete(blocks)
+	k := 1 + wx - cx*CHUNK + (1 + wz - cz*CHUNK)*P
+	i := int(k + (c.top[k] - base)*P*P)
+	blocked = blocks[i] != .Air || blocks[i - P*P] == .Air
+	if c.plant[k] > 0 && GROUND_PLANTS[Plant_Kind(c.plant[k] - 1)].tall && i + P*P < len(blocks) && blocks[i + P*P] != .Air do blocked = true
+	return c.forest[k], blocked
 }

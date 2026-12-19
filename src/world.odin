@@ -39,7 +39,7 @@ Chunk :: struct {
 	drowned:            int,
 }
 
-Job :: struct { key: Key, edits: []Edit, urgent: bool }
+Job :: struct { key: Key, edits: []Edit, urgent: bool, flood: f32 }
 
 Built :: struct {
 	key:                Key,
@@ -54,6 +54,7 @@ Built :: struct {
 }
 
 World :: struct {
+	flood: f32, // fraction of seasonal rise on the selected day
 	chunks:  map[Key]^Chunk,
 	edits:   map[Key][dynamic]Edit,   // by level-0 chunk
 	dirty:   [dynamic]Key,
@@ -135,7 +136,7 @@ build :: proc(job: Job) -> (b: Built) {
 	c := new(Columns)
 	defer free(c)
 	defer free_all(context.temp_allocator)
-	gen_columns(job.key.level, job.key.x, job.key.z, c)
+	gen_columns(job.key.level, job.key.x, job.key.z, c, job.flood)
 
 	quads := make([dynamic]Quad, 0, 4096)
 	plants: [dynamic]Quad
@@ -153,11 +154,11 @@ build :: proc(job: Job) -> (b: Built) {
 		for z in 0..<i32(CHUNK) {
 			for x in 0..<i32(CHUNK) {
 				i, k := z*CHUNK + x, (z + 1)*P + x + 1
-				b.floor[i], b.roof[i] = column_floor(b.blocks, b.h, b.y_base, x, z)
+				b.floor[i], b.roof[i] = column_floor(b.blocks, b.h, b.y_base, x, z, c.stage[k])
 				b.sea[i] = f32(c.top[k]) < SEA_SURFACE || (c.hollow[k][1] > c.hollow[k][0] && f32(c.hollow[k][0]) < SEA_SURFACE)   // judged on the land as generated, so digging inland does not make sea; it reaches under a roof
 				// The land supplies water only to columns it made wet. A dry bank beside the
 				// river stays dry when it is dug, until something lets the water in.
-				b.hold[i] = SEA_SURFACE if b.sea[i] else c.water[k] if f32(c.top[k]) < c.water[k] else NO_WATER
+				b.hold[i] = SEA_SURFACE if b.sea[i] else c.stage[k] if c.stage[k] > 0 else c.water[k] if f32(c.top[k]) < c.water[k] else NO_WATER
 				if b.hold[i] != NO_WATER && !b.sea[i] do _, b.still[i], _ = lake_near(f64(job.key.x*CHUNK + x - region.origin.x) + 0.5, f64(job.key.z*CHUNK + z - region.origin.y) + 0.5)
 				b.y_hi = max(b.y_hi, i32(math.ceil(b.hold[i])))   // so the chunk is drawn, and its water, wherever its water is in view
 			}
@@ -272,7 +273,7 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 						c.key = key
 						c.building = true
 						w.chunks[key] = c
-						append(&w.pending, Job{key = key, edits = edits_near(w, key)})
+						append(&w.pending, Job{key = key, flood = w.flood, edits = edits_near(w, key)})
 					}
 				}
 			}
@@ -288,7 +289,7 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 		if c != nil {
 			if !sync.try_lock(&w.mutex) do continue
 			c.building, c.dirty = true, false
-			append(&w.pending, Job{key = c.key, edits = edits_near(w, c.key), urgent = true})
+			append(&w.pending, Job{key = c.key, flood = w.flood, edits = edits_near(w, c.key), urgent = true})
 			sync.unlock(&w.mutex)
 			sync.cond_signal(&w.wake)
 		}

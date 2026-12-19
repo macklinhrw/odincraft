@@ -44,6 +44,8 @@ River_Point :: struct {
 	bank: f32,      // elevation of the bank top
 	area: f32,      // land draining through here, m²
 	flow: f32,      // water reaching here, m³/s
+	flood: f32,     // high water above bank level
+	deposit, gravel: f32, // recent alluvium and its coarse part, metres
 }
 
 Segment :: struct {
@@ -55,6 +57,9 @@ Segment :: struct {
 	drop:           f32,   // how far the water drops at the downstream end
 	pool:           f32,   // how much deeper than the channel a fall has scoured the bed at the upstream end
 	gorge:          bool,  // it runs in the gorge a fall cut, whose walls rise from the water
+	old_a, old_b:   [2]f32, // channel before lateral erosion
+	moved:          bool,
+	flood_a, flood_b: f32,
 }
 
 // A place on a river bank, for choosing where to start.
@@ -175,7 +180,8 @@ rivers_trace :: proc() {
 			at, _, _, _ := spring_site(g, int(c))
 			q = {f32(at.x), f32(at.y)}
 		}
-		return {q, g.fill[c], g.area[c], land.flow[c]}
+		h := land.hydro[c]
+		return {q, g.fill[c], g.area[c], land.flow[c], h.flood, h.deposit, h.coarse*h.deposit}
 	}
 
 	// A stream runs where enough land drains, unless its water sinks into a crater floor
@@ -211,6 +217,7 @@ rivers_trace :: proc() {
 	}
 	fmt.printfln("springs: %d, where a bed that passes water lies on one that holds it, in a hollow on a valley side", springs)
 	cost, out := sea_routes(g)
+	floodplains(g, cost)
 	defer { delete(cost); delete(out) }   // reach_build clears the temporary allocator
 	closed := 0
 	points: [dynamic]River_Point
@@ -224,7 +231,7 @@ rivers_trace :: proc() {
 			append(&points, point(g, at))
 			r := g.next[at]
 			if r >= 0 && land.lake[r] > 0 {   // into a lake, at its level
-				append(&points, River_Point{point(g, r).p, min(g.fill[r], region.features[land.lake[r] - 1].level + FREEBOARD), g.area[r], land.flow[r]})
+				append(&points, River_Point{point(g, r).p, min(g.fill[r], region.features[land.lake[r] - 1].level + FREEBOARD), g.area[r], land.flow[r], 0, 0, 0})
 				break
 			}
 			if r < 0 {
@@ -240,7 +247,7 @@ rivers_trace :: proc() {
 				}
 				if cell >= 0 && cost[cell] == 0 && g.area[at] >= HEAD_AREA do closed += 1
 				for cell >= 0 {
-					append(&points, River_Point{([2]f32{f32(cell%n), f32(cell/n)} + 0.5)*g.d - f32(region.size/2), MOUTH_BANK, g.area[at], land.flow[at]})
+					append(&points, River_Point{([2]f32{f32(cell%n), f32(cell/n)} + 0.5)*g.d - f32(region.size/2), MOUTH_BANK, g.area[at], land.flow[at], 0, 0, 0})
 					if cost[cell] <= 1 do break
 					cell = int(out[cell])
 				}
@@ -251,7 +258,8 @@ rivers_trace :: proc() {
 				// Share the meeting point and stage. The combined discharge
 				// and flood bed begin on the reach leaving this junction.
 				end := point(g, at)
-				end.area, end.flow = points[len(points) - 1].area, points[len(points) - 1].flow
+				up := points[len(points) - 1]
+				end.area, end.flow, end.deposit, end.gravel = up.area, up.flow, up.deposit, up.gravel
 				append(&points, end)
 				break
 			}
@@ -286,7 +294,8 @@ reach_build :: proc(traced: []River_Point, id: u32) {
 		for i in 0..<len(pts) - 1 {
 			a, b := pts[i], pts[i + 1]
 			for t in ([2]f32{0.25, 0.75}) {
-				append(&out, River_Point{math.lerp(a.p, b.p, t), math.lerp(a.bank, b.bank, t), math.lerp(a.area, b.area, t), math.lerp(a.flow, b.flow, t)})
+				append(&out, River_Point{math.lerp(a.p, b.p, t), math.lerp(a.bank, b.bank, t), math.lerp(a.area, b.area, t), math.lerp(a.flow, b.flow, t),
+					math.lerp(a.flood, b.flood, t), math.lerp(a.deposit, b.deposit, t), math.lerp(a.gravel, b.gravel, t)})
 			}
 		}
 		append(&out, pts[len(pts) - 1])
@@ -312,6 +321,10 @@ reach_build :: proc(traced: []River_Point, id: u32) {
 		pts[i].p += [2]f32{-flow[i].y, flow[i].x}*min(2.4*half, 6)*(swing*2 - 1)*taper
 	}
 	directions(pts, flow)
+	former := slice.clone(pts, context.temp_allocator)
+	migrate_bends(pts, flow, along)
+	directions(pts, flow)
+	for i in 1..=last do along[i] = along[i - 1] + linalg.length(pts[i].p - pts[i - 1].p)
 
 	// Width follows the water the valley supplies, swelling and narrowing along the way. The bend is the
 	// channel's curvature measured against its width, smoothed so bars and cut banks are
@@ -335,6 +348,11 @@ reach_build :: proc(traced: []River_Point, id: u32) {
 			bend[i] = (before + 2*here + bend[i + 1])/4
 			before = here
 		}
+	}
+
+	// Bars stand farther out where gravel is actually settling.
+	for &b, i in bend do if b != 0 {
+		b = clamp(b*(0.85 + 0.95*smoothstep(0, 0.24, pts[i].gravel)), -1, 1)
 	}
 
 	// Bank level at the two ends of each stretch between points. On gentle ground it
@@ -415,7 +433,9 @@ reach_build :: proc(traced: []River_Point, id: u32) {
 		drop := to[i] - from[i + 1] if i + 1 < last else 0
 		pool := to[i - 1] - from[i] if i > 0 else 0
 		pool = max(plunge(pool, a.flow, half[i]) - river_depth(half[i]), 0) if pool > FALL_MIN else 0
-		append(&rivers.segments, Segment{a.p, b.p, from[i], to[i], half[i] + 0.5*pool, half[i + 1], max(stones[i], half[i] + 0.5*pool), stones[i + 1], bend[i], bend[i + 1], drop, pool, gorge[i]})
+		old_a, old_b := former[i].p, former[i + 1].p
+		moved := max(linalg.length(old_a - a.p), linalg.length(old_b - b.p)) > 1
+		append(&rivers.segments, Segment{a.p, b.p, from[i], to[i], half[i] + 0.5*pool, half[i + 1], max(stones[i], half[i] + 0.5*pool), stones[i + 1], bend[i], bend[i + 1], drop, pool, gorge[i], old_a, old_b, moved, a.flood, b.flood})
 		lo := linalg.min(a.p, b.p) - RIVER_REACH + f32(region.size/2)
 		hi := linalg.max(a.p, b.p) + RIVER_REACH + f32(region.size/2)
 		for bz in max(int(lo.y)/BUCKET, 0)..=min(int(hi.y)/BUCKET, rivers.side - 1) {
@@ -543,6 +563,52 @@ falls_make :: proc(pts: []River_Point, along, slope, half, from, to: []f32, flow
 	}
 }
 
+// One generation of lateral erosion. Move the outside of a bend where
+// the river is depositing its load and both banks are low. A reach keeps
+// its ends. Limit the change of displacement along each edge so adjacent
+// points cannot swap, even where a floodplain abruptly ends.
+migrate_bends :: proc(pts: []River_Point, flow: [][2]f32, along: []f32) {
+	last := len(pts) - 1
+	if last < 6 do return
+	delta := make([][2]f32, len(pts), context.temp_allocator)
+	for p, i in pts {
+		if p.flood <= 0 || p.deposit <= 0 || p.bank < 1.5 || p.area < CHANNEL_AREA do continue
+		up, down := max(i - 4, 0), min(i + 4, last)
+		turn := flow[up].x*flow[down].y - flow[up].y*flow[down].x
+		room := min(along[i], along[last] - along[i])
+		scale := min(13, 2 + 2.7*river_bed(p.area))
+		shift := [2]f32{flow[i].y, -flow[i].x}*clamp(2.4*turn, -1, 1)*scale
+		shift *= smoothstep(4, 22, room)*smoothstep(0, 0.38, p.flood)*smoothstep(0, 0.16, p.deposit)
+		for t in ([3]f32{-0.35, 0.5, 1}) {
+			q := p.p + t*shift
+			height := land_at(land.z[0], land.n, f64(q.x), f64(q.y))
+			if abs(height - p.bank) > 2 || height < 1 do shift = {}
+		}
+		delta[i] = shift
+	}
+	for _ in 0..<3 {
+		prev := delta[0]
+		for i in 1..<last {
+			here := delta[i]
+			if here != {} do delta[i] = (prev + 2*here + delta[i + 1])/4
+			prev = here
+		}
+	}
+	// Limit the entire span of nonzero offsets together, preserving
+	// both fixed ends and the direction at each bend.
+	for i := 1; i < last; {
+		if delta[i] == {} { i += 1; continue }
+		first, factor := i, f32(1)
+		for {
+			d := linalg.length(pts[i].p - pts[i - 1].p)
+			factor = min(factor, 0.75*d/max(0.001, linalg.length(delta[i] - delta[i - 1])))
+			if delta[i] == {} do break
+			i += 1
+		}
+		for j in first..<i do pts[j].p += factor*delta[j]
+	}
+}
+
 River_Near :: struct {
 	d:      f32,   // distance from the centre line
 	half:   f32,   // half the channel width there
@@ -553,6 +619,7 @@ River_Near :: struct {
 	pool:   f32,   // how much deeper a fall has scoured the bed here
 	gorge:  bool,  // in a fall's gorge
 	bed:    f32,   // half the width of the bed of stones round the channel
+	flood, former: f32,
 }
 
 // The nearest river to a point, judged from the water's edge, if one is within reach.
@@ -563,7 +630,12 @@ river_near :: proc(x, z: f32) -> (r: River_Near, ok: bool) {
 	p := [2]f32{x, z}
 	nearest: f32 = RIVER_REACH
 	for id in rivers.buckets[bz*rivers.side + bx] {
-		s := rivers.segments[id]
+		s := &rivers.segments[id]
+		if s.moved {
+			v, w := s.old_b - s.old_a, p - s.old_a
+			u := clamp(linalg.dot(w, v)/max(0.0001, linalg.dot(v, v)), 0, 1)
+			r.former = max(r.former, smoothstep(max(1.3, math.lerp(s.half_a, s.half_b, u)), 0, linalg.length(w - u*v)))
+		}
 		ab, ap := s.b - s.a, p - s.a
 		t := clamp(linalg.dot(ap, ab)/linalg.dot(ab, ab), 0, 1)
 		d := linalg.length(ap - ab*t)
@@ -581,7 +653,7 @@ river_near :: proc(x, z: f32) -> (r: River_Near, ok: bool) {
 			side: f32 = 1 if ab.x*ap.y - ab.y*ap.x > 0 else -1   // left or right of the flow
 			lip := s.drop > 0.01 && (1 - t)*linalg.length(ab) < 1.6
 			pool := s.pool*smoothstep(s.half_a*1.5, 0, t*linalg.length(ab))
-			r, ok = {d, half, math.lerp(s.bank_a, s.bank_b, t), side*math.lerp(s.bend_a, s.bend_b, t), lip, lip && s.drop > FALL_MIN, pool, s.gorge, math.lerp(s.bed_a, s.bed_b, t)}, true
+			r, ok = {d, half, math.lerp(s.bank_a, s.bank_b, t), side*math.lerp(s.bend_a, s.bend_b, t), lip, lip && s.drop > FALL_MIN, pool, s.gorge, math.lerp(s.bed_a, s.bed_b, t), math.lerp(s.flood_a, s.flood_b, t), r.former}, true
 		}
 	}
 	return
@@ -595,7 +667,7 @@ river_near :: proc(x, z: f32) -> (r: River_Near, ok: bool) {
 // and `water` is the river's level within the channel. At a coarse cell size the cut is
 // widened by the cell, so a far-off column that a stream crosses is always lowered
 // beneath the water drawn over it; past COARSE a stream is under a pixel wide and cuts nothing.
-river_cut :: proc(h: f32, x, z, cell: f64) -> (cut: f32, gravel: bool, water: f32) {
+river_cut :: proc(h: f32, x, z, cell: f64, site: ^Ground) -> (cut: f32, gravel: bool, water: f32) {
 	r, ok := river_near(f32(x), f32(z))
 	if !ok || cell > COARSE do return h, false, NO_WATER
 	d := r.d
@@ -609,6 +681,11 @@ river_cut :: proc(h: f32, x, z, cell: f64) -> (cut: f32, gravel: bool, water: f3
 	stones := edge if r.gorge else max(r.bed*(1 + 0.3*bar), edge)   // the bed of stones, at the bank top's level, out to here; a gorge's walls rise from the water
 	top := stones + (0.3 if r.gorge else 1.5)   // the bank top is level this far, which keeps the water's edge in its banks
 	floor := top + (max(1.5, 0.3*(h - r.bank)) if r.gorge else r.half*2 + 5)   // and a gorge's walls rise from it, leaning back a little
+	if r.former > 0 && !r.gorge && d > stones && abs(h - r.bank) < 2 && h > 1 {
+		site.former = r.former*smoothstep(stones, top + 0.5, d)
+		surface := math.lerp(math.ceil(r.bank - FREEBOARD + 0.3), h, smoothstep(top, floor, d))
+		return surface - 1.1*site.former, false, NO_WATER
+	}
 	if d >= floor do return h, false, NO_WATER
 	level := r.bank - FREEBOARD
 	bed := level - (0.15 if r.lip else river_depth(r.half) + r.pool)
@@ -621,6 +698,7 @@ river_cut :: proc(h: f32, x, z, cell: f64) -> (cut: f32, gravel: bool, water: f3
 	thread := r.d <= 0.71*f32(cell) || r.fall && d <= 0.8*r.half
 	if thread do d = min(d, 0.5*r.half)
 	if d < edge {
+		if r.flood > 0 && !r.gorge && !r.lip do site.rise = (FREEBOARD + r.flood)*smoothstep(0, 0.2, r.flood)
 		steep := bed + (crest - bed)*smoothstep(r.half*(0.55 + 0.3*undercut), r.half*1.2, d)
 		ramp := bed + (crest - bed)*d/edge
 		cut = math.lerp(steep, ramp, bar)

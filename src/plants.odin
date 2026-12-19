@@ -40,7 +40,7 @@ GROUND_PLANTS := [Plant_Kind]Ground_Plant{
 	.Bamboo = {"dwarf bamboo", "dwarf bamboo spreads in dense patches through windy grass and cool woods", false, {1, 1.3}, 0.45, 18, 0, SOIL_COVERS, {.Windy} + FORESTS, {}},
 	.Bracken = {"bracken", "bracken takes the light of open grass and of gaps in the wood", true, {0.6, 0.8}, 0.3, 12, 0, SOIL_COVERS, FORESTS + {.Windy, .Alder},
 		{{.Canopy, -ANY, 0.35, 0.2}}},
-	.Fern = {"ferns", "ferns thicken on wet ground in half shade and thin where the canopy closes", false, {0.8, 1}, 0.55, 7, 0, {.Litter, .Grass}, FORESTS + {.Alder},
+	.Fern = {"ferns", "ferns thicken on wet ground in half shade and thin where the canopy closes", false, {0.8, 1}, 0.55, 7, 0, {.Litter, .Grass}, FORESTS + {.Alder, .Swamp},
 		{{.Canopy, 0.2, 0.75, 0.35}}},
 	.Shrub = {"evergreen shrubs", "aoki and other shrubs that keep their leaves grow up in the forest's shade", false, {0.9, 1.2}, 0.08, 10, 0, {.Litter, .Grass}, FORESTS,
 		{{.Warmth, 85, ANY, 6}, {.Canopy, 0.4, ANY, 0.3}}},
@@ -60,8 +60,19 @@ GROUND_PLANTS := [Plant_Kind]Ground_Plant{
 // Within the wood, as distinct from the same plants in open grass.
 // Bamboo keeps its windy sites. Ferns thin out on the dry side of a ridge.
 WOOD_FLOOR := #partial [Plant_Kind][]Window{
-	.Bamboo = {{.Warmth, -ANY, 85, 6}},
+	.Bamboo = {{.Warmth, -ANY, 85, 6}, {.Canopy, -ANY, 0.75, 0.25}},
 	.Fern = {{.Dryness, -ANY, 0.25, 0.55}},
+}
+
+// A saturated soil can carry wetland herbs even where no open water is
+// near. The bog has little mineral supply. Reeds keep to openings in
+// alder woods and to the fresher parts of a tidal flat.
+WET_FLOOR := #partial [Community_Kind][Plant_Kind][]Window{
+	.Marsh = #partial [Plant_Kind][]Window{.Reed = {{.Saturation, 0.7, ANY, 0.16}}, .Sedge = {{.Saturation, 0.46, ANY, 0.12}}},
+	.Swamp = #partial [Plant_Kind][]Window{.Reed = {{.Saturation, 0.65, ANY, 0.18}, {.Canopy, -ANY, 0.25, 0.25}}, .Sedge = {{.Saturation, 0.46, ANY, 0.18}, {.Canopy, -ANY, 0.5, 0.28}}},
+	.Fen   = #partial [Plant_Kind][]Window{.Reed = {{.Saturation, 0.93, ANY, 0.15}}, .Sedge = {{.Seep, 0.22, ANY, 0.08}}},
+	.Bog   = #partial [Plant_Kind][]Window{.Reed = {{.Seep, 0.22, ANY, 0.08}}, .Sedge = {{.Peat_Depth, 0.6, ANY, 0.35}}},
+	.Tidal = #partial [Plant_Kind][]Window{.Reed = {{.Salinity, -ANY, 0.24, 0.38}}, .Sedge = {{.Salinity, -ANY, 0.58, 0.32}}},
 }
 
 // The plant standing on a column, if one does, and the chance each row had there. `m` is what
@@ -76,7 +87,9 @@ plant_at :: proc(p: ^Point, m: Mat, com: Maybe(Community_Kind), chances: ^[Plant
 		// Clumps: smooth noise on the scale of the row's clumps, so it stands thick in some
 		// patches and is missing from others, as plants spreading by runners and seed do.
 		clumps := 1.6*smoothstep(0.3, 0.7, 0.5 + fbm(p.x, p.z, f64(row.clump), 1, 2, seed + 820 + u32(i)))
-		chance := min(row.share*clumps*host(row.host, p), 1)
+		site := row.host
+		if grows && len(WET_FLOOR[k][i]) != 0 do site = WET_FLOOR[k][i]
+		chance := min(row.share*clumps*host(site, p), 1)
 		if grows && k in FORESTS do chance *= host(WOOD_FLOOR[i], p)
 		if chances != nil do chances[i] = chance
 		if u < chance && chances == nil do return i, true
@@ -116,12 +129,20 @@ plant_quad :: proc(x, y, z: i32, kind: Plant_Kind, wx, wz: i32, light: u16, slop
 	row := GROUND_PLANTS[kind]
 	h := hash(wx, wz, seed + 830)
 	size := math.lerp(row.size[0], row.size[1], f32(h >> 16)/65535)
-	return {i16(x), i16(y), i16(z), i16(u16(kind) | u16(row.tall) << 8), u16(h), u16(size*100), light, slope, .Air, .Air}
+	seasonal :: bit_set[Plant_Kind]{.Reed, .Sedge, .Susuki, .Bracken, .Grass, .Knotweed}
+	info := light | u16(kind in seasonal) << 8
+	return {i16(x), i16(y), i16(z), i16(u16(kind) | u16(row.tall) << 8), u16(h), u16(size*100), info, slope, .Air, .Air}
+}
+
+// A flooded passage can lie under an intact forest floor.
+plant_drowned :: #force_inline proc(wt: ^Water, c: ^Chunk, q: Quad) -> bool {
+	i := water_cell(c.key.x*CHUNK + i32(q.x), c.key.z*CHUNK + i32(q.z))
+	return !wt.roof[i] && wt.depth[i] > GROUND_PLANTS[Plant_Kind(q.a & 0xFF)].wet + 0.1
 }
 
 // How many of a chunk's plants stand in more water than their row can.
 plants_drowned :: proc(wt: ^Water, c: ^Chunk) -> (n: int) {
-	for q in c.plants do n += int(wt.depth[water_cell(c.key.x*CHUNK + i32(q.x), c.key.z*CHUNK + i32(q.z))] > GROUND_PLANTS[Plant_Kind(q.a & 0xFF)].wet + 0.1)
+	for q in c.plants do n += int(plant_drowned(wt, c, q))
 	return
 }
 
@@ -130,7 +151,7 @@ plants_drowned :: proc(wt: ^Water, c: ^Chunk) -> (n: int) {
 plants_upload :: proc(dev: ^sdl.GPUDevice, c: ^Chunk, wt: ^Water) -> (drowned: int) {
 	kept := make([dynamic]Quad, 0, len(c.plants), context.temp_allocator)
 	for q in c.plants {
-		if wt.depth[water_cell(c.key.x*CHUNK + i32(q.x), c.key.z*CHUNK + i32(q.z))] > GROUND_PLANTS[Plant_Kind(q.a & 0xFF)].wet + 0.1 do drowned += 1
+		if plant_drowned(wt, c, q) do drowned += 1
 		else do append(&kept, q)
 	}
 	if c.plant_buf != nil do sdl.ReleaseGPUBuffer(dev, c.plant_buf)
@@ -152,18 +173,28 @@ plants_upload :: proc(dev: ^sdl.GPUDevice, c: ^Chunk, wt: ^Water) -> (drowned: i
 
 // The ground plant at a point, in a sentence, as --why prints it.
 plant_words :: proc(p: ^Point, m: Mat, com: Maybe(Community_Kind)) {
-	f := floor_at(p.x, p.z)
+	f, blocked := floor_at(p.x, p.z)
 	p.roof = f.roof
-	if f.roof > 0 do fmt.printfln("above the forest floor, %d of 9 columns hold leaves at least three metres up", f.roof - 1)
+	if f.roof > 0 do fmt.printfln("leaf cover at least three metres above ground in %d of 9 columns", f.roof - 1)
 	if f.moss > 0 do fmt.printfln("moss on the sheltered surface, cover strength %d of 15", f.moss)
+	if blocked {
+		fmt.println("no space for a ground plant on this block")
+		return
+	}
 	chances: [Plant_Kind]f32
 	kind, ok := plant_at(p, m, com, &chances)
 	best := Plant_Kind.Reed
 	for c, k in chances do if c > chances[best] do best = k
+	if ok && p.water - p.h > GROUND_PLANTS[kind].wet {
+		fmt.printfln("too much standing water for %s here", GROUND_PLANTS[kind].name)
+		return
+	}
 	if ok {
 		row := GROUND_PLANTS[kind]
 		fmt.printf("the ground plant is %s: %s; it takes %.0f in a hundred columns here", row.name, row.why, 100*chances[kind])
-		if near, _ := edges(row.host, p); near[0] != "" do fmt.printf(". Here %s", near[0])
+		site := row.host
+		if k, grows := com.?; grows && len(WET_FLOOR[k][kind]) != 0 do site = WET_FLOOR[k][kind]
+		if near, _ := edges(site, p); near[0] != "" do fmt.printf(". Here %s", near[0])
 		fmt.println(".")
 	} else if chances[best] > 0 {
 		fmt.printfln("no ground plant stands on this spot; the likeliest here, %s, takes %.0f in a hundred columns", GROUND_PLANTS[best].name, 100*chances[best])

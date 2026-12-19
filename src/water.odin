@@ -90,15 +90,15 @@ water_init :: proc(wt: ^Water, dev: ^sdl.GPUDevice) {
 }
 
 // Top of the ground in a column of a chunk's blocks: the highest block that is not part
-// of a tree, or where the sea's level runs in under a roof, the floor beneath it. Water lies on
+// of a tree, or where the sea or a cave stream runs under rock, the floor beneath it. Water lies on
 // this, and under any crown.
-column_floor :: proc(blocks: []Mat, h, y_base, x, z: i32) -> (floor: f32, roofed: bool) {
+column_floor :: proc(blocks: []Mat, h, y_base, x, z: i32, supply := f32(NO_WATER)) -> (floor: f32, roofed: bool) {
 	at :: proc(blocks: []Mat, x, y, z: i32) -> Mat { return blocks[int(x + 1) + int(z + 1)*P + int(y)*P*P] }
-	sea := SEA_LEVEL - 1 - y_base
+	level := i32(math.ceil(max(supply, SEA_SURFACE))) - 1 - y_base
 	for y := h - 1; y >= 0; y -= 1 {
 		m := at(blocks, x, y, z)
 		if m == .Air || is(m, PLANT_BLOCKS) do continue
-		if y > sea && sea >= 0 && at(blocks, x, sea, z) == .Air do for f := sea; f >= 0; f -= 1 do if at(blocks, x, f, z) != .Air do return f32(y_base + f + 1), true
+		if y > level && level >= 0 && at(blocks, x, level, z) == .Air do for f := level; f >= 0; f -= 1 do if at(blocks, x, f, z) != .Air do return f32(y_base + f + 1), true
 		return f32(y_base + y + 1), false
 	}
 	return f32(y_base), false
@@ -171,7 +171,7 @@ water_refloor :: proc(wt: ^Water, x, z: i32) {
 	s := water_slot(cx, cz)
 	c := wt.chunks[s]
 	if c == nil || c.key.x != cx || c.key.z != cz do return
-	floor, roofed := column_floor(c.blocks, c.h, c.y_base, x & (CHUNK - 1), z & (CHUNK - 1))
+	floor, roofed := column_floor(c.blocks, c.h, c.y_base, x & (CHUNK - 1), z & (CHUNK - 1), wt.hold[water_cell(x, z)])
 	water_set_floor(wt, water_cell(x, z), floor)
 	wt.roof[water_cell(x, z)] = roofed
 	wt.stale[s] = true

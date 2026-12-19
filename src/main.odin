@@ -189,6 +189,7 @@ main :: proc() {
 	gpu_init(&g, window)
 	g.unseen = unseen
 	w := new(World)
+	w.flood = flood_pulse(opt.day)
 	world_init(w)
 	water_init(&w.water, g.dev)
 

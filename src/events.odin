@@ -12,7 +12,7 @@ import "core:time"
 // of the forming (foundations/landforms.md, D4), and it leaves three kinds of feature: its own
 // scar and debris, the lake its debris dams, and the ponds among its hummocks.
 
-Feature_Kind :: enum u8 { Slide, Lake, Pond, Notch, Shelter, Cave, Trail, Ford, Fall, Spring, Stack, Place, Haunt, Mouth }
+Feature_Kind :: enum u8 { Slide, Lake, Pond, Notch, Shelter, Cave, Trail, Ford, Fall, Spring, Stack, Place, Haunt, Mouth, Karst, Tube }
 Measure :: struct { what: string, value: f32 }
 Feature :: struct {
 	kind:     Feature_Kind,
@@ -387,6 +387,7 @@ Hollow :: struct {
 	feature:   int,
 	x0, z0, w: i32,       // its square: corner and side, metres relative to the region's middle
 	span:      [][3]i16,  // for each metre in it: the floor and roof of what is carved, and the top of the ground over it
+	stage:     []f32,     // underground stream level where positive, nil in dry or marine hollows
 }
 
 // The strongest step up from a weaker bed to a stronger one on the hillside within a cell, the
@@ -428,6 +429,7 @@ hollows_make :: proc() {
 	fmt.printf("roofed places and stacks in %.0f ms: %d sea notches, %d rock shelters, %d sea caves, %d sea stacks with %d skerries; at", time.duration_milliseconds(time.since(started)), made[.Notch], made[.Shelter], made[.Cave], made[.Stack], len(pillars) - made[.Stack])
 	for f, i in region.features[first:] do fmt.printf("%s %v %.0f, %.0f", "," if i > 0 else "", f.kind, f.at.x + f64(region.origin.x), f.at.y + f64(region.origin.y))
 	fmt.println()
+	passages_make()
 }
 
 // A sea stack and the skerries round it: columns of the cliff's own beds standing in the sea,
@@ -694,14 +696,17 @@ hollow_carve :: proc(kind: Feature_Kind, c: int, at: [2]f64) -> bool {
 // The space carved at a column, relative to the region's middle: its floor and the roof over it,
 // or the ground's top where nothing is left over it. At a far cell, the lowest floor and highest
 // roof of the metres in it that have a roof, so a mouth is drawn on the face from afar.
-hollow_at :: proc(x, z, cell: f64) -> (span: [2]i32) {
+hollow_at :: proc(x, z, cell: f64, supply: ^f32 = nil) -> (span: [2]i32) {
 	r := i32(cell)/2
 	for h in hollows {
 		i, j := i32(math.floor(x)) - r - h.x0, i32(math.floor(z)) - r - h.z0
 		if i + i32(cell) <= 0 || j + i32(cell) <= 0 || i >= h.w || j >= h.w do continue
 		if cell <= 1 {
 			s := h.span[j*h.w + i]
-			if top := min(s[1], s[2]); top > s[0] do return {i32(s[0]), i32(top)}
+			if top := min(s[1], s[2]); top > s[0] {
+				if supply != nil && h.stage != nil && h.stage[j*h.w + i] > 0 do supply^ = h.stage[j*h.w + i]
+				return {i32(s[0]), i32(top)}
+			}
 			continue
 		}
 		for v in max(j, 0)..<min(j + i32(cell), h.w) do for u in max(i, 0)..<min(i + i32(cell), h.w) {
@@ -717,6 +722,7 @@ hollow_at :: proc(x, z, cell: f64) -> (span: [2]i32) {
 hollow_rock :: proc(x, y, z: i32) -> (rock, known: bool) {
 	for h in hollows do if x >= h.x0 && z >= h.z0 && x < h.x0 + h.w && z < h.z0 + h.w {
 		s := h.span[(z - h.z0)*h.w + x - h.x0]
+		if s[2] == 0 && (region.features[h.feature].kind == .Karst || region.features[h.feature].kind == .Tube) do return false, false
 		return y < i32(s[2]) && (y < i32(s[0]) || y >= i32(s[1])), true
 	}
 	return false, false
@@ -731,6 +737,10 @@ hollow_words :: proc(x, z: f64) {
 		i, j := i32(math.floor(x)) - h.x0, i32(math.floor(z)) - h.z0
 		if span[1] <= span[0] || i < 0 || j < 0 || i >= h.w || j >= h.w do continue
 		s := h.span[j*h.w + i]
+		if f.kind == .Karst || f.kind == .Tube {
+			passage_words(h, f, j*h.w + i)
+			return
+		}
 		fmt.printfln("%s a %s, %s: %s%s. Here its floor is at %d m and %s. Measured when it was made: %s %.2f; %s %.2f; %s %.2f.",
 			"under the roof of" if s[1] < s[2] else "at the mouth of", NAMES[f.kind], fmt.tprintf("%.0f m long", f.reach), HOLLOWS[f.kind].why, fmt.tprintf(", over the %s years the sea has stood where it is", years(f.age)) if f.kind != .Shelter else "", s[0],
 			fmt.tprintf("its roof %d m over it, the underside of %v", s[1] - s[0], rock_in(f32(s[1]) + 0.5, ground(x, z, 1).under, 0)) if s[1] < s[2] else "it is open to the sky",

@@ -103,7 +103,7 @@ sky_seen :: proc(blocks: []Mat, h: i32, cover: ^[P*P]i32, at: [3]i32, x, y, z: i
 // cuts or lays shows it as one the world grew does. A standing trunk shows its rings on top where
 // it is cut across, unless a limb leaves it there. A block of bark on the ground
 // with none of its own over it lies: its ends show the rings, its sides the bark turned to run
-// along it and its top the moss a fallen trunk wears; one alone is a stump. Limbs in the air are
+// along it. Moss and decay depend on the site. One alone is a stump. Limbs in the air are
 // bark all round.
 GRAIN := #partial [Mat][2]Mat{.Wood = {.Wood_End, .Wood_Across}, .Shii_Bark = {.Shii_End, .Shii_Across}, .Grey_Bark = {.Grey_End, .Grey_Across}, .Pine_Bark = {.Pine_End, .Pine_Across}}
 grain :: proc(blocks: []Mat, h, x, y, z: i32, n: [3]i32, m: Mat) -> Mat {
@@ -116,7 +116,7 @@ grain :: proc(blocks: []Mat, h, x, y, z: i32, n: [3]i32, m: Mat) -> Mat {
 	below, above, joined := same(blocks, h, x, y - 1, z, m), same(blocks, h, x, y + 1, z, m), beside(blocks, h, x, y, z, m)
 	lying := !above && solid(blocks, h, x, y - 1, z) && !is(blocks[(x + 1) + (z + 1)*P + max(y - 1, 0)*P*P], PLANT_BLOCKS)   // on the ground with none of its own over it
 	switch {
-	case n.y > 0 && lying:                    return .Grass if joined else GRAIN[m][0]   // moss on a lying trunk, the rings of a stump
+	case n.y > 0 && lying:                    return GRAIN[m][1] if joined else GRAIN[m][0]   // bark on a lying trunk, the rings of a stump
 	case n.y > 0:                             return GRAIN[m][0] if below && !joined && !(y + 1 < h && is(blocks[(x + 1) + (z + 1)*P + (y + 1)*P*P], LEAVES)) else m   // not under leaves, where the stem goes on as twigs
 	case n.y < 0:                             return m   // a limb's underside, far more often than a trunk cut from beneath
 	case !lying:                              return m
@@ -180,6 +180,15 @@ mesh_volume :: proc(blocks: []Mat, h: i32, c: ^Columns, out, plants: ^[dynamic]Q
 					}
 					q := quad(x + max(n.x, 0), y + max(n.y, 0), z + max(n.z, 0), 1, 1, f, grain(blocks, h, x, y, z, n, m) if GRAIN[m] != {} else m, corners, slope)
 					q.info |= closed << 4
+					// Only the near quads have these bits free (a far column carries canopy height).
+					if k := (z + 1)*P + x + 1; c.forest != nil {
+						site := c.forest[k]
+						if at.y + y == c.top[k] && is(m, {.Bark}) {
+							q.info |= u16(site.moss) << 8 | u16(site.decay > 36) << 12
+						} else if at.y + y == c.top[k] - 1 && m == c.mat[k] && moss_ground(m, site) {
+							q.info |= u16(site.moss) << 8
+						}
+					}
 					append(&leaves if is(m, LEAVES) else out, q)
 					if k := (z + 1)*P + x + 1; f == 2 && c.plant[k] > 0 && at.y + y == c.top[k] - 1 {
 						row := GROUND_PLANTS[Plant_Kind(c.plant[k] - 1)]

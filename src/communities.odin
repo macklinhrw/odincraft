@@ -20,6 +20,10 @@ Soil :: struct {
 }
 
 SOILS := [?]Soil{
+	{"abandoned bed", "fine sediment covers the gravel of an earlier bend", .Silt, .Silt, .Gravel, 0, {{.Former, 0.25, ANY, 0}}, {0.12, 0.21, 0.42}},
+	{"peat", "waterlogged ground preserves roots and litter between floods", .Peat, .Peat, .Peat, 0, {{.Peat_Depth, 0.4, ANY, 0}}, {0.37, 0.18, 0.09}},
+	{"tidal silt", "salt water reaches this sheltered flat and leaves mud as it ebbs", .Silt, .Silt, .Sand, 0, {{.Salinity, 0.12, ANY, 0}, {.Slope, -ANY, 0.05, 0}}, {0.21, 0.61, 0.66}},
+	{"overbank silt", "floods spread fine sediment above a bed of coarser grains", .Silt, .Silt, .Gravel, 0, {{.Alluvium, 0.035, ANY, 0}, {.Flood, 0, ANY, 0}}, {0.66, 0.55, 0.30}},
 	{"river silt", "floods lay silt over the gravel of old bars", .Silt, .Silt, .Gravel, 0, {{.Cold, -ANY, 2.5, 0}, {.Slope, -ANY, 0.15, 0}}, {0.35, 0.35, 0.40}},
 	{"shore sand", "the wind blows sand in off the beach", .Sand, .Sand, .Sand, 0, {{.Inland, -ANY, 120, 0}, {.Cold, -ANY, 10, 0}}, {0.95, 0.85, 0.55}},
 	{"stony wash", "soil creeping down a steep slope carries stones broken from the beds", .Loam, .Dirt, .Dirt, 0.35, {{.Slope, 0.65, ANY, 0}}, {0.60, 0.55, 0.50}},
@@ -32,7 +36,11 @@ SOILS := [?]Soil{
 }
 
 soil_at :: proc(p: ^Point) -> (row: int, depth: f32) {
-	for r, i in SOILS do if host(r.host, p) > 0 do return i, FIELDS[.Soil_Depth].at(p)
+	for r, i in SOILS do if host(r.host, p) > 0 {
+		if p.former > 0.25 do return i, 2
+		if r.top == .Peat do return i, FIELDS[.Peat_Depth].at(p)
+		return i, FIELDS[.Soil_Depth].at(p)
+	}
 	return len(SOILS) - 1, FIELDS[.Soil_Depth].at(p)
 }
 
@@ -86,7 +94,7 @@ SPECIES := [Tree_Kind]Species{
 // how thickly trees stand (the share of 6 m squares with one), how many of those squares have a
 // bush under the trees as well, the species in their shares, what covers the ground between
 // them, and its colour on the map.
-Community_Kind :: enum u8 { Valley, Slope, Ridge, Windy, Coast, Fresh, Alder, Young, Marsh }
+Community_Kind :: enum u8 { Valley, Slope, Ridge, Windy, Coast, Fresh, Alder, Young, Marsh, Swamp, Fen, Bog, Tidal }
 Community :: struct {
 	name, why:       string,
 	weight, patch:   f32,          // its weight in the race, and the size of its patches, metres
@@ -121,11 +129,26 @@ COMMUNITIES := [Community_Kind]Community{
 		{{{.Disturbed, -ANY, 120, 180}}}, 0.6, 0.1, #partial Shares{.Scrub = 0.2, .Alder = 0.8}, .Susuki, {0.80, 1.00, 0.30}},
 	.Young = {"young wood", "the returning trees grow up through the alders, a darker and lower wood than the old forest round it", 8, 100,
 		{{{.Disturbed, -ANY, 400, 500}}}, 0.8, 0.12, #partial Shares{.Tabu = 0.45, .Camellia = 0.1, .Hisakaki = 0.25, .Alder = 0.2}, .Litter, {0.30, 0.65, 0.55}},
-	// Where the water in the ground stands within a metre of the surface, on a valley floor or the flat
-	// at a bay's head, the trees of the forest cannot root: reeds and sedges take it, with a few alders.
-	.Marsh = {"reed marsh", "the water stands at the ground on this flat, too wet for the forest's trees to root: reeds and sedges, and a few alders", 40, 80,
-		{{{.Water_Table, -ANY, 1, 0.5}, {.Slope, -ANY, MARSH_FLAT, 0.01}}}, 0.03, 0, #partial Shares{.Alder = 1}, .Susuki, {0.80, 0.40, 0.75}},
+	// Wet habitats share the same competition as the upland communities.
+	// Root saturation, overbank floods, seepage and salt are independent.
+	.Marsh = {"reed marsh", "reeds and sedges take persistently wet flats with little salt", 35, 85,
+		{{{.Saturation, 0.62, ANY, 0.12}, {.Slope, -ANY, 0.035, 0.01}, {.Salinity, -ANY, 0.12, 0.04}, {.Seep, -ANY, 0.25, 0.05}, {.Peat_Depth, -ANY, 0.4, 0.1}}},
+		0.03, 0, #partial Shares{.Alder = 1}, .Susuki, {0.81, 0.73, 0.33}},
+	.Swamp = {"flooded alder wood", "floods reach the flat but recede long enough for alders to root", 36, 100,
+		{{{.Flood, 0.05, 1.6, 0.04}, {.Saturation, 0.23, 0.7, 0.10}, {.Slope, -ANY, 0.08, 0.02}, {.Salinity, -ANY, 0.1, 0.04}}},
+		0.54, 0.06, #partial Shares{.Alder = 0.9, .Scrub = 0.1}, .Litter, {0.08, 0.55, 0.44}},
+	.Fen = {"spring fen", "mineral water seeps onto a wet slope and feeds sedges", 55, 55,
+		{{{.Seep, 0.22, ANY, 0.04}, {.Saturation, 0.3, ANY, 0.07}, {.Slope, -ANY, 0.105, 0.02}, {.Salinity, -ANY, 0.12, 0.04}}},
+		0.08, 0, #partial Shares{.Alder = 1}, .Grass, {0.54, 0.85, 0.58}},
+	.Bog = {"rain-fed bog", "slow drainage holds rain above the river and peat builds as roots die", 70, 85,
+		{{{.Peat_Depth, 0.4, ANY, 0}, {.Seep, -ANY, 0.05, 0}, {.Flood, -ANY, 0.01, 0}, {.Salinity, -ANY, 0.01, 0}, {.Inland, 48, ANY, 0}}},
+		0.03, 0, #partial Shares{.Scrub = 1}, .Susuki, {0.70, 0.42, 0.22}},
+	.Tidal = {"tidal marsh", "high tide reaches this low flat along a path from the open sea", 50, 90,
+		{{{.Salinity, 0.12, ANY, 0.04}, {.Slope, -ANY, 0.05, 0.02}, {.Surf, -ANY, 0.3, 0.1}}},
+		0, 0, #partial Shares{.Scrub = 1}, .Susuki, {0.24, 0.74, 0.79}},
 }
+WETLANDS :: bit_set[Community_Kind]{.Marsh, .Swamp, .Fen, .Bog, .Tidal}
+
 Shares :: [Tree_Kind]f32
 Mix :: struct {
 	trees:  Shares,
@@ -226,10 +249,10 @@ plants_init :: proc() {
 		soils[soil[c]] += 1
 	}
 	fmt.printf("plants in %.0f ms:", time.duration_milliseconds(time.since(started)))
-	for k, i in count do fmt.printf(" %s %.0f%%", COMMUNITIES[i].name, 100*f32(k)/f32(len(land.grid.order)))
+	for k, i in count do fmt.printf(" %s %.2f%% (%d)", COMMUNITIES[i].name, 100*f32(k)/f32(len(land.grid.order)), k)
 	fmt.print("; woods by climate:")
 	for cells, i in land.flora_count do if i > 0 && cells > 0 do fmt.printf(" %s %d cells", FLORAS[i].name, cells)
 	fmt.print("; soil:")
-	for k, i in soils do fmt.printf(" %s %.0f%%", SOILS[i].name, 100*f32(k)/f32(len(land.grid.order)))
+	for k, i in soils do fmt.printf(" %s %.2f%%", SOILS[i].name, 100*f32(k)/f32(len(land.grid.order)))
 	fmt.printfln("; stands: young (under 50 years) %.0f%%, middle %.0f%%, old (200 and more) %.0f%%", 100*f32(ages[0])/f32(len(land.grid.order)), 100*f32(ages[1])/f32(len(land.grid.order)), 100*f32(ages[2])/f32(len(land.grid.order)))
 }

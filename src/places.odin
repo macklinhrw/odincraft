@@ -15,7 +15,7 @@ import "core:time"
 // each the most remarkable thing within `APART`, taking in what lies close by. Its name is drawn
 // from what made it, in plain English. And a survey counts what the island holds.
 
-Place_Kind :: enum u8 { Summit, Pass, Face, Fall, Lake, Slide, Crater, Head, Cave, Shelter, Notch, Wood, Spring }
+Place_Kind :: enum u8 { Summit, Pass, Face, Fall, Lake, Slide, Crater, Head, Cave, Shelter, Notch, Wood, Spring, Karst, Tube }
 Place_Row :: struct {
 	what:       string,
 	worth:      f32,        // the measure at which a candidate seen from all round earns a name
@@ -35,6 +35,8 @@ PLACE_ROWS := [Place_Kind]Place_Row{
 	.Crater  = {"crater", 20, 500, 300, false, {"the Bowl", "the Cauldron", "the Pit"}, "Deep", ""},
 	.Head    = {"headland", 40, 25, 100, false, {"Head", "Point", "Ness", "Nab", "~head"}, "Great", "Little"},
 	.Cave    = {"sea cave", 25, 10, 32, false, {"Cave", "Hole", "~hole"}, "Long", "Little"},
+	.Karst   = {"solution cave", 150, 6, 32, false, {"Cave", "Hole", "~hole"}, "Long", "Little"},
+	.Tube    = {"lava tube", 90, 6, 32, false, {"Tube", "Hole", "~hole"}, "Long", "Little"},
 	.Shelter = {"rock shelter", 40, 25, 32, false, {"Hollow", "Overhang", "Shelter"}, "Long", "Little"},
 	.Notch   = {"sea notch", 150, 10, 32, false, {"Notch", "Undercut"}, "Long", ""},
 	.Wood    = {"old wood", 1000, 100, 100, false, {"Wood", "Grove", "Holt"}, "", ""},
@@ -46,7 +48,7 @@ MOST   :: 12     // places on an island at most
 OF_A_KIND :: 3   // and of one kind, so the island is not eight falls on one stream
 SEEN_SIZE :: 40   // metres a thing must stand, up or across, to be known 1.5 km off, where it spans 1.5°
 ON_TOP :: bit_set[Place_Kind]{.Summit, .Pass, .Head, .Wood, .Slide, .Crater, .Lake}   // looked at over the woods on it
-ON_FOOT :: bit_set[Place_Kind]{.Fall, .Cave, .Shelter, .Notch, .Wood, .Spring}   // a place a person comes upon, known when reached and not from a kilometre off
+ON_FOOT :: bit_set[Place_Kind]{.Fall, .Cave, .Shelter, .Notch, .Wood, .Spring, .Karst, .Tube}   // a place a person comes upon, known when reached and not from a kilometre off
 
 Candidate :: struct {
 	kind:        Place_Kind,
@@ -178,6 +180,8 @@ places_make :: proc() {
 		add(.Lake, f.at, f.level + 1, f.size/1e4, math.sqrt(f.size), i, landslide.rock, fmt.aprintf("a lake of %.1f ha, %.0f m deep, dammed %s years ago", f.size/1e4, f.measured[0].value, years(f.age)))
 	case .Slide:
 		add(.Slide, f.at, land_at(land.z[0], n, f.at.x, f.at.y), f.size/1e6, f.reach*clamp(1 - f.age/500, 0.05, 1), i, landslide.rock, fmt.aprintf("a slide %s years ago that took %.1f million m³ of %v from the hillside", years(f.age), f.size/1e6, landslide.rock))
+	case .Karst, .Tube:
+		add(.Karst if f.kind == .Karst else .Tube, f.at, f.level + 1, f.reach, 6, i, rock_in(f.level - 0.5, rock_base(f.at.x, f.at.y, 1), 0), fmt.aprintf("a %s with %.0f m of connected passage", PASSAGES[f.kind].name, f.reach))
 	case .Cave, .Notch:   // looked at from the sea before its mouth
 		at, by := f.at, f64(1e9)
 		for dy in -6..=6 do for dx in -6..=6 do if c := land_cell(f.at.x, f.at.y) + dy*n + dx; g.sea[c] && math.hypot(f64(dx), f64(dy)) < by do at, by = middle_of(g, c), math.hypot(f64(dx), f64(dy))
@@ -185,7 +189,8 @@ places_make :: proc() {
 	case .Shelter:
 		add(.Shelter, f.at, f.level, f.reach, 3, i, rock_at(land_cell(f.at.x, f.at.y), f.level + 1), fmt.aprintf("a rock shelter %.0f m long under %v", f.reach, rock_at(land_cell(f.at.x, f.at.y), f.level + 1)))
 	case .Spring:
-		add(.Spring, f.at, f.level, f.size, 1, i, rock_at(land_cell(f.at.x, f.at.y), f.level + 3), fmt.aprintf("a spring of %.1f l/s out of %v", 1000*f.size, rock_at(land_cell(f.at.x, f.at.y), f.level + 3)))
+		stone := rock_in(f.level + 3, rock_base(f.at.x, f.at.y, 1), 0)
+		add(.Spring, f.at, f.level, f.size, 1, i, stone, fmt.aprintf("a spring of %.1f l/s out of %v", 1000*f.size, stone))
 	}
 	for v in region.vents do if v.fallen {
 		add(.Crater, v.at, v.floor + v.deep, v.deep, 2*v.crater, -1, rock_at(land_cell(v.at.x, v.at.y), v.floor + v.deep), fmt.aprintf("a crater %.1f km across, its floor %.0f m under its rim", 2*v.crater/1000, v.deep))
@@ -328,7 +333,7 @@ place_name :: proc(i: int) -> string {
 	if c.kind == .Slide && region.features[landslide.feature].age < 100 do append(&words, Word{"New", 2})
 	if c.kind == .Fall do append(&words, Word{"White", 1})
 	if c.kind == .Wood do append(&words, Word{"Old", 2})
-	if c.kind == .Cave || (c.kind == .Fall && region.features[c.feature].reach > 40) do append(&words, Word{"Dark", 1})
+	if c.kind == .Cave || c.kind == .Karst || c.kind == .Tube || (c.kind == .Fall && region.features[c.feature].reach > 40) do append(&words, Word{"Dark", 1})
 	bearing := math.mod(math.to_degrees(math.atan2(c.at.x - survey.middle.x, survey.middle.y - c.at.y)) + 360, 360)
 	quarters := [4]string{"North", "East", "South", "West"}
 	if math.hypot(c.at.x - survey.middle.x, c.at.y - survey.middle.y) > 1000 do append(&words, Word{quarters[int(bearing + 45)/90%4], 0.8 if c.kind == .Head || c.kind == .Face || c.kind == .Summit else 0.2})

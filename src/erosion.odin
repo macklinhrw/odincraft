@@ -197,6 +197,14 @@ wear :: #force_inline proc(g: ^Grid, c: int, z: f32) -> Rock_Law {
 	return law
 }
 
+// The weathered fraction of the upper two metres. Fresh rock weathers at
+// the soil growth rate, faster on weak beds. Cutting replaces weathered
+// material with fresh rock. Solve both rates implicitly over long steps.
+weathered_share :: #force_inline proc(old, cut, years, weakness: f32) -> f32 {
+	grown := years*SOIL_GROWS*(0.75 + 0.25*weakness)
+	return (2*old + grown)/(2 + grown + cut)
+}
+
 // One step of uplift and cutting, worked from the shore upward so each cell knows where
 // the cell below it has ended up. Solving for the new height rather than stepping toward
 // it keeps the result steady however long the step. Weak rock is cut faster and holds a
@@ -208,6 +216,7 @@ erode :: proc(g: ^Grid, dt: f32) #no_bounds_check {
 		if g.next[c] == SINK || (g.keep && g.fill[c] > g.z[c] + 0.01) {   // nothing runs on from a sink to cut it, and a lake's floor is still
 			g.z[c] += g.uplift[c]*g.lift*dt
 			g.load[c] = 0
+			if !g.keep do g.weathered[c] = weathered_share(g.weathered[c], 0, dt, 1)
 			continue
 		}
 		if r := g.next[c]; r >= 0 {
@@ -220,7 +229,9 @@ erode :: proc(g: ^Grid, dt: f32) #no_bounds_check {
 		z := (g.fill[c] + g.uplift[c]*g.lift*dt + f*below)/(1 + f)
 		was := g.z[c] + g.uplift[c]*g.lift*dt
 		g.z[c] = clamp(z, below + 0.001*run, below + law.limit*run*g.face[c])
-		g.load[c] = max(was - g.z[c], 0)*g.d*g.d
+		cut := max(was - g.z[c], 0)
+		g.load[c] = cut*g.d*g.d
+		if !g.keep do g.weathered[c] = weathered_share(g.weathered[c], cut, dt, law.erodes)
 	}
 	#reverse for c in g.order do if r := g.next[c]; r >= 0 do g.load[r] += g.load[c]
 }
@@ -238,9 +249,12 @@ creep :: proc(g: ^Grid, dt: f32) {
 				for x in 1..<n - 1 {
 					c := y*n + x
 					if g.sea[c] do continue
-					// A mantle of ash creeps wherever it can lie, which is not on a face.
+					// Ash on volcanoes and weathered debris on the ranges creep
+					// where they can collect. Bare faces follow the rock alone.
 					rate := wear(g, c, old[c]).creep
-					if m := region.story.mantle; m > rate do rate = math.lerp(m, rate, smoothstep(0.7, 1.2, math.hypot(old[c + 1] - old[c - 1], old[c + n] - old[c - n])/(2*g.d)))
+					mantle := region.story.mantle
+					if region.shape.skew > 0 || mantle > 0 do mantle += 0.14*g.weathered[c]
+					if mantle > rate do rate = math.lerp(mantle, rate, smoothstep(0.7, 1.2, math.hypot(old[c + 1] - old[c - 1], old[c + n] - old[c - n])/(2*g.d)))
 					g.z[c] = max(old[c] + cr.k*rate*(old[c - 1] + old[c + 1] + old[c - n] + old[c + n] - 4*old[c]), 0.02)
 				}
 			}
@@ -333,7 +347,7 @@ coast :: proc(g: ^Grid, dt: f32) {
 		law := wear(g, c, 0.5)
 		if exposed >= SHELTER do g.cut[c] += WAVES*dt*exposed*law.erodes*min(deep/WAVE_BASE, 1)/(cliff + PLATFORM)
 		if g.cut[c] >= g.d {
-			g.z[c], g.sea[c] = -PLATFORM, true
+			g.z[c], g.sea[c], g.weathered[c] = -PLATFORM, true, 0
 			for o in OFFSETS do g.seen[c + o.y*n + o.x] = true   // the cells after it beside it now lie beside the sea
 		}
 		// A face the waves undercut stands steeper than the rock holds on a hillside: up to twice
@@ -409,6 +423,7 @@ refine :: proc(coarse: ^Grid) -> ^Grid {
 				continue
 			}
 			g.face[c] = coarse.face[k]
+			g.weathered[c] = coarse.weathered[k]
 			// A little roughness, so the finer streams have something to start from.
 			g.z[c] = max(z, 0.3) + 0.03*g.d*(hash01(i32(c%n), i32(c/n), seed + 10) - 0.5)
 		}

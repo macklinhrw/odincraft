@@ -39,14 +39,17 @@ Shape :: struct($T: typeid) {
 	silt:                T,   // the share of what the rivers carry down that settles where the sea is sheltered
 	floor:               T,   // the share of it found everywhere, to the shore,
 	ridge:               T,   // and more along a range
-	axis:                T,   // that runs east to west this far south of the middle,
-	bend, bend_wave:     T,   // swinging this far north and south over this distance,
+	axis:                T,   // offset by this much across its strike,
+	bend, bend_wave:     T,   // swinging this far either way over this distance,
 	wander, wander_wave: T,   // wandering this far besides,
 	width:               T,   // and this wide.
 	lumps, lumps_wave:   T,   // The uplift, and the fall of a vent's form, vary by this share over this distance.
 	taper:               T,   // the uplift dies away to nothing toward the outline over this share of the way in from it; 0 for none
 	bank:                T,   // the share of the uplift the sea floor inside the outline takes; 0 where it stands still, as in the kinds made before the reef
 	reef:                T,   // m/yr coral builds up toward the sea where the water over it is shallower than REEF_DEPTH; 0 in a cold sea
+	skew:                T,   // for a regional range, the share of its width shifted from the outer to the inner flank
+	bend_phase:          T,   // phase of the bend at the island's centre, radians
+	swelling:            T,   // minimum exponent for how the magma's uplift falls away from the vent
 }
 
 // A stretch of the island's history: steps of so many years on cells of a size, with the
@@ -58,8 +61,8 @@ Shape :: struct($T: typeid) {
 // ground at its top by `build` metres and lays what it erupts over the land and sea around,
 // filling valleys and building out into the sea, in a form that falls away from its top as
 // distance to the power `form`, `flank` metres a metre on average down to the ground it was
-// built on. What is erupted decides the form: runny lava and ash (under 1) build a cone whose
-// flanks steepen toward its top, stiff lava (over 1) a dome with a broad top and steep sides.
+// built on. At 1 the sides are straight. Higher exponents broaden the shoulder, from cones
+// of lava and ash to domes of stiff lava (1.5 and over) with broad tops and steep sides.
 // At the phase's end a vent's top may fall in within `crater` metres of it, to a closed floor
 // `deep` metres under the lowest point of what is left of its rim.
 Phase :: struct($T: typeid) {
@@ -115,7 +118,7 @@ Kind :: struct {
 
 KINDS := [?]Kind{
 	{
-		// A long island, a range north of its middle and a south slope with room for rivers. It
+		// A long island, a range towards the trench and a back slope with room for rivers. It
 		// rises for 3 to 4 million years, and the sea then rises 40 to 60 m into the mouths of its
 		// valleys, leaving coves between the cliffs; much more and it is the inlets kind. After
 		// Hahajima, though its shore is half as long.
@@ -123,7 +126,7 @@ KINDS := [?]Kind{
 		hosts = {{{.Rising, 0.3, 1.2, 0.5}, {.Front, 12, ANY, 4}, {.Depth, -ANY, 4000, 300}}},   // rising steadily, off the volcanic front, on a raised floor: the forearc's flanks
 		shape = {
 			radius = {0.35, 0.39}, xx = {0.85, 1.0}, zz = {1.3, 1.8}, xz = {-0.4, 0.4}, ragged = {0.35, 0.45}, ragged_wave = {2500, 3500},
-			rate = {0.00055, 0.0007}, swell = {0, 360}, silt = {0.1, 0.3}, floor = {0.25, 0.35}, ridge = {0.8, 1.1},
+			rate = {0.00055, 0.0007}, swell = {0, 360}, silt = {0.1, 0.3}, floor = {0.25, 0.35}, ridge = {0.8, 1.1}, skew = {0.06, 0.16}, bend_phase = {0, 2*math.PI},
 			axis = {-1100, -600}, bend = {250, 550}, bend_wave = {1400, 2200}, wander = {250, 450}, wander_wave = {2000, 3000}, width = {850, 1200},
 			lumps = {0.3, 0.45}, lumps_wave = {1800, 2600},
 		},
@@ -143,7 +146,7 @@ KINDS := [?]Kind{
 		hosts = {{{.Rising, -ANY, 0.3, 0.3}, {.Age, 1, ANY, 0.5}, {.Front, 12, ANY, 4}, {.Depth, -ANY, 4000, 300}}},   // rising slowly or sinking, so the sea drowned its valleys once they were cut
 		shape = {
 			radius = {0.40, 0.42}, xx = {0.85, 1.0}, zz = {1.15, 1.35}, xz = {-0.4, 0.4}, ragged = {0.35, 0.45}, ragged_wave = {2500, 3500},
-			rate = {0.0004, 0.0005}, swell = {0, 360}, silt = {0.4, 0.8}, floor = {0.25, 0.35}, ridge = {0.8, 1.1},
+			rate = {0.0004, 0.0005}, swell = {0, 360}, silt = {0.4, 0.8}, floor = {0.25, 0.35}, ridge = {0.8, 1.1}, skew = {0.06, 0.16}, bend_phase = {0, 2*math.PI},
 			axis = {-1100, -600}, bend = {250, 550}, bend_wave = {1400, 2200}, wander = {250, 450}, wander_wave = {2000, 3000}, width = {850, 1200},
 			lumps = {0.3, 0.45}, lumps_wave = {1800, 2600},
 		},
@@ -155,18 +158,19 @@ KINDS := [?]Kind{
 		},
 	},
 	{
-		// A cone after Toshima and Mikurajima, the rare inhospitable kind: one vent builds it out
-		// of the sea from lava and ash in a few tens of thousands of years, and the sea and its
-		// streams then cut it for a few hundred thousand, into a wall of cliffs round radial gorges.
+		// A cone after Toshima and Mikurajima. Lava and ash build it out of the sea. The
+		// mountain rises and streams cut radial gorges for a few hundred thousand years.
+		// A small late vent builds a second shoulder on the ground those streams left.
 		name = "cone", after = {"Toshima", "Mikurajima"}, weight = 1, story = "lava and ash",
 		hosts = {{{.Front, 0, 6, 4}, {.Vent, -ANY, 1, 0.5}, {.Crust, -ANY, 22, 4}}},   // a young vent on the volcanic front, of runny lava from an arc's thin crust
-		shape = {xx = {0.9, 1.1}, zz = {0.9, 1.1}, xz = {-0.2, 0.2}, rate = {0.0012, 0.0016}, swell = {0, 360}, silt = {0, 0.1}, lumps = {0.05, 0.1}, lumps_wave = {2000, 3000}},
+		shape = {xx = {0.9, 1.1}, zz = {0.9, 1.1}, xz = {-0.2, 0.2}, rate = {0.00095, 0.0013}, swelling = {2.1, 2.7}, swell = {0, 360}, silt = {0, 0.1}, lumps = {0.05, 0.1}, lumps_wave = {2000, 3000}},
 		history = {
-			{cell = 64, years = 2000, steps = {15, 25}, vents = {1, 1}, spread = {0, 400}, build = {700, 1000}, form = {0.7, 0.9}, flank = {0.28, 0.38}},
+			{cell = 64, years = 2000, steps = {15, 25}, vents = {1, 1}, spread = {0, 400}, build = {665, 940}, form = {1.12, 1.36}, flank = {0.29, 0.38}},
 			{cell = 64, years = 10000, steps = {25, 40}, uplift = {1, 1}},
 			{cell = 32, years = 5000, steps = {30, 30}, uplift = {1, 1}},
 			{cell = 16, years = 3000, steps = {30, 30}, uplift = {1, 1}},
-			{cell = 16, years = 1000, steps = {5, 8}, uplift = {1, 1}, sea = {3, 8}},
+			{cell = 16, years = 1000, steps = {3, 6}, vents = {1, 1}, spread = {380, 675}, build = {105, 165}, form = {1.6, 2.35}, flank = {0.16, 0.26}},
+			{cell = 16, years = 1000, steps = {5, 8}, sea = {3, 8}},
 		},
 	},
 	{
@@ -175,9 +179,9 @@ KINDS := [?]Kind{
 		// a rim round a closed floor, in which a small cone grows with a crater of its own.
 		name = "crater", after = {"Aogashima"}, weight = 1, story = "lava and ash",
 		hosts = {{{.Front, 0, 6, 4}, {.Vent, 0.6, ANY, 0.3}}},   // a vent on the front long at work, whose top falls in at the end of its life
-		shape = {xx = {0.75, 1}, zz = {1, 1.3}, xz = {-0.3, 0.3}, rate = {0.0011, 0.0015}, swell = {0, 360}, silt = {0, 0.1}, lumps = {0.04, 0.08}, lumps_wave = {1500, 2500}},
+		shape = {xx = {0.75, 1}, zz = {1, 1.3}, xz = {-0.3, 0.3}, rate = {0.0011, 0.0015}, swelling = {1.6, 1.8}, swell = {0, 360}, silt = {0, 0.1}, lumps = {0.04, 0.08}, lumps_wave = {1500, 2500}},
 		history = {
-			{cell = 64, years = 2000, steps = {15, 20}, vents = {1, 1}, build = {880, 980}, form = {1, 1.2}, flank = {0.55, 0.65}},
+			{cell = 64, years = 2000, steps = {15, 20}, vents = {1, 1}, build = {880, 980}, form = {1.25, 1.45}, flank = {0.49, 0.58}},
 			{cell = 64, years = 10000, steps = {5, 10}, uplift = {1, 1}},
 			{cell = 32, years = 5000, steps = {30, 40}, uplift = {1, 1}},
 			{cell = 16, years = 3000, steps = {25, 30}, uplift = {1, 1}},
@@ -294,6 +298,7 @@ Region :: struct {
 	latitude: f64,      // degrees north the island's climate follows (climate.odin), which the sun's path and the land's sunlight both read
 	climate:  Climate,  // its base climate, from that latitude and the sea round it
 	shape:    Shape(f64),
+	strike:   [2]f64,   // unit vector along the range, east and south
 	story:    ^Story,
 	history:  []Phase(f32),
 	vents:    [dynamic]Vent,   // in the order they open
@@ -303,6 +308,7 @@ Region :: struct {
 // A vent, drawn from its phase's ranges.
 Vent :: struct {
 	phase:         int,
+	swells:        bool,     // part of the original edifice, before the uplift
 	at:            [2]f64,   // relative to the region's middle
 	top, build:    f32,      // height of its top once built, and how much it raised the ground there
 	reach:         f32,      // how far out its form comes down to the ground it was built on
@@ -358,6 +364,35 @@ phase_draw :: proc(p: Phase([2]f32), i: int, key: i32, s: u32) -> Phase(f32) {
 	return {cell = p.cell, years = p.years, steps = math.round(draw(p.steps, k, key, s)), uplift = draw(p.uplift, k + 1, key, s), sea = draw(p.sea, k + 2, key, s), vents = math.round(draw(p.vents, k, key + 1, s))}
 }
 
+// The gradients of signed distance across the volcanic front and, away
+// from a front, crust thickness. Turn through 90 degrees to follow the
+// structure. Positive across-strike is towards the back of the arc. Try
+// the shorter baseline at a plate edge. Distances are kilometres.
+range_strike :: proc(at: [2]f32) -> (strike: [2]f64, source: string) {
+	c, _ := known_at(at)
+	for d in ([2]f32{12, 6}) {
+		e, _ := known_at(at + {d, 0})
+		w, _ := known_at(at - {d, 0})
+		s, _ := known_at(at + {0, d})
+		n, _ := known_at(at - {0, d})
+		if min(c.thick, e.thick, w.thick, s.thick, n.thick) <= 0 do continue   // outside the sampled world
+		if e.plate != c.plate || w.plate != c.plate || s.plate != c.plate || n.plate != c.plate do continue
+		if max(c.front, e.front, w.front, s.front, n.front) < 1e3 {
+			x, z := f64(e.front - w.front), f64(s.front - n.front)
+			if r := math.hypot(x, z); r > 0.5*f64(d) && r < 3*f64(d) do return {z/r, -x/r}, "volcanic front"
+		}
+		x, z := f64(e.thick - w.thick), f64(s.thick - n.thick)
+		if r := math.hypot(x, z); r > 0.1 do return {z/r, -x/r}, "crust thickness"
+	}
+	a := 2*math.PI*f64(hash01(0, 0, seed + 524))
+	return {math.cos(a), math.sin(a)}, "local draw where no regional direction was clear"
+}
+
+along_range :: proc(x, z: f64) -> (along, across: f64) {
+	d := region.strike
+	return x*d.x + z*d.y, z*d.x - x*d.y
+}
+
 // Draw the region's record from the seed, of the named kind or, with none named, of the kind
 // the seed picks: each row draws a number keyed by its name, raised to one over its weight, and
 // the highest wins, so a row wins in proportion to its weight and a new row changes only the
@@ -376,6 +411,11 @@ region_init :: proc(name: string, size: f64 = REFERENCE, record: ^Record = nil) 
 	ranges, drawn := transmute([N][2]f64)kind.shape, [N]f64{}
 	for r, i in ranges do drawn[i] = r[0] + (r[1] - r[0])*f64(hash01(i32(i), key, seed + 520))
 	region.kind, region.size, region.shape = kind.name, size, transmute(Shape(f64))drawn   // its origin is its island's (gen_init)
+	region.strike = {1, 0}
+	source: string
+	if region.shape.skew > 0 && record != nil {
+		region.strike, source = range_strike(known_point(f64(region.origin.x), f64(region.origin.y)))
+	}
 	region.latitude = 30   // as the islands the plants come from (27 to 34° N), until the island's own is read (climate_init)
 	for &s in STORIES do if s.name == kind.story do region.story = &s
 	region.history = make([]Phase(f32), len(kind.history))
@@ -383,6 +423,8 @@ region_init :: proc(name: string, size: f64 = REFERENCE, record: ^Record = nil) 
 	for p, i in kind.history do plan[i] = phase_draw(p, i, key, seed)
 	if record != nil do record_phases(kind, record, plan, &region.shape)
 	from := [2]f64{}   // the middle of the last vents to open
+	// Uplift is laid out once for the whole history, so only original vents can drive it.
+	early := true
 	for p, i in kind.history {
 		region.history[i] = plan[i]
 		// Each vent draws its own place, size and form within the phase's ranges.
@@ -391,7 +433,7 @@ region_init :: proc(name: string, size: f64 = REFERENCE, record: ^Record = nil) 
 			j := i32(len(region.vents))*8
 			vary :: proc(r: [2]f32, j, key: i32) -> f32 { return r[0] + (r[1] - r[0])*hash01(j, key, seed + 522) }
 			turn, out := 2*math.PI*f64(hash01(j, key, seed + 523)), f64(vary(p.spread, j, key))*region.size/REFERENCE
-			v := Vent{phase = i, at = from + out*[2]f64{math.cos(turn), math.sin(turn)}, build = vary(p.build, j + 1, key), form = vary(p.form, j + 2, key)}
+			v := Vent{phase = i, swells = early, at = from + out*[2]f64{math.cos(turn), math.sin(turn)}, build = vary(p.build, j + 1, key), form = vary(p.form, j + 2, key)}
 			if record != nil && record.on && record.vent.arc && j == 0 do v.build = math.lerp(p.build[0], p.build[1], clamp((record.vent.built - ARC_TOP[0])/(ARC_TOP[1] - ARC_TOP[0]), 0, 1))   // the history's volcano, the taller the higher it builds
 			v.reach = v.build/vary(p.flank, j + 3, key)*f32(region.size/REFERENCE)
 			v.top = built(v.at.x, v.at.y, first) + v.build
@@ -407,8 +449,10 @@ region_init :: proc(name: string, size: f64 = REFERENCE, record: ^Record = nil) 
 			}
 		}
 		if region.history[i].vents > 0 do from = middle
+		if region.history[i].uplift > 0 do early = false
 	}
 	fmt.printf("island: %s, %.1f km across, the swell from %.0f°", region.kind, region.size/1000, region.shape.swell)
+	if source != "" do fmt.printf("; range follows the %s at %.1f° from east towards south", source, math.to_degrees(math.atan2(region.strike.y, region.strike.x)))
 	if r := region.shape.reef; r > 0 do fmt.printf("; coral builds up to the sea %.1f mm/yr where it is shallower than %.0f m, on a bank rising with the island", r*1000, f32(REEF_DEPTH))
 	for p, i in region.history {
 		if p.sea != 0 do fmt.printf("; the sea %s %.0f m", "rises" if p.sea > 0 else "falls", abs(p.sea))
@@ -459,6 +503,7 @@ Grid :: struct {
 	uplift: []f32,          // m/yr at the shape's full rate
 	sea:    []bool,
 	soft:   []f32,          // how easily the rock erodes, around 1, from one outcrop to the next
+	weathered: []f32,       // share of a shallow mantle weathered since the last cut, from 0 to 1
 	cut:    []f32,          // metres the sea has cut into a shore cell
 	load:   []f32,          // m³ of rock the water carries down through each cell in a step
 	face:   []f32,          // how many times steeper than on a hillside the ground stands, where the sea undercuts it
@@ -511,6 +556,7 @@ Land :: struct {
 	mouth:   []u16,    // 1 + the stream mouth whose fan a cell lies in (mouths_make, rivers.odin), or 0
 	rain:    []f32,    // mm a year, on the 64 m grid (land_rain, climate.odin)
 	hydro:   []Hydrology,
+	sediment: Sediment,
 	flow:    []f32,    // mean m³/s reaching each cell through the surface drainage (land_flow)
 	rained:  f32,      // and its mean over the land
 }
@@ -526,9 +572,10 @@ LIVABLE :: 0.364   // tan 20°
 shore :: proc(x, z: f64) -> f32 {
 	sh, k := region.shape, REFERENCE/region.size
 	if sh.radius == 0 do return -1
-	r := f32(math.sqrt(x*x*sh.xx + z*z*sh.zz + x*z*sh.xz))/f32(sh.radius*region.size)
+	u, v := along_range(x, z)
+	r := f32(math.sqrt(u*u*sh.xx + v*v*sh.zz + u*v*sh.xz))/f32(sh.radius*region.size)
 	edge := f32(max(abs(x), abs(z)))/f32(0.5*region.size)
-	return 1 - r*(1 + f32(sh.ragged)*fbm(x*k, z*k, sh.ragged_wave, 1, 4, seed + 1)) - 4*smoothstep(0.86, 1, edge)
+	return 1 - r*(1 + f32(sh.ragged)*fbm(u*k, v*k, sh.ragged_wave, 1, 4, seed + 1)) - 4*smoothstep(0.86, 1, edge)
 }
 
 // Arrays of a value for each of n × n cells, carved one after another from a block, each begun 20
@@ -548,10 +595,11 @@ rows :: proc(n: int) -> int { return max(8192/n, 1) }
 grid_make :: proc(n: int) -> ^Grid {
 	g := new(Grid)
 	g.n, g.d = n, f32(region.size)/f32(n)
-	g.block = make([]u8, 9*room(n, f32) + room(n, i32) + room(n, [2]f32) + 2*room(n, bool))
+	g.block = make([]u8, 10*room(n, f32) + room(n, i32) + room(n, [2]f32) + 2*room(n, bool))
 	b, at := g.block, 0
 	g.z, g.fill, g.area = carve(b, &at, n, f32), carve(b, &at, n, f32), carve(b, &at, n, f32)
 	g.uplift, g.soft, g.base, g.cut, g.face, g.load = carve(b, &at, n, f32), carve(b, &at, n, f32), carve(b, &at, n, f32), carve(b, &at, n, f32), carve(b, &at, n, f32), carve(b, &at, n, f32)
+	g.weathered = carve(b, &at, n, f32)
 	if rocks_held() do g.bodies = make([]Grid_Body, n*n)
 	g.next, g.jitter, g.seen, g.sea = carve(b, &at, n, i32), carve(b, &at, n, [2]f32), carve(b, &at, n, bool), carve(b, &at, n, bool)
 	shared(n, rows(n), g, proc(g: ^Grid, lo, hi: int) {
@@ -574,7 +622,10 @@ grid_make :: proc(n: int) -> ^Grid {
 			g.z[c] = -2 - 60*smoothstep(0, 0.2, -s) + (SEA_BED + 62)*smoothstep(0.2, 0.5, -s)   // sea bed, falling away steeply as off a real high island
 			g.sea[c] = s <= 0
 			g.uplift[c] = uplift_at(x, z, s)
-			if s > 0 do g.z[c] = 0.5 + 30*s + 25*(1 + fbm(x*k, z*k, 900, 1, 3, seed + 9))
+			if s > 0 {
+				u, v := along_range(x, z)
+				g.z[c] = 0.5 + 30*s + 25*(1 + fbm(u*k, v*k, 900, 1, 3, seed + 9))
+			}
 		}
 	})
 	return g
@@ -586,18 +637,23 @@ grid_make :: proc(n: int) -> ^Grid {
 uplift_at :: proc(x, z: f64, s: f32) -> f32 {
 	sh, k := region.shape, REFERENCE/region.size
 	lift: f32
-	for v in region.vents {
-		if r := max(f32(math.hypot(x - v.at.x, z - v.at.y)), v.crater); r < v.reach do lift += v.build/1000*(1 - math.pow(r/v.reach, v.form))
+	u, v := along_range(x, z)
+	for vent in region.vents do if vent.swells {
+		if r := max(f32(math.hypot(x - vent.at.x, z - vent.at.y)), vent.crater); r < vent.reach {
+			lift += vent.build/1000*(1 - math.pow(r/vent.reach, max(vent.form, f32(sh.swelling))))
+		}
 	}
 	if s > 0 {
 		t := smoothstep(0, f32(sh.taper), s) if sh.taper > 0 else 1
 		lift += f32(sh.floor)*t
 		if sh.ridge > 0 {
-			axis := sh.axis + sh.bend*math.sin(x*k/sh.bend_wave) + sh.wander*f64(fbm(x*k, 0, sh.wander_wave, 1, 2, seed + 2))
-			lift += f32(sh.ridge)*t*f32(math.exp(-math.pow((z*k - axis)/sh.width, 2)))
+			axis := sh.axis + sh.bend*math.sin(u*k/sh.bend_wave + sh.bend_phase) + sh.wander*f64(fbm(u*k, 0, sh.wander_wave, 1, 2, seed + 2))
+			d := v*k - axis
+			width := sh.width*(1 + (sh.skew if d > 0 else -sh.skew))
+			lift += f32(sh.ridge)*t*f32(math.exp(-math.pow(d/width, 2)))
 		}
 	}
-	return f32(sh.rate)*lift*(1 + f32(sh.lumps)*fbm(x*k, z*k, sh.lumps_wave, 1, 3, seed + 3)) if lift > 0 else 0
+	return f32(sh.rate)*lift*(1 + f32(sh.lumps)*fbm(u*k, v*k, sh.lumps_wave, 1, 3, seed + 3)) if lift > 0 else 0
 }
 
 grid_free :: proc(g: ^Grid) {
@@ -648,7 +704,7 @@ land_form :: proc() {
 		for s in 0..<int(p.steps) {
 			done := f32(s + 1)/p.steps
 			if p.vents > 0 do for c in 0..<n*n {
-				if h := min(form[c] - grow[c]*(1 - done), low[c] + thick[c]*done); h > g.z[c] do g.z[c], g.sea[c], g.cut[c] = h, h <= 0, 0   // fresh rock the sea has yet to cut
+				if h := min(form[c] - grow[c]*(1 - done), low[c] + thick[c]*done); h > g.z[c] do g.z[c], g.sea[c], g.cut[c], g.weathered[c] = h, h <= 0, 0, 0   // fresh rock the sea has yet to cut
 			}
 			route(g)
 			erode(g, p.years)
@@ -855,7 +911,9 @@ land_local :: proc(g: ^Grid) {
 			// Within a few metres of a stream the floods lay silt as well.
 			steep := min(land.slope[c]/SOIL_HOLDS, 1)
 			weak := 1.3 - 0.6*MATERIALS[rock_in(g.z[c] - 0.5, grid_under(g, c), ROCK_SIM)].strength
-			land.soil[c] = min((clamp(1 - land.hump[c]/12, 0.3, 2.5) + 1.5*land.wet[c])*(1 - 0.7*steep*steep)*weak + 2*max(1 - land.above[c]/4, 0), 4)
+			// Incision exposes fresh rock. Only soil made in place depends on how long it has weathered.
+			residual := (clamp(1 - land.hump[c]/12, 0.3, 2.5) + 1.5*land.wet[c])*(1 - 0.7*steep*steep)*weak*(0.55 + 0.45*g.weathered[c])
+			land.soil[c] = min(residual + 2*max(1 - land.above[c]/4, 0), 4)
 			// A slide's scar is bare rock and its debris rubble; soil weathers back on both with the years.
 			if s := land.slid[c]; abs(s) > 0.5 do land.soil[c] = min(land.soil[c], (0.3 if s > 0 else 0) + SOIL_GROWS*region.features[landslide.feature].age)
 		}

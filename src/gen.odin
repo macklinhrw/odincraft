@@ -243,6 +243,7 @@ NO_WATER    :: -1e6
 
 // The ground under one chunk and its border.
 Columns :: struct {
+	former: [P*P]f32,   // old channel beneath silt
 	top:    [P*P]i32,   // elevation of the top face, metres
 	ground: [P*P]i32,   // elevation of the ground, which is lower than the top under a canopy
 	crown:  [P*P][2]i32, // the underside and top of a single tree's crown over the ground, where one hangs here
@@ -253,6 +254,7 @@ Columns :: struct {
 	floor:  [P*P]Mat,   // what the ground is made of: the same, but under a canopy that is part of the column, whose surface is leaf
 	under:  [P*P]Under, // what lies under the ground: the rock stack's base, which places the beds, and any cover or body (rock.odin)
 	slope:  [P*P][2]u8, // the smooth ground normal's x and z, packed; zero in the border
+	stage:  [P*P]f32,   // positive where a stream is supplied inside the hollow
 	hollow: [P*P][2]i32, // the floor and roof of a hollow carved under the top here (events.odin); far off, of its mouth
 	forest: ^[P*P]Forest_Floor, // nearest level only, until meshing
 	plant:  [P*P]u8,    // at the nearest level, 1 + the ground plant standing here (plants.odin), or 0
@@ -342,6 +344,7 @@ gen_init :: proc(f: ^Formed) {
 }
 
 Ground :: struct {
+	former, rise: f32, // old bed strength and river rise at the height of the wet season
 	h, steep: f32,   // elevation, and how steep the ground is there, rise over run
 	under:    Under, // what lies under it: the rock stack's base and any cover or body (rock.odin)
 	water:    f32,   // level of the river or sea standing here, or NO_WATER
@@ -467,9 +470,10 @@ ground :: proc(x, z, cell: f64) -> (g: Ground) {
 	lake, inside, bank := lake_near(x, z)
 	h = max(h, bank)
 	gravel: bool
-	g.h, gravel, g.water = river_cut(h, x, z, cell)
+	g.h, gravel, g.water = river_cut(h, x, z, cell, &g)
 	if g.water == NO_WATER && cell <= 2 do if bed, level, ok := marsh_pool(x, z); ok && bed < g.h do g.h, g.water = bed, level
 	if inside {
+		g.former, g.rise = 0, 0
 		g.h, gravel = min(g.h, h), false
 		if g.h < lake do g.h, g.water = max(g.h, lake - 1) if cell > 1 else g.h, lake   // far off, a lake's bed is drawn flat under it, so its cells do not show through
 	}
@@ -562,17 +566,21 @@ stones :: proc(x, z: f64, chance, size: f32) -> (h: f32) {
 // plants.odin): on a 12 m grid, in each square with this chance, a pool about this wide, its water
 // level with the water in the ground at its middle, which must lie far enough under the ground round
 // it to hold it. Their shapes are a guess; the water's level is the land's.
+pool_site :: proc(x, z: f64) -> bool {
+	c := land.community[land_cell(x, z)]
+	return c != 255 && Community_Kind(c) in bit_set[Community_Kind]{.Marsh, .Fen, .Bog, .Swamp}
+}
 POOLS :: 0.55
 marsh_pool :: proc(x, z: f64) -> (bed, level: f32, ok: bool) {
-	if len(land.community) == 0 || land.community[land_cell(x, z)] != u8(Community_Kind.Marsh) do return
+	if len(land.community) == 0 || !pool_site(x, z) do return
 	gx, gz := i32(math.floor(x/12)), i32(math.floor(z/12))
 	for j in gz - 1..=gz + 1 do for i in gx - 1..=gx + 1 {
 		r := hash(i, j, seed + 760)
 		if f32(r & 0xFF)/255 >= POOLS do continue
 		cx, cz := f64(i)*12 + 12*f64((r >> 8) & 0xFF)/255, f64(j)*12 + 12*f64((r >> 16) & 0xFF)/255
-		if land.community[land_cell(cx, cz)] != u8(Community_Kind.Marsh) do continue
+		if !pool_site(cx, cz) do continue
 		above := land_at(land.table, land.n, cx, cz)
-		if above < 0.25 || above > 1.2 do continue
+		if above < 0 || above > 1.2 do continue
 		rad := 3 + 5*f32(r >> 24)/255
 		q := f32((x - cx)*(x - cx) + (z - cz)*(z - cz))/(rad*rad)*(1 + 0.4*fbm(x, z, 6, 1, 2, seed + 761))
 		if q >= 1 do continue
@@ -665,7 +673,7 @@ open_sea :: proc(key: Key) -> bool {
 // crowns hung over the ground on their trunks while cells are small enough to show them, then
 // a canopy that is part of the columns. Each column is the island's whose region holds it, or
 // the open sea's, whose floor lies level with every region's rim.
-gen_columns :: proc(level, cx, cz: i32, c: ^Columns) {
+gen_columns :: proc(level, cx, cz: i32, c: ^Columns, flood: f32 = 0) {
 	s := i32(1) << u32(level)
 	cell := f64(s)
 	if level == 0 do c.forest = new([P*P]Forest_Floor, context.temp_allocator)
@@ -683,13 +691,19 @@ gen_columns :: proc(level, cx, cz: i32, c: ^Columns) {
 			g, m, plants := surface_at(x, z, cell, &p)
 			heights[k], c.water[k], c.under[k], c.mat[k], c.floor[k] = g.h, g.water, g.under, m, m
 			if s == 1 {
+				c.former[k] = g.former
+				// Only a normally wet river column supplies high water. The
+				// local solver moves it onto banks and into old channels.
+				if flood > 0 && g.water > 0 && g.water > math.round(g.h) do c.water[k] += flood*g.rise
 				c.forest[k].height = g.h
 				if com, ok := plants.?; ok do c.forest[k].community = 1 + u8(com)
 			}
 			c.top[k] = i32(math.round(heights[k]))
 			if heights[k] < SEA_SURFACE do c.top[k] = min(c.top[k], SEA_LEVEL - 1)   // what the land says is under the sea is drawn under it: a shoal is a shallow, not a raft of sand
 			c.ground[k] = c.top[k]
-			if s <= 8 do c.hollow[k] = hollow_at(x, z, cell)
+			if s <= 8 {
+				c.hollow[k] = hollow_at(x, z, cell, &c.stage[k])
+			}
 			// The canopy: a cell is the leaf of a tree its community would grow, raised to about
 			// the height of that tree's crown.
 			if com, ok := plants.?; ok && s >= 8 {
@@ -809,6 +823,7 @@ gen_volume :: proc(cx, cz: i32, c: ^Columns, lo, hi: i32) -> (blocks: []Mat, y_b
 		soil, deep := &SOILS[0], i32(0)
 		if is(c.mat[k], COVERS) {
 			p := Point{x = f64(x) + 0.5, z = f64(z) + 0.5, cell = 1}
+			p.former = c.former[k]
 			row, depth := soil_at(&p)
 			soil, deep = &SOILS[row], 1 + i32(math.ceil(depth))
 		}
@@ -819,10 +834,17 @@ gen_volume :: proc(cx, cz: i32, c: ^Columns, lo, hi: i32) -> (blocks: []Mat, y_b
 			b := block_below(c.mat[k], t - 1 - y, bed, soil, deep, stone)
 			blocks[k + int(y - y_base)*P*P] = shore_of(b, bed)
 		}
-		for y in c.hollow[k][0]..<min(c.hollow[k][1], t) do blocks[k + int(y - y_base)*P*P] = .Air   // a hollow under a roof of the beds
+		if span := c.hollow[k]; span[1] > span[0] {
+			for y in span[0]..<min(span[1], t) do blocks[k + int(y - y_base)*P*P] = .Air
+			// Fragments collect on the floor of a collapsed roof.
+			if span[1] >= t && span[0] > y_base && opened_hollow(x, z) {
+				m := rock_in(f32(span[0]) - 0.5, c.under[k], 0)
+				if loose := MATERIALS[m].loose; loose != .Air do blocks[k + int(span[0] - 1 - y_base)*P*P] = loose
+			}
+		}
 	}
 	for t in trees {
-		if t.form == .Fallen do fallen_blocks(blocks, t, {x0, y_base, z0}, c)
+		if t.form == .Fallen || t.form == .Stump do fallen_blocks(blocks, t, {x0, y_base, z0}, c)
 		else do grow(blocks, t, {x0, y_base, z0}, c)
 	}
 	if !sea do forest_floor(blocks, c, {x0, y_base, z0})

@@ -14,13 +14,13 @@ Field :: enum u8 {
 	At_Limit, Cap, Valley, Slid, Disturbed, Stand_Age, Swell, Headland, Contact, Strength, Crossing, Risen, Trail, Lifted, Discharge, Surf, Sand_Kept, Washed, Canopy, Lift, Barrier, Fan, Grade, Water_Table,
 	// from the island's climate (climate.odin)
 	Temperature, Warmth, Rain, Dryness, Zone, Runoff, Recharge, Flora,
-	Through, Soluble, Storage, Low_Flow, Seep, Saturation, Salinity, Flood, Alluvium,
+	Through, Soluble, Storage, Low_Flow, Seep, Saturation, Salinity, Flood, Alluvium, Peat_Depth, Weathered,
 	// from the world's plates at the point's place in the world (archipelago.odin)
 	Setting, Front, Trench, Track, Age, Rising, Depth, Crust, Offshore, Across, Vent,
 	// from the ground the generator makes at the point
-	Height, Steepness, Gravel, Fallen, Beach, Too_Steep, Under_Water, Over_Water,
+	Height, Steepness, Former, Gravel, Fallen, Beach, Too_Steep, Under_Water, Over_Water,
 }
-GROUND_FIELDS :: bit_set[Field]{.Washed, .Height, .Steepness, .Gravel, .Fallen, .Beach, .Too_Steep, .Under_Water, .Over_Water}
+GROUND_FIELDS :: bit_set[Field]{.Washed, .Height, .Steepness, .Former, .Gravel, .Fallen, .Beach, .Too_Steep, .Under_Water, .Over_Water}
 
 // What a field is read from: a point, and the ground made there when the field needs it.
 Point :: struct {
@@ -91,7 +91,7 @@ FIELDS := [Field]Field_Info{
 	.Barrier   = {"barrier", " m", "the tallest fall between the stream the ground drains to and the sea, which a fish coming up from the sea must get past; 10,000 where no stream reaches the sea", proc(p: ^Point) -> f32 { return fauna.barrier[land_cell(p.x, p.z)] }, 0, 50, .Ramp, {0.10, 0.35, 0.80}, {0.85, 0.20, 0.10}},
 	.Fan       = {"fan", "", "1 at the mouth of the stream whose fan the ground lies on, falling to 0 at the edge of what it lays there (mouths_make, rivers.odin); 0 off any", proc(p: ^Point) -> f32 { _, near := fan_at(p.x, p.z); return near }, 0, 1, .Ramp, {0.95, 0.95, 0.90}, {0.55, 0.30, 0.10}},
 	.Grade     = {"grade", "", "the fall in a metre of the stream whose fan the ground lies on, over its last 300 m to the sea, which sets how coarse a load it brings; 0 off any fan", proc(p: ^Point) -> f32 { f, _ := fan_at(p.x, p.z); return f.measured[1].value if f != nil else 0 }, 0, 0.1, .Ramp, {0.95, 0.95, 0.90}, {0.45, 0.20, 0.10}},
-	.Water_Table = {"water-table", " m", "how far under the ground the water in it stands: at the level of the stream or shore it drains to, where the rain runs off to one; 10,000 where it sinks into the rock or a crater's floor", proc(p: ^Point) -> f32 { return grid_at(land.table, p) }, 3, 0, .Ramp, {0.95, 0.92, 0.85}, {0.10, 0.35, 0.60}},
+	.Water_Table = {"water-table", " m", "estimated water depth under the ground, allowing for seepage, floods and perched wet soil, 10,000 where the drainage sinks", proc(p: ^Point) -> f32 { return grid_at(land.table, p) }, 3, 0, .Ramp, {0.95, 0.92, 0.85}, {0.10, 0.35, 0.60}},
 	.Temperature = {"temperature", " °C", "the year's mean in the air: the island's at the sea's level, less 0.65 °C for every 100 m up", proc(p: ^Point) -> f32 { return temperature_at(p) }, 8, 24, .Ramp, {0.20, 0.35, 0.85}, {0.95, 0.40, 0.15}},
 	.Warmth    = {"warmth", " °C·months", "Kira's warmth index: the sum over the months of each month's mean above 5 °C; the evergreen wood holds from 85 to 180", proc(p: ^Point) -> f32 { return warmth(temperature_at(p), region.climate.swing) }, 45, 220, .Ramp, {0.20, 0.35, 0.85}, {0.95, 0.40, 0.15}},
 	.Rain      = {"rain", " mm", "a year: the sea's, more on high ground and on ground rising into the wind, less in its lee", proc(p: ^Point) -> f32 { return rain_at(p) }, 1000, 6000, .Ramp, {0.98, 0.95, 0.78}, {0.05, 0.12, 0.55}},
@@ -105,6 +105,9 @@ FIELDS := [Field]Field_Info{
 	.Saturation = {"saturation", "", "estimated share of the year with water in the root zone", proc(p: ^Point) -> f32 { return land.hydro[land_cell(p.x, p.z)].saturation }, 0, 1, .Ramp, {0.94, 0.91, 0.79}, {0.03, 0.26, 0.57}},
 	.Salinity = {"salinity", "", "relative tidal influence along a low, connected path from the open sea", proc(p: ^Point) -> f32 { return land.hydro[land_cell(p.x, p.z)].salt }, 0, 1, .Ramp, {0.94, 0.91, 0.79}, {0.03, 0.26, 0.57}},
 	.Flood = {"flood", " m", "depth reached by a seasonal flood over connected ground on the land grid", proc(p: ^Point) -> f32 { return land.hydro[land_cell(p.x, p.z)].flood }, 0, 1.8, .Ramp, {0.94, 0.91, 0.79}, {0.03, 0.26, 0.57}},
+	.Weathered = {"weathered", "", "share of the upper two metres weathered since cutting exposed the rock", proc(p: ^Point) -> f32 { return grid_at(land.grid.weathered, p) }, 0, 1, .Ramp, {0.59, 0.61, 0.70}, {0.56, 0.28, 0.08}},
+	.Former = {"former", "", "closeness to an earlier channel outside the present bed of stones", proc(p: ^Point) -> f32 { return p.former }, 0, 1, .Ramp, {0.90, 0.90, 0.83}, {0.21, 0.36, 0.71}},
+	.Peat_Depth = {"peat", " m", "organic matter preserved under persistent saturation since the last disturbance", proc(p: ^Point) -> f32 { return land.hydro[land_cell(p.x, p.z)].peat }, 0, 3, .Ramp, {0.91, 0.95, 0.80}, {0.20, 0.11, 0.03}},
 	.Alluvium = {"alluvium", " m", "coarse and fine sediment left by recent flows", proc(p: ^Point) -> f32 { return land.hydro[land_cell(p.x, p.z)].deposit }, 0, 2, .Ramp, {0.94, 0.91, 0.79}, {0.56, 0.26, 0.09}},
 	.Dryness   = {"dryness", "", "Holdridge's ratio of the water the year's warmth could draw from the ground to the rain: under 0.25 rain forest, to 0.5 wet forest, to 1 moist, to 2 dry forest", proc(p: ^Point) -> f32 { return dryness(temperature_at(p), region.climate.swing, rain_at(p)) }, 0.1, 1.2, .Ramp, {0.05, 0.25, 0.60}, {0.95, 0.80, 0.40}},
 	.Flora     = {"flora", "", "the climate mix of this wood, grey where the site keeps its usual trees", proc(p: ^Point) -> f32 { _, c := community_at(p.x, p.z, p.cell); return f32(land.flora[c]) }, 0, 0, .Floras, {}, {}},
@@ -272,12 +275,12 @@ why_at :: proc(wx, wz: f64) {
 	trees_in(i32(x) - 12, i32(z) - 12, i32(x) + 12, i32(z) + 12, &trees, true)
 	t, by := Tree{}, f32(1e9)
 	for o in trees do if d := math.hypot(f32(o.x) + 0.5 - f32(x), f32(o.z) + 0.5 - f32(z)); d < by do t, by = o, d
-	FORMS := [Tree_Form]string{.Canopy = "in the canopy: no stronger tree stands within reach of its crown", .Between = "between the canopy trees, smaller, with a stronger one beside it", .Under = "under a taller one", .Dead = "standing dead", .Fallen = "fallen, with a stump at its root"}
-	if by < 1e9 && t.form == .Fallen && t.height == 0 do fmt.printf(".\nOnly a stump of %s remains %.0f m away at %d, %d", SPECIES[t.kind].name, by, t.x + region.origin.x, t.z + region.origin.y)
-	else if by < 1e9 do fmt.printf(".\nThe nearest tree, %.0f m off at %d, %d, is a %s %d m %s, %s", by, t.x + region.origin.x, t.z + region.origin.y, SPECIES[t.kind].name, t.height, "long" if t.form == .Fallen else "tall", "young growth in the gap" if gap && t.form == .Under else FORMS[t.form])
+	FORMS := [Tree_Form]string{.Canopy = "in the canopy: no stronger tree stands within reach of its crown", .Between = "between the canopy trees, smaller, with a stronger one beside it", .Under = "under a taller one", .Dead = "standing dead", .Fallen = "fallen, with a stump at its root", .Stump = "broken to a stump"}
+	if by < 1e9 && t.form == .Stump do fmt.printf(".\nOnly a stump of %s remains %.0f m away at %d, %d", SPECIES[t.kind].name, by, t.x + region.origin.x, t.z + region.origin.y)
+	else if by < 1e9 do fmt.printf(".\nThe nearest tree, %.0f m off at %d, %d, is a %s %d m %s, %s", by, t.x + region.origin.x, t.z + region.origin.y, SPECIES[t.kind].name, t.height, "long" if t.form == .Fallen else "tall", "young growth in the gap" if t.opened > 0 && (t.form == .Under || t.form == .Between) else FORMS[t.form])
 	if by < 1e9 && t.opened > 0 {
 		fmt.printf(", in an opening %.0f years old", t.opened)
-		if t.form == .Fallen && t.height > 0 do fmt.printf(" with %.0f%% of the fallen wood's estimated lifetime spent", t.decay*100)
+		if t.form == .Fallen do fmt.printf(" with %.0f%% of the fallen wood's estimated lifetime spent", t.decay*100)
 	}
 	row, depth := soil_at(&p)
 	soil := SOILS[row]
@@ -300,6 +303,9 @@ why_at :: proc(wx, wz: f64) {
 		fmt.printf("of the rain here, %.0f mm a year returns to the air, %.0f soaks into the rock and %.0f runs downhill.", air, deep, run)
 		if q := stream_flow(i); q > 0 do fmt.printfln(" The first channel or lake below receives %.2f litres a second on average.", 1000*q)
 		else do fmt.println(" No flowing channel on the way down.")
+		h := land.hydro[i]
+		fmt.printfln("The rock stores up to %.0f mm locally in the wet season. Of %.3f L/s passing underground, %.3f returns here. The dry half of the year carries %.3f L/s on the surface through this cell.", h.store, 1000*h.through, 1000*h.base, 1000*h.low)
+		if h.flood > 0 || h.saturation > 0.1 || h.deposit > 0.01 do fmt.printfln("On the 16 m grid, seasonal flood %.2f m, estimated root saturation %.0f%% of the year, spring influence %.2f, tidal influence %.2f. Recent alluvium %.2f m (%.0f%% gravel), accumulated peat %.2f m.", h.flood, 100*h.saturation, h.seep, h.salt, h.deposit, 100*h.coarse, h.peat)
 	}
 	feature_words(x, z, p.h)
 	hollow_words(x, z)

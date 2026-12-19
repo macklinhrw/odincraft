@@ -604,7 +604,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "") {
 	f.cam_r = {right.x*tan_x, right.y*tan_x, right.z*tan_x, 0}
 	f.cam_u = {up.x*tan_y, up.y*tan_y, up.z*tan_y, 0}
 	f.cam_f = {fwd.x, fwd.y, fwd.z, 0}
-	f.screen = {f32(sw), f32(sh), 1 if v.crosshair else 0, 0}
+	f.screen = {f32(sw), f32(sh), 1 if v.crosshair else 0, math.mod(v.day + (v.hour + v.seconds/3600)/24, 365)}
 	// The camera in the cloud field, which drifts downwind from the start island's swell, and on the
 	// land's grid of the island nearest, whose `lifted` alone raises a cap.
 	cover, base := weather_at(v.day, v.hour)
@@ -623,7 +623,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "") {
 	}
 	focus := [3]f32{f32(v.focus.x - v.eye.x), f32(v.focus.y - v.eye.y), f32(v.focus.z - v.eye.z)}
 	f.focus = {focus.x, focus.y, focus.z, 1 if v.above else 0}
-	f.cut = {f32(v.level - v.eye.y) if cut else NO_CUT, 1 if v.bare else 0, 0, 0}
+	f.cut = {f32(v.level - v.eye.y) if cut else NO_CUT, 1 if v.bare else 0, f32(Mat.Birch_Leaves), f32(Mat.Alder_Leaves)}
 
 	// Shadow cascades are boxes centred on the camera, or from above on the ground under the view's
 	// middle (the focus), looking along the sunlight. Each

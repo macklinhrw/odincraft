@@ -12,10 +12,9 @@ import "core:thread"
 // island and its nearest neighbour and hash what forming leaves. A change that alters the land on
 // purpose updates GOLDEN, and says so in its commit; any other change must leave it as it is.
 
-// Seed 7, the start and its first neighbour. The original relief, wetness,
-// stand ages and site hashes still reproduce 3f862441cd5f4a52 and 106915c577d2dabd.
-// Include the climate mixes, routed water, water geometry and hollow spans too.
-GOLDEN :: [2]u64{0x4b31a65c501cd14d, 0x42e342c3f8eab42b}
+// Seed 7, the start and its first neighbour. Include weathering, soils, water storage,
+// previous channels and the water beneath the roofs as well as the land.
+GOLDEN :: [2]u64{0xa08cb47465ea4cac, 0xa342f3da8905ddda}
 
 @(private="file")
 land_hash :: proc() -> u64 {
@@ -26,11 +25,20 @@ land_hash :: proc() -> u64 {
 	h ~= hash.fnv64a(land.flora)
 	h ~= hash.fnv64a(slice.to_bytes(land.mix[:]))
 	h ~= hash.fnv64a(slice.to_bytes(land.flow))
+	h ~= hash.fnv64a(slice.to_bytes(land.grid.weathered))
+	h ~= hash.fnv64a(slice.to_bytes(land.table))
+	h ~= hash.fnv64a(slice.to_bytes(land.soil))
+	h ~= hash.fnv64a(slice.to_bytes(land.hydro))
+	for &s in rivers.segments do if s.moved {
+		h = h*16777619 ~ hash.fnv64a(slice.to_bytes(s.old_a[:]))
+		h = h*16777619 ~ hash.fnv64a(slice.to_bytes(s.old_b[:]))
+	}
 	h ~= hash.fnv64a(slice.to_bytes(rivers.stream))
 	h ~= hash.fnv64a(slice.to_bytes(rivers.ribbon[:]))
 	h ~= hash.fnv64a(slice.to_bytes(rivers.falls[:]))
 	for cave in hollows {
 		h = h*16777619 ~ hash.fnv64a(slice.to_bytes(cave.span))
+		if len(cave.stage) > 0 do h = h*16777619 ~ hash.fnv64a(slice.to_bytes(cave.stage))
 	}
 	return h
 }
@@ -52,21 +60,35 @@ check_drainage :: proc(t: ^testing.T) {
 	for c in g.order {
 		at := middle_of(g, int(c))
 		p := Point{x = at.x, z = at.y, cell = LAND_CELL}
-		_, deep, air := yield_at(&p)
+		_, _, air := yield_at(&p)
+		h := land.hydro[c]
+		testing.expect(t, h.through >= h.base && h.base >= h.spring && h.saturation >= 0 && h.saturation <= 1)
 		rain += f64(rain_at(&p))
-		accounted += f64(air) + f64(deep)
+		accounted += f64(air)
 		if r := g.next[c]; r >= 0 {
-			testing.expect(t, land.flow[r] >= land.flow[c])
+			testing.expect(t, land.flow[r] >= land.flow[c] && land.hydro[r].low >= h.low)
 		} else {
-			accounted += f64(land.flow[c])*1000*YEAR_SECONDS/f64(g.d*g.d)
+			accounted += f64(land.flow[c] + (h.through - h.base))*1000*YEAR_SECONDS/f64(g.d*g.d)
 		}
 		if rivers.stream[c] do testing.expect(t, land.flow[c] > 0 && stream_flow(int(c)) == land.flow[c])
 	}
 	testing.expect(t, abs(rain - accounted) < 1e-5*rain)
+	b := land.sediment
+	for v, i in b.supplied do testing.expect(t, abs(v - b.stored[i] - b.exported[i]) < 1e-5*max(1, v))
 	for f in region.features do if f.kind == .Mouth {
 		c := land_cell(f.at.x, f.at.y)
 		testing.expect(t, g.next[c] == -1 && g.area[c] >= HEAD_AREA && f.size == land.flow[c])
 	}
+}
+
+@(test)
+seasonal_water :: proc(t: ^testing.T) {
+	high, low, dry := season_store(1200, 180, 0.6)
+	_, _, fast := season_store(1200, 35, 0.6)
+	wet := 1200*1.6 - 2*(high - low)
+	testing.expect(t, high > low && low > 0 && dry > fast && dry < wet)
+	testing.expect(t, abs((wet + dry)/2 - 1200) < 0.001)
+	testing.expect(t, flood_pulse(130) == 0 && flood_pulse(180) == 1 && flood_pulse(260) == 0)
 }
 
 @(test)
@@ -155,8 +177,8 @@ forming_is_deterministic :: proc(t: ^testing.T) {
 	start := land_hash()
 	check_drainage(t)
 	check_cave_roofs(t)
-	// A one-metre brook which used to round up to eight metres of dry grass.
-	brook := ground(-240.5, 1011.5, 1)
+	// A one-metre brook must still show water after rounding the bed.
+	brook := ground(275.5, 1761.5, 1)
 	testing.expect(t, brook.water > math.round(brook.h) + SHOWN)
 	// Its neighbour, formed on another thread and then again here: the same both times.
 	pool := islands_form([]int{1}, 1, .Normal, false)
