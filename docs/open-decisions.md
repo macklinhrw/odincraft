@@ -6,6 +6,12 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
+**2026-12-19, Codex's call** (checking the natural world on Linux)
+
+- Give the worktrees one offscreen SDL3 Vulkan runner. Compile the game's Metal shader expressions to SPIR-V at build time and use the existing scene, block meshes, water simulation and shot and bench paths. Keep generated files in the build directory and leave the Apple build alone. Identify the backend and the island in comparisons. Frame times on the Linux GPU cannot establish performance on Apple Silicon.
+- Carry the same seasonal rise at each river section into the nearby sources and the distant strip. Apply the selected day's fraction at upload so the formed island stays independent of the date. Leave spill across the banks to the local solver. Hold the sea, lakes, gorges and drops at their established levels.
+- Check the default x86-64 Linux build against the seed 7 hashes and one-metre brook measured on the unchanged checkpoint with glibc. Keep the Apple expectations intact. The plate history already diverges before forming. Give `./build.sh native` a separate executable and world cache for comparisons with CPU-specific maths. On this Linux machine it selects the same 11 islands as the Apple run, with different final land hashes.
+
 **2026-12-19, by the owner** (second natural world pass on `main`)
 
 - Proceed with connected underground water and caves, living rivers and floodplains, wetland habitats, mountain evolution and forest ecology. Judge the results in game.

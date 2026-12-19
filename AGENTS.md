@@ -25,6 +25,8 @@ The longer working notes this file replaced are in the history of `CLAUDE.md` (n
 
 ## Checking work
 
+On Linux, use the [offscreen Vulkan runner](tools/README.md#linux-checks) through the same build and shot commands. Use `--fly` for fixed first-person cameras. Check the starting island in the log before reusing coordinates from another platform.
+
 ```sh
 odin check src -vet-unused             # what CI runs
 ./build.sh                             # build/odincraft

@@ -59,7 +59,7 @@ Segment :: struct {
 	gorge:          bool,  // it runs in the gorge a fall cut, whose walls rise from the water
 	old_a, old_b:   [2]f32, // channel before lateral erosion
 	moved:          bool,
-	flood_a, flood_b: f32,
+	rise_a, rise_b: f32, // seasonal rise of the surface, in metres
 }
 
 // A place on a river bank, for choosing where to start.
@@ -77,6 +77,7 @@ Rivers :: struct {
 	buckets:  [][dynamic]i32,   // `side` to a side of the region
 	side:     int,
 	ribbon:   [dynamic][4]f32,   // the water surface as one triangle strip: x, y, z relative to the region's middle, and -1 to 1 across the channel
+	rise:     [dynamic]f32,      // same order as the ribbon, ending before the lakes
 	spots:    [dynamic]Spot,
 	falls:    [dynamic]Water_Quad,   // the falling water, relative to the region's middle, drawn near and far
 	drops:    [dynamic]Drop,         // each fall, for the spray it throws
@@ -283,6 +284,34 @@ rivers_trace :: proc() {
 	} else do fmt.println("falls: none")
 }
 
+// Let both views interpolate the same rise between sections. Taper to
+// the ordinary surface where the river meets the sea. A drop has its own
+// sheet, so the sections touching it and the gorge stay at its height.
+section_rise :: proc(level, flood: f32) -> f32 {
+	return (FREEBOARD + flood)*smoothstep(0, 0.2, flood)*smoothstep(0, FREEBOARD, level)
+}
+
+// Join strips with repeated vertices. The repeats must rise too, or the
+// bridge between two rivers becomes a visible triangle at high water.
+river_pair :: proc(r: ^Rivers, rise: f32, bridge: bool, left, right: [4]f32) {
+	if bridge && len(r.ribbon) > 0 {
+		append(&r.ribbon, r.ribbon[len(r.ribbon) - 1], left)
+		append(&r.rise, r.rise[len(r.rise) - 1], rise)
+	}
+	append(&r.ribbon, left, right)
+	append(&r.rise, rise, rise)
+}
+
+// Once at upload. The island keeps its ordinary surface whatever day was
+// chosen. Lakes follow the rivers, beginning with a copy of the last vertex.
+river_surface :: proc(r: ^Rivers, flood: f32) -> [][4]f32 {
+	if flood == 0 || len(r.rise) == 0 do return r.ribbon[:]
+	points := slice.clone(r.ribbon[:], context.temp_allocator)
+	for rise, i in r.rise do points[i].y += flood*rise
+	if n := len(r.rise); n < len(points) do points[n] = points[n - 1]
+	return points
+}
+
 // One reach, from a spring or confluence down to the next confluence or the sea.
 reach_build :: proc(traced: []River_Point, id: u32) {
 	// Round the corners of the cell-to-cell path. Every new point lies between two old
@@ -397,29 +426,29 @@ reach_build :: proc(traced: []River_Point, id: u32) {
 	}
 	wide := make([][2]f32, len(pts), context.temp_allocator)
 	for i in 0..=last do wide[i] = half[i]*(1.3 + 0.45*[2]f32{max(-bend[i], 0), max(bend[i], 0)}) + 0.3   // the bar is on the side the channel turns toward
-	if len(rivers.ribbon) > 0 {   // join to the strip so far with a zero-area bridge
-		l, _ := across(pts[0].p, flow[0], wide[0], max(from[0] - FREEBOARD, MEETS))
-		append(&rivers.ribbon, rivers.ribbon[len(rivers.ribbon) - 1], l)
+	rise := make([]f32, len(pts), context.temp_allocator)
+	for p, i in pts {
+		if i > 0 && gorge[i - 1] || i < last && gorge[i] do continue
+		if i > 0 && i < last && to[i - 1] - from[i] > 0.01 do continue
+		bank := from[i] if i < last else to[last - 1]
+		rise[i] = section_rise(bank - FREEBOARD, p.flood)
 	}
 	at_sea := false
 	for i in 0..=last {
 		if i > 0 && !at_sea {
 			before, water := from[i - 1] - FREEBOARD, to[i - 1] - FREEBOARD
 			if water > MEETS {
-				append(&rivers.ribbon, across(pts[i].p, flow[i], wide[i], water))
+				river_pair(rivers, rise[i], false, across(pts[i].p, flow[i], wide[i], water))
 			} else {
 				t := clamp((before - MEETS)/max(before - water, 0.001), 0, 1)
-				append(&rivers.ribbon, across(math.lerp(pts[i - 1].p, pts[i].p, t), flow[i], math.lerp(wide[i - 1], wide[i], t), MEETS))
+				river_pair(rivers, 0, false, across(math.lerp(pts[i - 1].p, pts[i].p, t), flow[i], math.lerp(wide[i - 1], wide[i], t), MEETS))
 				at_sea = true
 			}
 		}
 		if i < last && !at_sea && (i == 0 || from[i] < to[i - 1] - 0.01) {
 			water := from[i] - FREEBOARD
-			if i > 0 && to[i - 1] - from[i] > FALL_MIN {   // a fall: the strip breaks, and the fall draws the water between
-				l, _ := across(pts[i].p, flow[i], wide[i], max(water, MEETS))
-				append(&rivers.ribbon, rivers.ribbon[len(rivers.ribbon) - 1], l)
-			}
-			append(&rivers.ribbon, across(pts[i].p, flow[i], wide[i], max(water, MEETS)))
+			bridge := i == 0 || to[i - 1] - from[i] > FALL_MIN
+			river_pair(rivers, rise[i], bridge, across(pts[i].p, flow[i], wide[i], max(water, MEETS)))
 			at_sea = water <= MEETS
 		}
 		if i == last do break
@@ -435,7 +464,7 @@ reach_build :: proc(traced: []River_Point, id: u32) {
 		pool = max(plunge(pool, a.flow, half[i]) - river_depth(half[i]), 0) if pool > FALL_MIN else 0
 		old_a, old_b := former[i].p, former[i + 1].p
 		moved := max(linalg.length(old_a - a.p), linalg.length(old_b - b.p)) > 1
-		append(&rivers.segments, Segment{a.p, b.p, from[i], to[i], half[i] + 0.5*pool, half[i + 1], max(stones[i], half[i] + 0.5*pool), stones[i + 1], bend[i], bend[i + 1], drop, pool, gorge[i], old_a, old_b, moved, a.flood, b.flood})
+		append(&rivers.segments, Segment{a.p, b.p, from[i], to[i], half[i] + 0.5*pool, half[i + 1], max(stones[i], half[i] + 0.5*pool), stones[i + 1], bend[i], bend[i + 1], drop, pool, gorge[i], old_a, old_b, moved, rise[i], rise[i + 1]})
 		lo := linalg.min(a.p, b.p) - RIVER_REACH + f32(region.size/2)
 		hi := linalg.max(a.p, b.p) + RIVER_REACH + f32(region.size/2)
 		for bz in max(int(lo.y)/BUCKET, 0)..=min(int(hi.y)/BUCKET, rivers.side - 1) {
@@ -619,7 +648,7 @@ River_Near :: struct {
 	pool:   f32,   // how much deeper a fall has scoured the bed here
 	gorge:  bool,  // in a fall's gorge
 	bed:    f32,   // half the width of the bed of stones round the channel
-	flood, former: f32,
+	rise, former: f32,
 }
 
 // The nearest river to a point, judged from the water's edge, if one is within reach.
@@ -653,7 +682,7 @@ river_near :: proc(x, z: f32) -> (r: River_Near, ok: bool) {
 			side: f32 = 1 if ab.x*ap.y - ab.y*ap.x > 0 else -1   // left or right of the flow
 			lip := s.drop > 0.01 && (1 - t)*linalg.length(ab) < 1.6
 			pool := s.pool*smoothstep(s.half_a*1.5, 0, t*linalg.length(ab))
-			r, ok = {d, half, math.lerp(s.bank_a, s.bank_b, t), side*math.lerp(s.bend_a, s.bend_b, t), lip, lip && s.drop > FALL_MIN, pool, s.gorge, math.lerp(s.bed_a, s.bed_b, t), math.lerp(s.flood_a, s.flood_b, t), r.former}, true
+			r, ok = {d, half, math.lerp(s.bank_a, s.bank_b, t), side*math.lerp(s.bend_a, s.bend_b, t), lip, lip && s.drop > FALL_MIN, pool, s.gorge, math.lerp(s.bed_a, s.bed_b, t), math.lerp(s.rise_a, s.rise_b, t), r.former}, true
 		}
 	}
 	return
@@ -698,7 +727,7 @@ river_cut :: proc(h: f32, x, z, cell: f64, site: ^Ground) -> (cut: f32, gravel: 
 	thread := r.d <= 0.71*f32(cell) || r.fall && d <= 0.8*r.half
 	if thread do d = min(d, 0.5*r.half)
 	if d < edge {
-		if r.flood > 0 && !r.gorge && !r.lip do site.rise = (FREEBOARD + r.flood)*smoothstep(0, 0.2, r.flood)
+		site.rise = r.rise
 		steep := bed + (crest - bed)*smoothstep(r.half*(0.55 + 0.3*undercut), r.half*1.2, d)
 		ramp := bed + (crest - bed)*d/edge
 		cut = math.lerp(steep, ramp, bar)

@@ -14,7 +14,15 @@ import "core:thread"
 
 // Seed 7, the start and its first neighbour. Include weathering, soils, water storage,
 // previous channels and the water beneath the roofs as well as the land.
-GOLDEN :: [2]u64{0xa08cb47465ea4cac, 0xa342f3da8905ddda}
+// The plate history differs with the platform's floating-point maths.
+when ODIN_OS == .Linux && ODIN_ARCH == .amd64 {
+	// glibc, measured on the unmodified 2ee5769 checkpoint.
+	GOLDEN :: [2]u64{0xa92d41335533d9c5, 0x41dc1d112f5da728}
+	BROOK :: [2]f64{-2018.5, 21.5}
+} else {
+	GOLDEN :: [2]u64{0xa08cb47465ea4cac, 0xa342f3da8905ddda}
+	BROOK :: [2]f64{275.5, 1761.5}
+}
 
 @(private="file")
 land_hash :: proc() -> u64 {
@@ -79,6 +87,10 @@ check_drainage :: proc(t: ^testing.T) {
 		c := land_cell(f.at.x, f.at.y)
 		testing.expect(t, g.next[c] == -1 && g.area[c] >= HEAD_AREA && f.size == land.flow[c])
 	}
+	for s in rivers.segments {
+		if s.gorge do testing.expect(t, s.rise_a == 0 && s.rise_b == 0)
+		if s.drop > 0.01 do testing.expect_value(t, s.rise_b, f32(0))
+	}
 }
 
 @(test)
@@ -89,6 +101,31 @@ seasonal_water :: proc(t: ^testing.T) {
 	testing.expect(t, high > low && low > 0 && dry > fast && dry < wet)
 	testing.expect(t, abs((wet + dry)/2 - 1200) < 0.001)
 	testing.expect(t, flood_pulse(130) == 0 && flood_pulse(180) == 1 && flood_pulse(260) == 0)
+}
+
+@(test)
+seasonal_surface :: proc(t: ^testing.T) {
+	r: Rivers
+	defer delete(r.ribbon)
+	defer delete(r.rise)
+	river_pair(&r, section_rise(4, 0.6), false, {0, 4, 0, -1}, {0, 4, 1, 1})
+	river_pair(&r, section_rise(2, 0.1), true, {8, 2, 0, -1}, {8, 2, 1, 1})
+	// lakes_draw joins the first lake to the last reach with two repeats.
+	lake := [4]f32{9, 3, 0, -1}
+	append(&r.ribbon, r.ribbon[5], lake, lake)
+	for pulse in ([3]f32{0, 0.5, 1}) {
+		p := river_surface(&r, pulse)
+		testing.expect_value(t, p[0].y, 4 + pulse)
+		testing.expect_value(t, p[1].y, p[0].y)
+		testing.expect_value(t, p[2], p[1])
+		testing.expect_value(t, p[3], p[4])
+		testing.expect_value(t, p[5].y, 2 + 0.25*pulse)
+		testing.expect_value(t, p[6], p[5])
+		testing.expect_value(t, p[7], lake)
+		testing.expect_value(t, p[8], lake)
+	}
+	testing.expect_value(t, r.ribbon[0].y, f32(4))
+	testing.expect_value(t, section_rise(0, 1), f32(0))
 }
 
 @(test)
@@ -178,7 +215,7 @@ forming_is_deterministic :: proc(t: ^testing.T) {
 	check_drainage(t)
 	check_cave_roofs(t)
 	// A one-metre brook must still show water after rounding the bed.
-	brook := ground(275.5, 1761.5, 1)
+	brook := ground(BROOK.x, BROOK.y, 1)
 	testing.expect(t, brook.water > math.round(brook.h) + SHOWN)
 	// Its neighbour, formed on another thread and then again here: the same both times.
 	pool := islands_form([]int{1}, 1, .Normal, false)
@@ -194,5 +231,6 @@ forming_is_deterministic :: proc(t: ^testing.T) {
 	here := land_hash()
 	fmt.printfln("land hashes: start %x, island 1 %x (another thread) %x (this thread)", start, there, here)
 	testing.expect_value(t, here, there)
+	testing.expect(t, slice.equal(rivers.rise[:], formed[1].rivers.rise[:]))
 	testing.expect_value(t, [2]u64{start, there}, GOLDEN)
 }

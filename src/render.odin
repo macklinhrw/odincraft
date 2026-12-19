@@ -247,10 +247,20 @@ Pipeline :: struct {
 
 make_pipeline :: proc(g: ^Gpu, p: Pipeline) -> ^sdl.GPUGraphicsPipeline {
 	shader :: proc(g: ^Gpu, entry: cstring, stage: sdl.GPUShaderStage, uniforms, samplers: u32) -> ^sdl.GPUShader {
-		s := sdl.CreateGPUShader(g.dev, {
-			code_size = len(g.source), code = cast([^]u8)g.source, entrypoint = entry, format = {.MSL},
+		// Linux uses one compiled module per entry (tools/spirv.py).
+		info := sdl.GPUShaderCreateInfo{
+			entrypoint = entry, format = {.MSL},
 			stage = stage, num_samplers = samplers, num_uniform_buffers = uniforms,
-		})
+		}
+		if ODIN_OS == .Linux {
+			path := fmt.tprintf("%s/spirv/%s.spv", os.dir(os.args[0]), entry)
+			code, err := os.read_entire_file(path, context.temp_allocator)
+			if err != nil do panic(fmt.tprintf("cannot load %s, rebuild with tools/linux.sh", path))
+			info.code_size, info.code, info.entrypoint, info.format = len(code), raw_data(code), "main", {.SPIRV}
+		} else {
+			info.code_size, info.code = len(g.source), cast([^]u8)g.source
+		}
+		s := sdl.CreateGPUShader(g.dev, info)
 		if s == nil do fatal(string(entry))
 		return s
 	}
@@ -340,11 +350,19 @@ atlas_layers :: proc(g: ^Gpu, file: []u8, rows: int, wrong: string) -> (tex: ^sd
 
 gpu_init :: proc(g: ^Gpu, window: ^sdl.Window) {
 	g.window = window
-	g.dev = sdl.CreateGPUDevice({.MSL}, false, nil)
-	if g.dev == nil || !sdl.ClaimWindowForGPUDevice(g.dev, window) do fatal("GPU device")
-	_ = sdl.SetGPUSwapchainParameters(g.dev, window, .SDR, .VSYNC)
-	g.format = sdl.GetGPUSwapchainTextureFormat(g.dev, window)
-	g.source = strings.clone_to_cstring(SHADERS)
+	if ODIN_OS == .Linux {
+		// An offscreen Vulkan device needs no presentation surface or swapchain.
+		g.dev = sdl.CreateGPUDevice({.SPIRV}, false, "vulkan")
+		if g.dev == nil do fatal("Vulkan device")
+		g.format = .R8G8B8A8_UNORM
+		fmt.println("offscreen Vulkan on", sdl.GetStringProperty(sdl.GetGPUDeviceProperties(g.dev), sdl.PROP_GPU_DEVICE_NAME_STRING, "unknown GPU"))
+	} else {
+		g.dev = sdl.CreateGPUDevice({.MSL}, false, nil)
+		if g.dev == nil || !sdl.ClaimWindowForGPUDevice(g.dev, window) do fatal("GPU device")
+		_ = sdl.SetGPUSwapchainParameters(g.dev, window, .SDR, .VSYNC)
+		g.format = sdl.GetGPUSwapchainTextureFormat(g.dev, window)
+		g.source = strings.clone_to_cstring(SHADERS)
+	}
 
 	g.shadow = sdl.CreateGPUTexture(g.dev, {
 		type = .D2_ARRAY, format = .D32_FLOAT, usage = {.SAMPLER, .DEPTH_STENCIL_TARGET},
@@ -422,7 +440,7 @@ gpu_init :: proc(g: ^Gpu, window: ^sdl.Window) {
 // Each island's rivers and the field `lifted`, put on the GPU once it is formed: the ribbon and the
 // falls as they are stored, relative to the region's middle, and `lifted` one texel to a cell of
 // the land, for the cloud cap.
-islands_upload :: proc(g: ^Gpu) {
+islands_upload :: proc(g: ^Gpu, flood: f32) {
 	upload :: proc(g: ^Gpu, data: rawptr, bytes: int, texture: ^sdl.GPUTexture = nil, n: u32 = 0) -> (buffer: ^sdl.GPUBuffer) {
 		if bytes == 0 do return nil
 		staging := sdl.CreateGPUTransferBuffer(g.dev, {usage = .UPLOAD, size = u32(bytes)})
@@ -442,7 +460,8 @@ islands_upload :: proc(g: ^Gpu) {
 	}
 	for &f in formed do if f.lifted == nil && is_formed(&f) {
 		r, n := &f.rivers, u32(f.land.n)
-		f.ribbon, f.ribbon_count = upload(g, raw_data(r.ribbon), len(r.ribbon)*size_of([4]f32)), u32(len(r.ribbon))
+		ribbon := river_surface(r, flood)
+		f.ribbon, f.ribbon_count = upload(g, raw_data(ribbon), len(ribbon)*size_of([4]f32)), u32(len(ribbon))
 		f.falls, f.falls_count = upload(g, raw_data(r.falls), len(r.falls)*size_of(Water_Quad)), u32(len(r.falls))
 		f.lifted = sdl.CreateGPUTexture(g.dev, {type = .D2, format = .R16_FLOAT, usage = {.SAMPLER}, width = n, height = n, layer_count_or_depth = 1, num_levels = 1})
 		lifted := make([]f16, n*n, context.temp_allocator)
@@ -550,12 +569,12 @@ outside :: proc(planes: [4][3]f32, lo, hi: [3]f32, reach := [4]f32{}) -> bool {
 
 // Draw one frame. With `shot` set, also write the frame to that PNG file.
 render :: proc(g: ^Gpu, w: ^World, v: View, shot := "") {
-	islands_upload(g)
+	islands_upload(g, w.flood)
 	cmd := sdl.AcquireGPUCommandBuffer(g.dev)
 	swap: ^sdl.GPUTexture
 	sw, sh: u32
 	wait_from := sdl.GetPerformanceCounter()
-	if !sdl.WaitAndAcquireGPUSwapchainTexture(cmd, g.window, &swap, &sw, &sh) do swap = nil
+	if ODIN_OS != .Linux && !sdl.WaitAndAcquireGPUSwapchainTexture(cmd, g.window, &swap, &sw, &sh) do swap = nil
 	g.waited = f64(sdl.GetPerformanceCounter() - wait_from)/f64(sdl.GetPerformanceFrequency())
 	if swap == nil {   // window hidden or minimised
 		if shot == "" && !g.unseen {
