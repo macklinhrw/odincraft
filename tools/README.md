@@ -37,6 +37,12 @@ The game waits for the view to load, then streams the frames to FFmpeg without o
 
 Use `--after` for seconds of simulation warm-up at the selected pace before the camera moves. Use `--pace=0` to move through a frozen scene. The game advances at 30 frames per second of video, or 60 at 4×. The time it takes to encode a frame does not affect the clock. Use `--bench` separately for timings.
 
+For foliage comparisons, add `--lossless` with an FFmpeg build that includes `libx264rgb`. This keeps all three colour channels at full resolution and leaves odd pixel dimensions intact. The files are large. Use a player with RGB H.264 support such as mpv or VLC. For a still, `--shot` writes the resolved RGB pixels directly to PNG.
+
+```sh
+build/odincraft --video=out/trees.mp4 --lossless --duration=6 --size=2000x1125 --fly --above=1718,17,511 --look=5,-2 --sweep=14 --hour=9.5
+```
+
 ## Offline tools
 
 The two scripts below are optional for building and playing.
