@@ -604,7 +604,7 @@ struct WaterV {
     float3 rel;
     float2 river;   // x: -1 to 1 across a river ribbon, y: 1 for river water down to 0 for the sea
     float2 flow;    // metres a second, where the water is simulated
-    float3 kind;    // x: local, y: 0..1 churn, 2..3 impact foam, 4+ discharge per metre, z: depth or lip half-width
+    float3 kind;    // x: -1 sea or lake, 0 river, 1 local, y: 0..1 churn, 2..3 impact foam, 4+ discharge per metre, z: depth or lip half-width
     float roof;     // the share of it under a roof of rock
     float clip [[clip_distance]];
 };
@@ -621,7 +621,7 @@ vertex WaterV vs_water(uint vid [[vertex_id]], uint cell [[instance_id]], consta
     o.rel = float3(c.x, f.cam.w - f.cam.y, c.y);
     o.river = float2(0.0);
     o.flow = float2(0.0);
-    o.kind = float3(0.0, 0.0, 10.0);
+    o.kind = float3(-1.0, 0.0, 10.0);
     o.roof = 0.0;
     o.position = drawn(o.rel, f);
     o.clip = f.cut.x - o.rel.y + 0.002;
@@ -635,10 +635,10 @@ struct RiverIn { float4 p [[attribute(0)]]; };
 vertex WaterV vs_river(RiverIn in [[stage_in]], constant Frame &f [[buffer(0)]], constant Draw &d [[buffer(1)]]) {
     WaterV o;
     o.rel = in.p.xyz + d.origin.xyz;
-    bool lake = in.p.w > 1.5;   // a lake's far surface rides in the same strip, marked so
+    bool lake = in.p.w >= 2.0;   // a lake carries 2 + depth in place of the channel coordinate
     o.river = float2(lake ? 0.0 : in.p.w, smoothstep(0.0, 1.2, in.p.y - f.cam.w));   // near sea level a river takes on the sea's look
     o.flow = float2(0.0);
-    o.kind = float3(0.0, 0.0, lake ? 10.0 : 1.5);
+    o.kind = float3(lake ? -1.0 : 0.0, 0.0, lake ? in.p.w - 2.0 : 1.5);
     o.roof = 0.0;
     o.position = drawn(o.rel, f);
     o.clip = f.cut.x - o.rel.y + 0.002;
@@ -691,7 +691,10 @@ fragment float4 fs_water(WaterV in [[stage_in]], constant Frame &f [[buffer(0)]]
     // Drawn water gives way to simulated water, chunk by chunk. The record of which chunks
     // are simulated wraps around every 32 chunks, so only those around the streaming focus count.
     if (in.kind.x < 0.5) {
-        int2 chunk = int2(floor(w / 32.0));
+        // A pixel can straddle the last simulated quad. Let a level
+        // sheet cover its outer samples. Local water has written depth.
+        float2 edge = in.kind.x < 0.0 ? sign(in.rel.xz - f.focus.xz) * min(fwidth(w) * 0.5, float2(1.0)) : float2(0.0);
+        int2 chunk = int2(floor((w + edge) / 32.0));
         int2 away = chunk - int2(floor((f.cam.xz + f.focus.xz) / 32.0));
         if (all(abs(away) < 16) && simulated.read(uint2(chunk & 31)).r > 0.5) discard_fragment();
     }

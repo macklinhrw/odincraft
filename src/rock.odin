@@ -343,6 +343,7 @@ Under :: struct {
 	roof:  f32,    // top of the body standing in place of the beds; NO_ROOF where there is none, ROOF_ALL for a dike or plug
 	body:  Mat,    // what that body is
 	crush: bool,   // in a fault's crushed core, where at the nearest level the rock is broken (FORMS)
+	narrow: bool,  // a dike too thin to stand in the land grid
 }
 
 Rocks :: struct {
@@ -589,13 +590,13 @@ rock_base :: proc(x, z, cell: f64) -> (u: Under) {
 			d := [2]f64{x, z} - b.at
 			t := 2*(d.x*b.along.x + d.y*b.along.y)/b.long
 			if abs(t) >= 1 do continue
-			if abs(d.y*b.along.x - d.x*b.along.y) < f64(b.size)/2*math.sqrt(1 - t*t) do u.roof, u.body = ROOF_ALL, b.kind
+			if abs(d.y*b.along.x - d.x*b.along.y) < f64(b.size)/2*math.sqrt(1 - t*t) do u.roof, u.body, u.narrow = ROOF_ALL, b.kind, b.size < LAND_CELL/2
 		case .Plug:
 			if b.long < cell/2 do continue
 			r := math.hypot(x - b.at.x, z - b.at.y)
 			if r > 1.4*b.long do continue
 			w, _, _ := noise(x/b.long, z/b.long, b.key)
-			if r < b.long*(0.8 + 0.5*f64(w)) do u.roof, u.body = ROOF_ALL, b.kind
+			if r < b.long*(0.8 + 0.5*f64(w)) do u.roof, u.body, u.narrow = ROOF_ALL, b.kind, false
 		case .Pluton:
 			r := math.hypot(x - b.at.x, z - b.at.y)
 			if r > 1.8*b.long do continue

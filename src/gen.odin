@@ -243,6 +243,7 @@ NO_WATER    :: -1e6
 
 // The ground under one chunk and its border.
 Columns :: struct {
+	still:  [P*P]bool,  // finite lake or pond water
 	former: [P*P]f32,   // old channel beneath silt
 	top:    [P*P]i32,   // elevation of the top face, metres
 	ground: [P*P]i32,   // elevation of the ground, which is lower than the top under a canopy
@@ -344,6 +345,7 @@ gen_init :: proc(f: ^Formed) {
 }
 
 Ground :: struct {
+	still: bool, // a lake or pond supplies this water
 	former, rise: f32, // old bed strength and river rise at the height of the wet season
 	h, steep: f32,   // elevation, and how steep the ground is there, rise over run
 	under:    Under, // what lies under it: the rock stack's base and any cover or body (rock.odin)
@@ -451,9 +453,14 @@ ground :: proc(x, z, cell: f64) -> (g: Ground) {
 	// Small rises and hollows the simulation is too coarse to hold: more on slopes, none at
 	// the shore, and none on a ledged face or loose rock, whose shapes have their own causes.
 	h := l.h + fbm(x, z, 70, cell, 3, seed + 80)*(0.5 + 2.2*min(steep, 1))*smoothstep(0, 3, l.h)*min(l.rise, 1)*(1 - smoothstep(0, 1, l.lift))
-	// A lake or pond stands at its level over the ground below it in its cells and the cells round
-	// them, where its shore lies. Beyond them the ground stands as a bank that holds it, as at a
-	// river; only its outlet stream is cut through. A river reaching it never raises its bed.
+	// Let the formed lake floor and its sill survive the small rises and
+	// hollows above. A notch in the sill would drain the lake. Only the
+	// stream leaving it cuts the outlet, below.
+	lake := lake_near(x, z)
+	if lake != nil && cell <= LAND_CELL {
+		bed := land_at(land.z[0], land.n, x, z)
+		h = math.lerp(bed, h, smoothstep(0, 2, bed - lake.level))
+	}
 	// Blocks of the cap lie where the slide left them, as large as a room or a house: one in
 	// about six of the 7 m squares of its debris, more where it lies thick.
 	if t := slid_at(x, z); t > 2 && cell <= 2 {
@@ -467,15 +474,14 @@ ground :: proc(x, z, cell: f64) -> (g: Ground) {
 		}
 	}
 	h, g.laid = waters_edge(h, x, z, cell)
-	lake, inside, bank := lake_near(x, z)
-	h = max(h, bank)
 	gravel: bool
 	g.h, gravel, g.water = river_cut(h, x, z, cell, &g)
 	if g.water == NO_WATER && cell <= 2 do if bed, level, ok := marsh_pool(x, z); ok && bed < g.h do g.h, g.water = bed, level
-	if inside {
+	if lake != nil && h < lake.level {
+		// Where a stream crosses the lake, keep the lower bed.
 		g.former, g.rise = 0, 0
 		g.h, gravel = min(g.h, h), false
-		if g.h < lake do g.h, g.water = max(g.h, lake - 1) if cell > 1 else g.h, lake   // far off, a lake's bed is drawn flat under it, so its cells do not show through
+		g.water, g.still = lake.level, true
 	}
 	g.steep = steep*l.rise
 	if g.laid > 0 do g.cover = MATERIALS[rock_in(g.h - g.laid - 0.5, under, rock_level(cell))].loose
@@ -509,6 +515,7 @@ ground :: proc(x, z, cell: f64) -> (g: Ground) {
 // steeper than its face, and neither stands under a sheer cliff or on a shore the swell breaks on.
 // There the waves have cut the rock flat at the sea's level, with pools where it is worn deeper,
 // and boulders too large for them to move lie along the foot of what stands over it.
+SHORE_BASE :: -8 // below this the beach cannot raise the bed, where a mouth can end
 CARRY :: 2.5 // the sand a shore loses to the swell, against the supply from a mouth (land_local)
 
 sand_kept :: proc(x, z: f64) -> f32 {
@@ -517,7 +524,7 @@ sand_kept :: proc(x, z: f64) -> f32 {
 
 waters_edge :: proc(h: f32, x, z, cell: f64) -> (top, laid: f32) {
 	top = h
-	if h > 6 || h < -8 do return
+	if h > 6 || h < SHORE_BASE do return
 	surf := land_at(land.surf, land.n, x, z)
 	if surf < 0.01 do return
 	slope := max(land_at(land.slope, land.n, x, z), 0.02)
@@ -648,7 +655,13 @@ surface_at :: proc(x, z, cell: f64, at: ^Point = nil) -> (g: Ground, m: Mat, pla
 		m, plants = COMMUNITIES[k].cover, k
 	}
 	if m == .Air do m = p.cover if p.cover != .Air else block_rock(p.h - 0.5, p.under, rock_level(cell))
-	if m == .Sand || m == .Shingle do m = shore_of(m, rock_in(p.h - p.laid - 0.5, p.under, rock_level(cell)))
+	if m == .Sand || m == .Shingle {
+		// Waves mix a narrow dike's grains into those of the beds it
+		// cuts. Its outline shows in bare rock but not through the sand.
+		source := p.under
+		if source.narrow do source.roof = NO_ROOF
+		m = shore_of(m, rock_in(p.h - p.laid - 0.5, source, rock_level(cell)))
+	}
 	if m == .Gravel && len(land.pebble) > 0 do if k := land.pebble[land_cell(x, z)]; k != .Air do m = FORMS[k].gravel   // of the rock upstream
 	return p.g, m, plants
 }
@@ -691,7 +704,7 @@ gen_columns :: proc(level, cx, cz: i32, c: ^Columns, flood: f32 = 0) {
 			g, m, plants := surface_at(x, z, cell, &p)
 			heights[k], c.water[k], c.under[k], c.mat[k], c.floor[k] = g.h, g.water, g.under, m, m
 			if s == 1 {
-				c.former[k] = g.former
+				c.former[k], c.still[k] = g.former, g.still
 				// Only a normally wet river column supplies high water. The
 				// local solver moves it onto banks and into old channels.
 				if flood > 0 && g.water > 0 && g.water > math.round(g.h) do c.water[k] += flood*g.rise
@@ -832,7 +845,8 @@ gen_volume :: proc(cx, cz: i32, c: ^Columns, lo, hi: i32) -> (blocks: []Mat, y_b
 			stone := hash01(x + y*131, z, seed + 190) < soil.stones
 			bed := (landslide.rock if c.mat[k] == landslide.rock && t - y <= 6 else MATERIALS[landslide.rock].loose) if f32(t - y) <= debris else block_rock(f32(y) + 0.5, c.under[k], 0)   // a block of the cap is whole
 			b := block_below(c.mat[k], t - 1 - y, bed, soil, deep, stone)
-			blocks[k + int(y - y_base)*P*P] = shore_of(b, bed)
+			// A beach has its colour already. Only soil can bring new sand.
+			blocks[k + int(y - y_base)*P*P] = shore_of(b, bed) if deep > 0 else b
 		}
 		if span := c.hollow[k]; span[1] > span[0] {
 			for y in span[0]..<min(span[1], t) do blocks[k + int(y - y_base)*P*P] = .Air

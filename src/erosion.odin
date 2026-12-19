@@ -93,7 +93,7 @@ heap_pop :: proc(heap: ^Heap) -> Heap_Item #no_bounds_check {
 // and the crater stays a closed, dry hollow. Then each cell drains to its steepest lower
 // neighbour, and the land above each cell is added up.
 SINK :: -2   // in `next`: the water sinks into the ground here
-route :: proc(g: ^Grid) #no_bounds_check {
+route :: proc(g: ^Grid, trace: f32 = 0.001) #no_bounds_check {
 	n := g.n
 	clear(&g.order)
 	heap_clear(&g.heap)
@@ -156,7 +156,7 @@ route :: proc(g: ^Grid) #no_bounds_check {
 			k := intrinsics.count_trailing_zeros(open)
 			nb := c + ahead[k]
 			g.seen[nb] = true
-			g.fill[nb] = max(g.z[nb], item.h + 0.001*step(g, c, offsets[k]))   // a filled hollow keeps a trace of slope
+			g.fill[nb] = max(g.z[nb], item.h + trace*step(g, c, offsets[k]))   // a filled hollow keeps a trace of slope
 			g.next[nb] = item.c
 			heap_push(&g.heap, {g.fill[nb], i32(nb)})
 		}
@@ -355,39 +355,67 @@ coast :: proc(g: ^Grid, dt: f32) {
 		g.face[c] = 1 + smoothstep(SHELTER, 0.2, exposed)
 	}
 
-	// What the streams carry down settles where the sea is sheltered. Off each mouth it fills the
-	// water nearest first to just over the sea, so a flat grows out from the head of a bay until
-	// the silt runs out or the water grows open, where the waves carry the rest away.
+	// Follow each stream's load through the connected, sheltered water of its bay.
 	if region.shape.silt == 0 do return
 	if g.reached == nil do g.reached = make([]i32, n*n)
-	queue := make([dynamic][2]i32)   // a cell, and how many cells out from the mouth it lies
-	defer delete(queue)
-	for ci in g.order {
-		if g.next[ci] >= 0 || g.area[ci] < CHANNEL_AREA do continue
-		g.mouths += 1
-		left := g.load[ci]*f32(region.shape.silt)
-		clear(&queue)
-		append(&queue, [2]i32{ci, 0})
-		for head := 0; head < len(queue) && left > 0; head += 1 {
-			k, out := int(queue[head].x), queue[head].y + 1
-			top := max(FLAT - FLAT_FALL*g.d*f32(out), FLAT_FOOT)
-			for o in OFFSETS {
-				x, y := k%n + o.x, k/n + o.y
-				c := y*n + x
-				if x < 0 || y < 0 || x >= n || y >= n || !g.sea[c] || g.reached[c] == g.mouths do continue
-				g.reached[c] = g.mouths
-				if exposure(open, n, x, y, r, ahead) >= SHELTER do continue
-				need := max(top - g.z[c], 0)*g.d*g.d
-				if left < need {
-					g.z[c] += left/(g.d*g.d)
-					left = 0
-					break
-				}
-				g.z[c] = max(g.z[c], top)
-				if g.z[c] > 0 do g.sea[c] = false
-				append(&queue, [2]i32{i32(c), out})
+	bed := make([dynamic]Deposit)
+	defer delete(bed)
+	for ci in g.order do if g.next[ci] == -1 && g.area[ci] >= CHANNEL_AREA && g.load[ci] > 0 {
+		bay_fill(g, ci, g.load[ci]*f32(region.shape.silt), r, ahead, &bed)
+	}
+}
+
+Deposit :: struct { c: int, distance, thickness: f32 }
+
+// Distance by water round headlands, in metres between the same nodes the stream ran down.
+// Counting steps made a diagonal as short as a straight and left the bays full of squares.
+// The flood's heap and fill are free until the next route.
+bay_fill :: proc(g: ^Grid, mouth: i32, load: f32, r: int, ahead: [2]int, bed: ^[dynamic]Deposit) {
+	n := g.n
+	clear(bed)
+	g.mouths += 1
+	heap_clear(&g.heap)
+	heap_push(&g.heap, {0, mouth})
+	FRONT :: 80   // width in metres over which the deposit thins out into the deeper bay
+	need, room, edge := load/(g.d*g.d), f32(0), f32(1e9)
+	for g.heap.n > 0 {
+		item := heap_pop(&g.heap)
+		k := int(item.c)
+		if item.h > edge + FRONT do break
+		if item.c != mouth {
+			if item.h > g.fill[k] do continue
+			waves := exposure(g.open, n, k%n, k/n, r, ahead)
+			if waves >= SHELTER do continue
+			// As the water opens to the swell, only the deeper bed keeps its silt.
+			top := max(FLAT - FLAT_FALL*item.h, FLAT_FOOT) - WAVE_BASE*smoothstep(0.8*SHELTER, SHELTER, waves)
+			if thick := top - g.z[k]; thick > 0 {
+				append(bed, Deposit{k, item.h, thick})
+				room += thick
+				if room >= need do edge = min(edge, item.h)
 			}
 		}
+		for o in OFFSETS {
+			x, y := k%n + o.x, k/n + o.y
+			c := y*n + x
+			if x < 0 || y < 0 || x >= n || y >= n || !g.sea[c] || i32(c) == mouth do continue
+			d := item.h + step(g, k, o)
+			if g.reached[c] == g.mouths && g.fill[c] <= d do continue
+			g.reached[c], g.fill[c] = g.mouths, d
+			heap_push(&g.heap, {d, i32(c)})
+		}
+	}
+	// The front ends between the first distance that could take the whole load if filled
+	// to the brim, and one front-width farther. Share the last of the silt over that slope.
+	lo, hi := edge, edge + FRONT
+	if room >= need do for _ in 0..<20 {
+		end, sum := (lo + hi)/2, f32(0)
+		for p in bed^ do sum += p.thickness*smoothstep(0, FRONT, end - p.distance)
+		if sum > need do hi = end
+		else do lo = end
+	}
+	for p in bed^ {
+		g.z[p.c] += p.thickness*smoothstep(0, FRONT, lo - p.distance)
+		if g.z[p.c] > 0 do g.sea[p.c] = false
 	}
 }
 

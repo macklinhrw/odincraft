@@ -225,7 +225,7 @@ land_map :: proc(path, overlay: string) {
 				}
 				if r, near := river_near(f32(x), f32(z)); near && r.d < max(r.half, 4) do col = {0.10, 0.30, 0.75}
 				else if near && r.d < r.bed do col = [3]f32{0.78, 0.76, 0.70}*shade   // the bed of stones round the water
-				if level, inside, _ := lake_near(x, z); inside && h < level do col = {0.10, 0.30, 0.75}
+				if lake := lake_near(x, z); lake != nil && h < lake.level do col = {0.10, 0.30, 0.75}
 				if trail_near(x, z) < 4.5 do col = {0.65, 0.10, 0.05}
 				if k := trails.ford[land_cell(x, z)]; k > 0 && math.hypot(x - region.features[k - 1].at.x, z - region.features[k - 1].at.y) < 14 do col = {1, 1, 1}
 			}

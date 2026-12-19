@@ -183,7 +183,9 @@ slide_make :: proc(g: ^Grid) -> bool {
 		creep(g, age/3)
 	}
 	g.keep = false
-	route(g)
+	// No trace of slope across a lake. The flood reaches the whole hollow at the height
+	// of its lowest sill. On a tie the path it arrived by still leads out.
+	route(g, trace = 0)
 	for c in g.order do if abs(land.slid[c]) > 0.5 || math.hypot(middle_of(g, int(c)).x - middle.x, middle_of(g, int(c)).y - middle.y) < f64(long) {
 		if t := g.z[c] - before[c] - g.uplift[c]*g.lift*age; abs(t) > 1 do land.slid[c] = t   // what it laid and took, and the wear since: its head stands back
 	}
@@ -198,37 +200,31 @@ slide_make :: proc(g: ^Grid) -> bool {
 		hollow[c] = g.fill[c] > g.z[c] + 0.05
 		for v in region.vents do if v.fallen && math.hypot(middle_of(g, int(c)).x - v.at.x, middle_of(g, int(c)).y - v.at.y) < f64(v.crater) do hollow[c] = false
 	}
-	group, sizes := patches(n, hollow, 2)   // hollows a few cells apart share a shore, so they are one water at one level
-	Pool :: struct { spill, inflow: f32, slid: bool }
+	group, sizes := patches(n, hollow, 1)   // even a one-cell divide can hold two different levels
+	Pool :: struct { spill, inflow, largest: f32, inlet: i32, slid: bool }
 	pools := make([]Pool, len(sizes), context.temp_allocator)
-	for &q in pools do q.spill = 1e9
-	for c in g.order do if k := group[c]; k >= 0 {
-		pools[k].spill, pools[k].inflow = min(pools[k].spill, g.fill[c]), max(pools[k].inflow, g.area[c])
-		pools[k].slid ||= abs(land.slid[c]) > 0.5
+	for c in g.order {
+		k, r := group[c], g.next[c]
+		if k >= 0 {
+			pools[k].spill = g.fill[c]
+			pools[k].slid ||= abs(land.slid[c]) > 0.5
+			if r < 0 || group[r] != k do pools[k].inflow += g.area[c]
+		} else if r >= 0 && group[r] >= 0 {
+			q := &pools[group[r]]
+			if g.area[c] > q.largest do q.largest, q.inlet = g.area[c], r
+		}
 	}
-	// What the land draining into each brings down in the slide's age settles on its floor, the
-	// finest carried to the deepest water first, so the floor fills flat with silt; one that fills
-	// is a flat its stream runs over.
 	lakes, ponds, full := -1, 0, 0
 	within := make([dynamic]i32, context.temp_allocator)
 	for q, k in pools do if q.slid && len(region.features) < 255 {
 		f := Feature{kind = .Lake if q.inflow >= CHANNEL_AREA else .Pond, level = math.floor(q.spill - 0.55) + 0.55, age = age, cause = landslide.feature}
 		clear(&within)
 		for c in g.order do if group[c] == i32(k) do append(&within, c)
-		silt, room, lo, hi := SILT*q.inflow/1e6*age, f32(0), f32(1e9), f32(-1e9)
-		for c in within do room, lo, hi = room + (g.fill[c] - g.z[c])*g.d*g.d, min(lo, g.z[c]), max(hi, g.fill[c])
-		if silt >= room {
-			for c in within do g.z[c] = g.fill[c]
+		silt := SILT*q.inflow/1e6*age
+		if lake_silt(g, within[:], q.spill, silt, q.inlet, q.largest) {
 			full += int(f.kind == .Lake)
 			continue
 		}
-		for _ in 0..<30 {
-			top, laid := (lo + hi)/2, f32(0)
-			for c in within do laid += max(min(top, g.fill[c]) - g.z[c], 0)*g.d*g.d
-			if laid > silt do hi = top
-			else do lo = top
-		}
-		for c in within do g.z[c] = max(g.z[c], min(lo, g.fill[c]))
 		cells, deepest := 0, f32(0)
 		for c in within do if g.z[c] < f.level {
 			cells += 1
@@ -266,6 +262,36 @@ slide_make :: proc(g: ^Grid) -> bool {
 	return true
 }
 
+// The fines settle in the deepest water. Coarser sediment builds a shoal at the largest
+// inlet, falling 1 in 20 over a reach set by the stream's width (a guess). Solve for the
+// floor under both together so they use only what the stream brought. True if full.
+lake_silt :: proc(g: ^Grid, within: []i32, spill, silt: f32, inlet: i32, area: f32) -> bool {
+	lo, hi, room := spill, spill, f32(0)
+	reach := 20*river_bed(area) if area >= HEAD_AREA else 0
+	for c in within {
+		g.load[c] = 0   // scratch, no more erosion after the slide
+		if reach > 0 {
+			d := middle_of(g, int(c)) - middle_of(g, int(inlet))
+			g.load[c] = 0.05*max(reach - f32(math.hypot(d.x, d.y)), 0)
+		}
+		lo = min(lo, g.z[c] - g.load[c])
+		room += spill - g.z[c]
+	}
+	need := silt/(g.d*g.d)
+	if need >= room {
+		for c in within do g.z[c] = spill
+		return true
+	}
+	for _ in 0..<30 {
+		top, laid := (lo + hi)/2, f32(0)
+		for c in within do laid += max(min(top + g.load[c], spill) - g.z[c], 0)
+		if laid > need do hi = top
+		else do lo = top
+	}
+	for c in within do g.z[c] = max(g.z[c], min(lo + g.load[c], spill))
+	return false
+}
+
 // The age of an event to two figures, as a person would say it.
 years :: proc(age: f32) -> string {
 	step := math.pow(10, math.floor(math.log10(age)) - 1)
@@ -277,22 +303,19 @@ in_slide :: #force_inline proc(x, z: f64) -> bool {
 	return x > landslide.box[0] && x < landslide.box[2] && z > landslide.box[1] && z < landslide.box[3]
 }
 
-// The level of the water a point may lie under, if it lies in the cells of a lake or pond or the
-// cells beside them, where its shore lies (inside); and, outside them, how high a bank must stand
-// to hold it: a block clear of the water at their edge and falling away at about the angle of
-// rest. The highest where two meet; NO_WATER for none.
-lake_near :: proc(x, z: f64) -> (level: f32, inside: bool, bank: f32) {
-	level, bank = NO_WATER, NO_WATER
-	if !in_slide(x, z) do return
-	c, n := land_cell(x, z), land.n
-	for dy in -2..=2 do for dx in -2..=2 do if l := land.lake[c + dy*n + dx]; l > 0 {
-		at := middle_of(land.grid, c + dy*n + dx)
-		out := f32(math.hypot(max(abs(x - at.x) - 1.5*LAND_CELL, 0), max(abs(z - at.y) - 1.5*LAND_CELL, 0)))
-		if out == 0 do level, inside = max(level, region.features[l - 1].level), true
-		else do bank = max(bank, region.features[l - 1].level + 0.45 - 0.7*out)
-	}
-	if inside do bank = NO_WATER
-	return
+// A shore lies between a wet sample and dry ground. Use the same four samples
+// land_at interpolates between. Wet corners touch, even across the diagonal,
+// so they all belong to one pool. A dry row separates two levels.
+lake_patch :: proc(c: int) -> ^Feature {
+	for k in ([4]int{c, c + 1, c + land.n, c + land.n + 1}) do if l := land.lake[k]; l > 0 do return &region.features[l - 1]
+	return nil
+}
+
+lake_near :: proc(x, z: f64) -> ^Feature {
+	if !in_slide(x, z) do return nil
+	c := land_cell(x - LAND_CELL/2, z - LAND_CELL/2)
+	if c%land.n == land.n - 1 || c/land.n == land.n - 1 do return nil
+	return lake_patch(c)
 }
 
 // Metres of slide debris at a point.
@@ -300,20 +323,28 @@ slid_at :: proc(x, z: f64) -> f32 {
 	return max(land_at(land.slid, land.n, x, z), 0) if in_slide(x, z) else 0
 }
 
-// What the far lakes and ponds look like: a quad at the level over each of their cells and each
-// cell beside them, where their shore lies; the ground hides it where it stands above the level,
-// so the ground and not the grid draws the shore, as near by. Added to the rivers' strip.
+// A level sheet over each patch the lake reaches. The ground hides the
+// dry part. Sample halfway between nodes too, so a sloping shore does
+// not give the whole patch the colour of the deep water beside it.
 lakes_draw :: proc() {
-	n, d := land.n, f32(LAND_CELL)/2
-	for c in n + 1..<n*n - n - 1 {
-		y := f32(NO_WATER)
-		for dy in -1..=1 do for dx in -1..=1 do if l := land.lake[c + dy*n + dx]; l > 0 do y = max(y, region.features[l - 1].level)
-		if y == NO_WATER do continue
-		at := middle_of(land.grid, c)
-		x0, z0, x1, z1 := f32(at.x) - d, f32(at.y) - d, f32(at.x) + d, f32(at.y) + d
-		quad := [4][4]f32{{x0, y, z0, 2}, {x1, y, z0, 2}, {x0, y, z1, 2}, {x1, y, z1, 2}}   // 2: still and deep, not a river's width
-		if len(rivers.ribbon) > 0 do append(&rivers.ribbon, rivers.ribbon[len(rivers.ribbon) - 1], quad[0])
-		append(&rivers.ribbon, ..quad[:])
+	vertex :: proc(x, z: f64, level: f32) -> [4]f32 {
+		depth := max(level - land_at(land.z[0], land.n, x, z), 0)
+		return {f32(x), level, f32(z), 2 + depth}
+	}
+	D :: LAND_CELL/2
+	for z in 0..<land.n - 1 do for x in 0..<land.n - 1 {
+		c := z*land.n + x
+		lake := lake_patch(c)
+		if lake == nil do continue
+		at, y := middle_of(land.grid, c), lake.level
+		for j in 0..<2 {
+			z0 := at.y + f64(j)*D
+			if len(rivers.ribbon) > 0 do append(&rivers.ribbon, rivers.ribbon[len(rivers.ribbon) - 1], vertex(at.x, z0, y))
+			for i in 0..=2 {
+				x0 := at.x + f64(i)*D
+				append(&rivers.ribbon, vertex(x0, z0, y), vertex(x0, z0 + D, y))
+			}
+		}
 	}
 }
 
@@ -341,10 +372,8 @@ feature_words :: proc(x, z: f64, h: f32) {
 	if !in_slide(x, z) do return
 	s := region.features[landslide.feature]
 	ago := fmt.tprintf("the slide about %s years ago", years(s.age))
-	if level, inside, _ := lake_near(x, z); inside {
-		k := int(land.lake[land_cell(x, z)]) - 1
-		if k < 0 do for f, i in region.features do if (f.kind == .Lake || f.kind == .Pond) && f.level == level do k = i
-		f, under := region.features[k], h < level
+	if f := lake_near(x, z); f != nil {
+		level, under := f.level, h < f.level
 		fmt.printfln("%s a %s of %.1f ha whose water stands at %.1f m%s, %s by %s; %s. Its floor is %.0f m³ of silt washed down from the %.2f km² draining into it.", "in" if under else "on the shore of", "lake" if f.kind == .Lake else "pond", f.size/1e4, f.level,
 			fmt.tprintf(", %.1f m deep here", level - h) if under else "", "dammed" if f.kind == .Lake else "left in a hollow", ago,
 			"no stream leaves it, and it seeps away through the debris" if f.kind == .Pond else "its stream leaves over the lowest point of the debris, which it has cut", f.measured[2].value, f.measured[1].value)

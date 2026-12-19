@@ -159,7 +159,7 @@ build :: proc(job: Job) -> (b: Built) {
 				// The land supplies water only to columns it made wet. A dry bank beside the
 				// river stays dry when it is dug, until something lets the water in.
 				b.hold[i] = SEA_SURFACE if b.sea[i] else c.stage[k] if c.stage[k] > 0 else c.water[k] if f32(c.top[k]) < c.water[k] else NO_WATER
-				if b.hold[i] != NO_WATER && !b.sea[i] do _, b.still[i], _ = lake_near(f64(job.key.x*CHUNK + x - region.origin.x) + 0.5, f64(job.key.z*CHUNK + z - region.origin.y) + 0.5)
+				b.still[i] = c.still[k] && !b.sea[i] && c.stage[k] <= 0 && b.hold[i] != NO_WATER
 				b.y_hi = max(b.y_hi, i32(math.ceil(b.hold[i])))   // so the chunk is drawn, and its water, wherever its water is in view
 			}
 		}

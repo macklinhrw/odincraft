@@ -188,7 +188,7 @@ trees_in :: proc(x0, z0, x1, z1: i32, out: ^[dynamic]Tree, near := false) {
 			soil, g := surface_row(&p) == len(SURFACES) - 1, p.g
 			t := Tree{x = x, z = z, base = i32(math.round(g.h)), form = form, opened = ago}
 			// A young lake still has the trunks of the trees it drowned standing in it.
-			if level, under, _ := lake_near(fx, fz); under && g.h < level && form <= .Between && region.features[landslide.feature].age < DROWNED {
+			if lake := lake_near(fx, fz); lake != nil && g.h < lake.level && form <= .Between && region.features[landslide.feature].age < DROWNED {
 				if (u >> 24)&1 == 0 do continue   // half have fallen
 				t.height, t.kind, t.form = 5 + i32((u >> 16)%6), pick_species(com, cell, hash01(gx, gz, seed + 143)), .Dead
 				if t.kind != .Scrub && t.kind != .Tree_Fern do append(out, t)

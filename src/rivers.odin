@@ -76,7 +76,7 @@ Rivers :: struct {
 	segments: [dynamic]Segment,
 	buckets:  [][dynamic]i32,   // `side` to a side of the region
 	side:     int,
-	ribbon:   [dynamic][4]f32,   // the water surface as one triangle strip: x, y, z relative to the region's middle, and -1 to 1 across the channel
+	ribbon:   [dynamic][4]f32,   // the water surface as one triangle strip: x, y, z relative to the region's middle, and -1 to 1 across the channel or 2 + depth in a lake
 	spots:    [dynamic]Spot,
 	falls:    [dynamic]Water_Quad,   // the falling water, relative to the region's middle, drawn near and far
 	drops:    [dynamic]Drop,         // each fall, for the spray it throws
@@ -134,7 +134,7 @@ sea_routes :: proc(g: ^Grid) -> (cost: []f32, next: []i32) {
 	next = make([]i32, n*n)
 	deep := make([dynamic]i32, 0, n*n, context.temp_allocator)
 	heap_clear(&g.heap)
-	TOE :: -2.5   // below the foot of a beach (waters_edge)
+	TOE :: -2.5   // favour water below the foot of the beach
 	for c in 0..<n*n do if g.sea[c] && (c < n || c >= n*n - n || c%n == 0 || c%n == n - 1) {
 		cost[c] = 1
 		append(&deep, i32(c))
@@ -154,7 +154,7 @@ sea_routes :: proc(g: ^Grid) -> (cost: []f32, next: []i32) {
 			if x < 0 || z < 0 || x >= n || z >= n do continue
 			j := z*n + x
 			if !g.sea[j] || cost[j] == 1 do continue
-			if cost[c] == 1 && g.z[j] <= TOE {
+			if cost[c] == 1 && g.z[j] < SHORE_BASE {
 				cost[j] = 1
 				append(&deep, i32(j))
 				continue
@@ -236,7 +236,7 @@ rivers_trace :: proc() {
 			}
 			if r < 0 {
 				// The mouth. The first sea cell is often only ankle deep, so carry on down
-				// the sea bed to properly deep water, with the banks under the surface. The
+				// the sea bed past the last place a beach can build over it. The
 				// channel is cut through the shallows and the sea fills it.
 				cell, best := -1, f32(ANY)
 				for o in OFFSETS {
@@ -689,6 +689,14 @@ river_cut :: proc(h: f32, x, z, cell: f64, site: ^Ground) -> (cut: f32, gravel: 
 	if d >= floor do return h, false, NO_WATER
 	level := r.bank - FREEBOARD
 	bed := level - (0.15 if r.lip else river_depth(r.half) + r.pool)
+	// Once the channel is under the sea it can scour a way through a
+	// shoal, but it cannot raise gravel banks across a deeper bay.
+	if level <= SEA_SURFACE {
+		if h <= bed do return h, false, NO_WATER
+		core := max(0.6*r.half, 0.71)
+		across := r.d if h < SEA_SURFACE else d
+		return math.lerp(bed, h, smoothstep(core, core + r.half, across)), false, NO_WATER
+	}
 	// The bank top is a whole block that stands at least 30 cm clear of the water. Ground
 	// is cut into whole blocks, and a bank that rounded down would let the river out.
 	crest := math.ceil(level + 0.3)

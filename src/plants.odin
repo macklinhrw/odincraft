@@ -111,8 +111,7 @@ canopy_at :: proc(x, z: f64) -> f32 {
 // Metres of the ground over the still water it lies in or beside, or else over a slow stream
 // within 8 m: one on ground gentler than 1 in 5, as a stream runs over a valley floor or a plain.
 over_water :: proc(p: ^Point) -> f32 {
-	level, inside, _ := lake_near(p.x, p.z)
-	if inside do return p.h - level
+	if lake := lake_near(p.x, p.z); lake != nil do return p.h - lake.level
 	slope := land_at(land.slope, land.n, p.x, p.z)
 	if r, ok := river_near(f32(p.x), f32(p.z)); ok && r.d - r.half <= 8 && slope <= 0.2 do return p.h - (r.bank - FREEBOARD)
 	// The sea where a stream comes into a sheltered bay, which its water freshens.

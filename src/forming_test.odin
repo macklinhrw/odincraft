@@ -1,5 +1,6 @@
 package main
 
+import "base:intrinsics"
 import "core:fmt"
 import "core:hash"
 import "core:math"
@@ -14,7 +15,13 @@ import "core:thread"
 
 // Seed 7, the start and its first neighbour. Include weathering, soils, water storage,
 // previous channels and the water beneath the roofs as well as the land.
-GOLDEN :: [2]u64{0xa08cb47465ea4cac, 0xa342f3da8905ddda}
+// With the default Linux x86 target the plate history starts on a cone.
+// Linux ARM and this host's native x86 target start on the inlet coast.
+when ODIN_OS == .Linux && ODIN_ARCH == .amd64 && !intrinsics.has_target_feature("fma") {
+	GOLDEN :: [2]u64{0x6b510a5a3eec3df9, 0x1e1949f5c7d863dc}
+} else {
+	GOLDEN :: [2]u64{0x46c683124b0b36fc, 0xf6d6de26647a48cb}
+}
 
 @(private="file")
 land_hash :: proc() -> u64 {
@@ -124,6 +131,11 @@ sea_paths :: proc(t: ^testing.T) {
 	cost, out := sea_routes(&g)
 	testing.expect(t, cost[33] == 0 && cost[17] > cost[10] && cost[10] > cost[3])
 	testing.expect(t, out[17] == 10 && out[10] == 3)
+	// Even five metres down, a beach can still stand over the bar.
+	g.z[10] = -5
+	delete(cost); delete(out)
+	cost, out = sea_routes(&g)
+	testing.expect(t, cost[10] > 1 && out[10] == 3)
 	delete(cost); delete(out); delete(g.heap.items); delete(g.sea); delete(g.z)
 }
 
@@ -177,9 +189,16 @@ forming_is_deterministic :: proc(t: ^testing.T) {
 	start := land_hash()
 	check_drainage(t)
 	check_cave_roofs(t)
-	// A one-metre brook must still show water after rounding the bed.
-	brook := ground(275.5, 1761.5, 1)
-	testing.expect(t, brook.water > math.round(brook.h) + SHOWN)
+	// Find the first metre-wide brook by its centre line. The block
+	// crossed by it must still show water after rounding the bed.
+	found := false
+	for s in rivers.segments do if s.half_a <= 0.52 && s.bank_a > 5 && s.drop == 0 {
+		brook := ground(math.floor(f64(s.a.x)) + 0.5, math.floor(f64(s.a.y)) + 0.5, 1)
+		testing.expect(t, brook.water > math.round(brook.h) + SHOWN)
+		found = true
+		break
+	}
+	testing.expect(t, found)
 	// Its neighbour, formed on another thread and then again here: the same both times.
 	pool := islands_form([]int{1}, 1, .Normal, false)
 	thread.join_multiple(..pool)
