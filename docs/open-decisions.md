@@ -6,6 +6,12 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
+**2026-12-19, Codex's call** (separate mountain experiments, visual judgment open)
+
+- Start from `098bdb8` in a scratch copy. Leave the game and its golden hashes alone. Hold the starting shore, regional direction, island record and weather inputs fixed. Try breaking the long band of uplift into offset sections and changing how small catchments cut the headwaters, separately and together. Rerun erosion for each. Compare the same views at true scale, including the ordinary start, and check the real island figures and the cost to low ground.
+- Also test when the land rises. Move some of the early rise to the last long phase while keeping the total scheduled uplift. Compare the Linux runs in pairs on their own plate histories. Seed 7 here starts on a cone, where the earlier Mac run had inlets.
+- The first headwater test cost too much gentle ground. Try the opposite change, giving small catchments more of the cutting relative to the main rivers. Try that alone and with a split range and a smaller late rise. Keep the extreme results for comparison.
+
 **2026-12-19, by the owner** (second natural world pass on `main`)
 
 - Proceed with connected underground water and caves, living rivers and floodplains, wetland habitats, mountain evolution and forest ecology. Judge the results in game.
