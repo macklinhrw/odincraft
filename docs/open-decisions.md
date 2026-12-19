@@ -6,6 +6,11 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
+**2026-12-19, by the owner** (bring the four worktrees together on `main`)
+
+- Merge seasonal rivers, the Linux runner, flooding and lake shores, lighting and the mountain comparison tools. Keep the range trials separate from playable terrain until the owner chooses a result.
+- Use the seed 7 hashes and generated brook from the flooding work, which changed the coastline and catchments after the Linux baseline was measured. Check the seasonal rise independently and keep the depth stored in lake vertices. The Mac measurements remain open.
+
 **2026-12-19, flooding and lake shores continued** (Codex's call, visual judgment open)
 
 - Carry the flooding checkpoint at `972980c` forward onto the newer mountains, wetlands and groundwater at `2ee5769`. Keep their drainage and seasonal water checks. On Linux the parent already forms a cone at seed 7. Use `--kind=inlets` here for the comparison.
@@ -24,6 +29,12 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 - The straight shore seen from 2097, 183, 1033 on seed 7 is the head of a sea inlet. Let the stream's silt spread by the distance it travels through sheltered water. A diagonal costs its length. The bay floor and the amount carried set where the deposit's sloping front ends.
 - For a slide lake, flood to the actual sill without the slight slope used to route streams. Only touching hollows share a level. The same silt budget fills the bottom and builds a shoal at the strongest inlet. The 80 m front in the bay and 1 in 20 shoal in the lake are first guesses.
 - **Checkpoint.** Reproduce the picture with `--pos=2097,183,1033 --look=22,-57 --fly --hour=9.5`. Check the surviving tidal flat at `--over=180,730 --span=850 --tilt=75` and the lake at `--over=-2000,-2000 --span=530 --tilt=75`. The inlet lost its straight edge, but the island has less reed marsh and a pale line still crosses its bed. Next, resolve the overlapping margins of separate ponds in `lake_near` and `lakes_draw`, replace the square raised bank, and remove the distant lakebed clamp in `ground` together with the constant depth in `vs_river`. The running water simulation is unchanged. Run the three benches after the drawing changes.
+
+**2026-12-19, Codex's call** (checking the natural world on Linux)
+
+- Give the worktrees one offscreen SDL3 Vulkan runner. Compile the game's Metal shader expressions to SPIR-V at build time and use the existing scene, block meshes, water simulation and shot and bench paths. Keep generated files in the build directory and leave the Apple build alone. Identify the backend and the island in comparisons. Frame times on the Linux GPU cannot establish performance on Apple Silicon.
+- Carry the same seasonal rise at each river section into the nearby sources and the distant strip. Apply the selected day's fraction at upload so the formed island stays independent of the date. Leave spill across the banks to the local solver. Hold the sea, lakes, gorges and drops at their established levels.
+- Check the default x86-64 Linux build against the seed 7 hashes and one-metre brook measured on the unchanged checkpoint with glibc. Keep the Apple expectations intact. The plate history already diverges before forming. Give `./build.sh native` a separate executable and world cache for comparisons with CPU-specific maths. On this Linux machine it selects the same 11 islands as the Apple run, with different final land hashes.
 
 **2026-12-19, by the owner** (second natural world pass on `main`)
 

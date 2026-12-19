@@ -5,6 +5,9 @@
 set -e
 cd "$(dirname "$0")"
 mkdir -p build
+if [ "$(uname -s)" = Linux ]; then
+	exec tools/linux.sh "$@"
+fi
 link="-L$(brew --prefix)/lib"
 if [ "$1" = "test" ]; then
 	# One test at a time: forming writes the package's island records. Forming's results live as

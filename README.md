@@ -57,7 +57,7 @@ Each rebuild doubles as a benchmark of LLM-assisted development. The same goal g
 
 ## Getting started
 
-Requirements: **macOS on Apple Silicon** (the renderer uses Metal through SDL3's GPU API), [Odin](https://odin-lang.org) dev-2026-07 or newer, and SDL3.
+To play, use **macOS on Apple Silicon** (Metal through SDL3's GPU API), [Odin](https://odin-lang.org) dev-2026-07 or newer, and SDL3. For tests, maps, hidden screenshots and benchmarks on Linux, see the [offscreen Vulkan runner](tools/README.md#linux-checks).
 
 ```sh
 brew install odin sdl3

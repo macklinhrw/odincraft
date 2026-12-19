@@ -181,7 +181,15 @@ main :: proc() {
 		fmt.eprintln("no terminal: this run would open the game's window. Add --shot=file or --bench=seconds to draw unseen, or --show if the owner asked to watch")
 		os.exit(2)
 	}
-	if unseen do sdl.SetHint(sdl.HINT_MAC_BACKGROUND_APP, "1")
+	when ODIN_OS == .Linux {
+		if !unseen {
+			fmt.eprintln("The Linux runner requires --shot or --bench without --show")
+			os.exit(2)
+		}
+		sdl.SetHint(sdl.HINT_VIDEO_DRIVER, "offscreen")
+	} else {
+		if unseen do sdl.SetHint(sdl.HINT_MAC_BACKGROUND_APP, "1")
+	}
 	if !sdl.Init({.VIDEO}) do fatal("SDL")
 	window := sdl.CreateWindow("OdinCraft", opt.width, opt.height, {.RESIZABLE, .HIGH_PIXEL_DENSITY} + ({.HIDDEN} if unseen else {}))
 	if window == nil do fatal("window")

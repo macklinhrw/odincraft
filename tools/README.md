@@ -1,6 +1,31 @@
 # Tools
 
-Two Python scripts that sit beside the game. Neither is needed to build or play it.
+## Linux checks
+
+Use Odin with its SDL3 bindings, a C linker driver (Clang or GCC) and SDL3 with its development symlink. For rendering, use an SDL3 build with the offscreen driver, a Vulkan GPU and driver, Python 3.8+ and `glslangValidator` on `PATH`. Tested on x86-64 with Odin dev-2026-11a, SDL 3.4.8, glslang 12 and an RTX 3090. The Python shader build uses only the standard library.
+
+```sh
+mkdir -p out
+./build.sh test
+./build.sh
+build/odincraft --map=out/map.png
+build/odincraft --shot=out/bend.png --seed=1 --over=534,-2003 --tilt=65 --turn=22 --span=96 --day=180 --after=8 --bare --near=0 --weather=0 --hour=12
+build/odincraft --bench=15 --fly --speed=120 --above=-2500,60,-600 --look=90,0
+```
+
+Set `SDL3_LIB_DIR` to the directory containing `libSDL3.so` for a non-system install. Worktrees can share tools in `${XDG_CACHE_HOME:-$HOME/.cache}/odincraft/linux/`. The build looks for `odin/odin` and `bin/glslangValidator` there after searching `PATH`, and uses `sdl/libSDL3.so` there if present and no directory was specified. With GCC alone it makes a local `build/bin/clang` link for Odin. No system changes are needed.
+
+The Linux build draws unseen. Use `--fly` to keep a first-person camera at its requested height. SDL may report a missing `VK_EXT_headless_surface`. The renderer draws to a texture without a presentation surface and prints the device name on success. Compare times only on the same hardware and route.
+
+`./build.sh shaders` rebuilds just the shader modules. [spirv.py](spirv.py) translates the subset of Metal used in [shaders.metal](../src/shaders.metal), including SDL's uniform and texture bindings. When adding shader syntax, check the generated GLSL in `build/spirv/` and extend the translator as needed. Keep that directory beside the executable when copying a build. The macOS build still reads Metal directly.
+
+Floating-point differences can change the plate history. Seed 7 on x86-64 glibc starts on a cone, while the Apple Silicon start is an inlet island. Check the opening lines of each log before comparing coordinates. To try a history from another platform, put a copy of the executable, its `spirv/` and the imported `worlds/` together in a separate directory under `out/`. Keep native test caches separate. See the [landscape checks](../docs/interesting-world/notes/living-landscapes.md).
+
+On the i7-7700K used for those checks, `./build.sh native` builds with `-microarch:native` in `build/native/`. Run `build/native/odincraft --seed=7 --why=3196,-923` to check for the 11-island start and the abandoned bed. This depends on the CPU and compiler. The default build and tests keep using the default Odin target and their own cache.
+
+## Offline tools
+
+The two scripts below are optional for building and playing.
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -r tools/requirements.txt   # Python 3.12
