@@ -32,8 +32,9 @@ import "core:strings"
 //   weather=c[,b]   force the cloud cover, 0 clear to 1 overcast, and the cloud base in metres (default
 //                   1000, too high for a cap); otherwise both are drawn from the seed, the day and the hour
 //   shot=file.png   wait for the world to load, save one frame and exit
-//   video=file.mp4  record unseen through FFmpeg after loading. See tools/README.md.
-//   compact         with video, write 10-bit HEVC at the requested size (default 1920x1080)
+//   video=file.mp4  record unseen through FFmpeg after loading (10-bit HEVC, 1920x1080 by default)
+//   compact         explicitly select the default HEVC format
+//   h264            with video, use 8-bit H.264 for older players
 //   lossless        with video, keep every RGB sample and the exact drawable size (large files)
 //   duration=N      seconds of video (default 6). With video, speed is forward m/s (default 0).
 //   sweep=degrees   total turn over the clip, about the focus from above or the eye in flight
@@ -67,6 +68,8 @@ import "core:strings"
 //                   panned toward its picture's top at `speed` m/s
 //   show            with shot or bench: open the window. Without it they draw unseen and take no focus
 
+Video_Format :: enum {HEVC, H264, Lossless}
+
 Options :: struct {
 	pos:           [3]f64,
 	has_pos:       bool,
@@ -79,8 +82,7 @@ Options :: struct {
 	width, height: i32,
 	shot:          string,
 	video:         string,
-	compact:       bool,
-	lossless:      bool,
+	video_format:  Video_Format,
 	duration:      f64,
 	sweep:         f32,
 	after:         f64,
@@ -120,8 +122,9 @@ Options :: struct {
 	pace:          int,
 	}
 
-options :: proc() -> Options {
+options :: proc(args: []string) -> Options {
 	has_speed, has_size := false, false
+	format_flag := ""
 	o := Options{duration = 6, hour = 9.5, day = 80, weather = {-1, -1}, width = 1280, height = 720, speed = 60, near = 64, span = 160, tilt = 50, pace = 1}
 	numbers :: proc(s, sep: string, out: []f64) -> bool {
 		parts := strings.split(s, sep, context.temp_allocator)
@@ -129,7 +132,7 @@ options :: proc() -> Options {
 		for p, i in parts do out[i] = strconv.parse_f64(p) or_return
 		return true
 	}
-	for arg in os.args[1:] {
+	for arg in args {
 		name, _, value := strings.partition(strings.trim_prefix(arg, "--"), "=")
 		ok := true
 		v: [3]f64
@@ -154,8 +157,12 @@ options :: proc() -> Options {
 		case "known": o.known = value
 		case "shot":  o.shot = value
 		case "video": o.video = value; ok = value != ""
-		case "compact": o.compact = true; ok = value == ""
-		case "lossless": o.lossless = true; ok = value == ""
+		case "compact", "h264", "lossless":
+			if format_flag != "" && format_flag != name {
+				fmt.eprintln("choose only one of --compact, --h264 and --lossless")
+				os.exit(2)
+			}
+			format_flag, ok = name, value == ""
 		case "duration": ok = numbers(value, ",", v[:1]) && v.x > 0; o.duration = v.x
 		case "sweep": ok = numbers(value, ",", v[:1]); o.sweep = f32(v.x)
 		case "after": ok = numbers(value, ",", v[:1]); o.after = v.x
@@ -203,18 +210,18 @@ options :: proc() -> Options {
 			os.exit(2)
 		}
 	}
-	if o.compact {
-		if o.video == "" || o.lossless {
-			fmt.eprintln("--compact requires --video=file.mp4 and cannot be combined with --lossless")
-			os.exit(2)
-		}
-		if !has_size do o.width, o.height = 1920, 1080
-	}
-	if o.lossless && o.video == "" {
-		fmt.eprintln("--lossless requires --video=file.mp4")
+	if format_flag != "" && o.video == "" {
+		fmt.eprintfln("--%s requires --video=file.mp4", format_flag)
 		os.exit(2)
 	}
 	if o.video != "" {
+		switch format_flag {
+		case "h264":     o.video_format = .H264
+		case "lossless": o.video_format = .Lossless
+		case "", "compact":
+			o.video_format = .HEVC
+			if !has_size do o.width, o.height = 1920, 1080
+		}
 		if o.show || o.shot != "" || o.bench > 0 || o.after < 0 {
 			fmt.eprintln("--video needs a nonnegative --after and cannot be combined with --shot, --bench or --show")
 			os.exit(2)

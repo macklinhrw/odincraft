@@ -6,6 +6,10 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
+**2026-12-19, by the owner** (default video format)
+
+- Record 1920×1080 10-bit HEVC in MP4 by default with the same constant quality as the compact forest flight. Keep `--compact` working for existing commands. Use `--h264` for the previous default and `--lossless` for exact RGB comparisons. Still pictures and normal play keep their own sizes.
+
 **2026-12-19, by the owner** (smaller recordings, encoder choice by Codex)
 
 - Keep fine leaves clear in motion and keep the file small. 1080p is enough. Offer a compact MP4 using 10-bit HEVC at constant quality so a dense forest can take more bits than open sky. Leave the H.264 and lossless choices available.

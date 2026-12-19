@@ -69,7 +69,7 @@ find_start :: proc() -> (pos: [3]f64, yaw: f32) {
 }
 
 main :: proc() {
-	opt := options()
+	opt := options(os.args[1:])
 	if opt.plates != "" {
 		plates_main(opt.plates)
 		return

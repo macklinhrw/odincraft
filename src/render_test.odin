@@ -3,6 +3,23 @@ package main
 import "core:testing"
 
 @(test)
+video_capture_defaults :: proc(t: ^testing.T) {
+	VIDEO :: "--video=out/options-test/clip.mp4"
+	plain := options({VIDEO})
+	testing.expect_value(t, plain.video_format, Video_Format.HEVC)
+	testing.expect(t, plain.width == 1920 && plain.height == 1080)
+	compact := options({"--compact", VIDEO})
+	testing.expect_value(t, compact.video_format, plain.video_format)
+	testing.expect(t, compact.width == plain.width && compact.height == plain.height)
+	custom := options({"--size=1600x900", VIDEO})
+	testing.expect(t, custom.width == 1600 && custom.height == 900)
+	testing.expect_value(t, options({VIDEO, "--h264"}).video_format, Video_Format.H264)
+	testing.expect_value(t, options({"--lossless", VIDEO}).video_format, Video_Format.Lossless)
+	still := options({"--shot=out/options-test/shot.png"})
+	testing.expect(t, still.width == 1280 && still.height == 720)
+}
+
+@(test)
 stationary_shadows :: proc(t: ^testing.T) {
 	cache: Shadow_Cache
 	v := Shadow_View{sun = {0, 1, 0}, level = NO_CUT}
