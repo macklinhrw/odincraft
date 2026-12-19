@@ -88,6 +88,7 @@ build/odincraft --why=300,-200                                # what the ground 
 build/odincraft --survey                                      # what the island holds; candidate named places
 build/odincraft --archipelago=out/islands.png                 # every island near the start, side by side
 build/odincraft --shot=out/view.png --above=300,40,-200 --look=45,-15 --hour=11
+build/odincraft --video=out/orbit.mp4 --duration=6 --sweep=30 # requires FFmpeg with libx264
 build/odincraft --bench=15 --fly --speed=120                  # fly straight and report frame times
 ```
 

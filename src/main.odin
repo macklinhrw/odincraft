@@ -174,7 +174,8 @@ main :: proc() {
 		opt.day, opt.hour, math.to_degrees(math.asin(sun_dir(12, opt.day).y)), daylight, cover, base, ", forced by --weather" if opt.weather.x >= 0 else "")
 	// A run that only takes a picture or measures opens no window and takes no focus: it draws
 	// unseen, at the size and pace it would have on a display.
-	unseen := (opt.shot != "" || opt.bench > 0) && !opt.show
+	filming := opt.video != ""
+	unseen := filming || (opt.shot != "" || opt.bench > 0) && !opt.show
 	// A window is opened only for a person: one asked for by --show, or a run started from a terminal.
 	// A script or an agent that forgets --shot or --bench is told so, and nothing appears on the owner's screen.
 	if !unseen && !opt.show && !posix.isatty(posix.STDIN_FILENO) {
@@ -183,7 +184,7 @@ main :: proc() {
 	}
 	when ODIN_OS == .Linux {
 		if !unseen {
-			fmt.eprintln("The Linux runner requires --shot or --bench without --show")
+			fmt.eprintln("The Linux runner requires --shot, --video or --bench without --show")
 			os.exit(2)
 		}
 		sdl.SetHint(sdl.HINT_VIDEO_DRIVER, "offscreen")
@@ -233,6 +234,8 @@ main :: proc() {
 	idle_frames, title_from := 0, 0
 	last_eye: [3]f64
 
+	movie: Movie
+	if filming do movie = movie_start(opt, &g)
 	running := true
 	for running {
 		now := sdl.GetPerformanceCounter()
@@ -241,6 +244,8 @@ main :: proc() {
 		seconds += dt
 		append(&intervals, f32(dt))
 		dt = min(dt, 0.1)
+		// Let streaming and the shadow maps settle before the first frame.
+		if filming do dt = 1/f64(movie.fps) if movie.started else 0
 
 		pw, ph: i32   // the picture's size in pixels, and the window's in the points the pointer is told in
 		points: [2]i32
@@ -336,7 +341,9 @@ main :: proc() {
 		eye, centre: [3]f64
 		yaw, pitch, fov: f32
 		if afoot {
-			if opt.bench > 0 && p.fly {
+			if filming {
+				movie_move(&movie, &p.pos, &p.yaw, opt.speed, opt.sweep)
+			} else if opt.bench > 0 && p.fly {
 				forward := look_dir(p.yaw, 0)
 				p.pos += [3]f64{f64(forward.x), 0, f64(forward.z)}*opt.speed*dt
 			} else if opt.bench > 0 {
@@ -347,6 +354,7 @@ main :: proc() {
 			eye = p.pos + [3]f64{0, p.eye, 0}
 			centre, yaw, pitch, fov = eye, p.yaw, p.pitch, FOV
 		} else {
+			if filming do movie_move(&movie, &a.at, &a.yaw, opt.speed, opt.sweep)
 			if opt.bench > 0 do a.at.xz += [2]f64{f64(math.sin(a.yaw)), f64(-math.cos(a.yaw))}*opt.speed*dt
 			pan := [2]f32{down(keys, .RIGHT) - down(keys, .LEFT), down(keys, .UP) - down(keys, .DOWN)}
 			above_update(&a, dt, pan, down(keys, .E) - down(keys, .Q), down(keys, .PAGEUP) - down(keys, .PAGEDOWN), down(keys, .MINUS) - down(keys, .EQUALS), down(keys, .LSHIFT) > 0)
@@ -404,7 +412,7 @@ main :: proc() {
 				for x in b[0]..=b[3] do for y in b[1]..=b[4] do for z in b[2]..=b[5] do world_set(w, x, y, z, .Air)
 			}
 			clear(&opt.digs)
-			opt.after += seconds   // the wait counts from the dig
+			if !filming do opt.after += seconds   // the wait counts from the dig
 			idle_frames = 0
 		}
 		if opt.shot != "" && seconds >= opt.after && (idle_frames > 3 || seconds > opt.after + 120 || opt.bench > 0) {
@@ -431,11 +439,24 @@ main :: proc() {
 		for &b in boxes do b.centre += {f32(near.x - eye.x), 0, f32(near.z - eye.z)}
 		view := View {
 			eye = eye, yaw = yaw, pitch = pitch, hour = hour, day = opt.day, weather = opt.weather, seconds = f32(clock.seconds),
-			target = hit, has_target = aiming, crosshair = shot == "", boxes = boxes,
+			target = hit, has_target = aiming, crosshair = shot == "" && !filming, boxes = boxes,
 			fov = fov, focus = eye if afoot else a.at, above = !afoot, level = NO_CUT if afoot else above_level(&a), bare = !afoot && a.bare, has_mark = !afoot && a.marked,
 		}
 		view.mark[0], view.mark[1], _, _ = mark_box(&a)
-		render(&g, w, view, shot)
+		output: ^Movie
+		if filming {
+			if !movie.started && idle_frames > 3 && settled(w, &g.shadows) do movie.started = true
+			if !movie.started && seconds > 120 {
+				fmt.eprintln("video timed out waiting for the world to load")
+				break
+			}
+			if movie.started && movie.frame >= 0 do output = &movie
+		}
+		render(&g, w, view, shot, output)
+		if filming && movie.started {
+			movie.frame += 1
+			if movie.frame >= movie.count do running = false
+		}
 		append(&work, f32(f64(sdl.GetPerformanceCounter() - now)/frequency - g.waited))
 		if opt.bench > 0 do append(&drawn, Drawn{g.quads_drawn, g.plants_drawn, g.boxes_drawn, g.water_drawn, g.shadow_layers, g.shadow_quads})
 
@@ -463,7 +484,7 @@ main :: proc() {
 
 		// Pause stops the world, never the camera or streaming. Wait only once
 		// everything on screen has caught up, including staggered shadows.
-		if running && clock.paused && opt.bench == 0 && opt.shot == "" && shot == "" &&
+		if running && !filming && clock.paused && opt.bench == 0 && opt.shot == "" && shot == "" &&
 		   idle_frames > 3 && last_eye == eye && settled(w, &g.shadows) {
 			held := false
 			for key in keys[:key_count] do if key { held = true; break }
@@ -479,7 +500,8 @@ main :: proc() {
 		last_eye = eye
 	}
 
-	if opt.bench == 0 && opt.shot == "" && len(intervals) > 1 {
+	if filming do movie_finish(&movie, &g)
+	if !filming && opt.bench == 0 && opt.shot == "" && len(intervals) > 1 {
 		// What the session was like to play, from the afoot frame after entering.
 		total, late, worst := f32(0), 0, f32(0)
 		for s in intervals[1:] {

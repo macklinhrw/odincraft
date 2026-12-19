@@ -32,6 +32,9 @@ import "core:strings"
 //   weather=c[,b]   force the cloud cover, 0 clear to 1 overcast, and the cloud base in metres (default
 //                   1000, too high for a cap); otherwise both are drawn from the seed, the day and the hour
 //   shot=file.png   wait for the world to load, save one frame and exit
+//   video=file.mp4  record unseen through FFmpeg after loading. See tools/README.md.
+//   duration=N      seconds of video (default 6). With video, speed is forward m/s (default 0).
+//   sweep=degrees   total turn over the clip, about the focus from above or the eye in flight
 //   after=seconds   with shot: let this much time pass first, so water can move; with bench as
 //                   well, the frame is saved then without waiting, in mid-flight. A picture's birds and
 //                   fish are posed this many seconds into the hour, so two runs show the same ones
@@ -73,6 +76,9 @@ Options :: struct {
 	fly, show:     bool,
 	width, height: i32,
 	shot:          string,
+	video:         string,
+	duration:      f64,
+	sweep:         f32,
 	after:         f64,
 	digs:          [dynamic][6]i32,
 	probe:         [4]i32,
@@ -111,7 +117,8 @@ Options :: struct {
 	}
 
 options :: proc() -> Options {
-	o := Options{hour = 9.5, day = 80, weather = {-1, -1}, width = 1280, height = 720, speed = 60, near = 64, span = 160, tilt = 50, pace = 1}
+	has_speed := false
+	o := Options{duration = 6, hour = 9.5, day = 80, weather = {-1, -1}, width = 1280, height = 720, speed = 60, near = 64, span = 160, tilt = 50, pace = 1}
 	numbers :: proc(s, sep: string, out: []f64) -> bool {
 		parts := strings.split(s, sep, context.temp_allocator)
 		if len(parts) != len(out) do return false
@@ -139,9 +146,12 @@ options :: proc() -> Options {
 			ok = numbers(value, ",", v[:2]) || numbers(value, ",", v[:1])
 			o.weather = {f32(v.x), f32(v.y) if strings.contains(value, ",") else SKY.base[1]}
 		case "bench": ok = numbers(value, ",", v[:1]); o.bench = v.x
-		case "speed": ok = numbers(value, ",", v[:1]); o.speed = v.x
+		case "speed": ok = numbers(value, ",", v[:1]); o.speed, has_speed = v.x, true
 		case "known": o.known = value
 		case "shot":  o.shot = value
+		case "video": o.video = value; ok = value != ""
+		case "duration": ok = numbers(value, ",", v[:1]) && v.x > 0; o.duration = v.x
+		case "sweep": ok = numbers(value, ",", v[:1]); o.sweep = f32(v.x)
 		case "after": ok = numbers(value, ",", v[:1]); o.after = v.x
 		case "probe":
 			box: [4]f64
@@ -186,6 +196,17 @@ options :: proc() -> Options {
 			fmt.eprintln("bad option:", arg)
 			os.exit(2)
 		}
+	}
+	if o.video != "" {
+		if o.show || o.shot != "" || o.bench > 0 || o.after < 0 {
+			fmt.eprintln("--video needs a nonnegative --after and cannot be combined with --shot, --bench or --show")
+			os.exit(2)
+		}
+		if os.exists(o.video) {
+			fmt.eprintln("video file already exists:", o.video)
+			os.exit(2)
+		}
+		if !has_speed do o.speed = 0
 	}
 	return o
 }

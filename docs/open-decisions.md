@@ -6,6 +6,10 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
+**2026-12-19, by the owner** (pictures and video of the merged work, capture choices by Codex)
+
+- For a video, load the island once and send resolved frames straight to FFmpeg. Keep the game hidden. The camera can move through a paused scene or follow the running world. Advance the existing clock one frame at a time after loading so encoding speed cannot change the action. Record at 30 frames per second, or 60 at 4× so water keeps up. Leave normal play, single pictures and timed benches on their existing clocks.
+
 **2026-12-19, by the owner** (bring the four worktrees together on `main`, integration choices by Codex)
 
 - Merge seasonal rivers, the Linux runner, flooding and lake shores, lighting and the mountain comparison tools. Keep the range trials separate from playable terrain until the owner chooses a result.

@@ -104,3 +104,22 @@ paused_view_settles :: proc(t: ^testing.T) {
 	cache = {}   // no sun
 	testing.expect(t, settled(&w, &cache))
 }
+
+@(test)
+movie_camera :: proc(t: ^testing.T) {
+	m := Movie{fps = 30, count = 31}
+	at := [3]f64{0, 7, 0}
+	yaw: f32
+	// Neither the wait for water nor the first saved frame moves the eye.
+	for frame in -5..=30 {
+		m.frame = frame
+		movie_move(&m, &at, &yaw, 3, 0)
+		if frame <= 0 do testing.expect_value(t, at, [3]f64{0, 7, 0})
+	}
+	testing.expect(t, abs(at.z + 3) < 1e-6 && at.y == 7)
+	for frame in 1..=30 {
+		m.frame = frame
+		movie_move(&m, &at, &yaw, 0, -90)
+	}
+	testing.expect(t, abs(yaw + 1.5707963) < 1e-5)
+}
