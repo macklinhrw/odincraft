@@ -6,6 +6,10 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
+**2026-12-19, by the owner** (smaller recordings, encoder choice by Codex)
+
+- Keep fine leaves clear in motion and keep the file small. 1080p is enough. Offer a compact MP4 using 10-bit HEVC at constant quality so a dense forest can take more bits than open sky. Leave the H.264 and lossless choices available.
+
 **2026-12-19, Codex's call** (judging the forest in motion)
 
 - The owner saw lost detail in the foliage. Offer a lossless RGB recording for close inspection. Keep every displayed colour sample and the exact pixel dimensions, including odd heights. Keep the smaller, widely playable MP4 as the default. Check the encoded frames against the pixels the renderer sent.

@@ -33,11 +33,17 @@ build/odincraft --video=out/orbit.mp4 --over=534,-2003 --seed=1 --span=96 --tilt
 build/odincraft --video=out/dawn.mp4 --duration=8 --above=1300,90,-190 --look=86,-12 --hour=6.6 --speed=14 --sweep=16 --size=1920x1080
 ```
 
-The game waits for the view to load, then streams the frames to FFmpeg without opening a window or saving temporary images. The result is silent H.264 in MP4. The duration defaults to six seconds. The camera starts still unless you set a forward speed in metres per second or a sweep in degrees. Positive angles turn right. From above, the view orbits its focus. In first person, the camera flies at a fixed altitude and turns about the eye.
+The game waits for the view to load, then streams the frames to FFmpeg without opening a window or saving temporary images. The default is silent H.264 in MP4. The duration defaults to six seconds. The camera starts still unless you set a forward speed in metres per second or a sweep in degrees. Positive angles turn right. From above, the view orbits its focus. In first person, the camera flies at a fixed altitude and turns about the eye.
 
 Use `--after` for seconds of simulation warm-up at the selected pace before the camera moves. Use `--pace=0` to move through a frozen scene. The game advances at 30 frames per second of video, or 60 at 4×. The time it takes to encode a frame does not affect the clock. Use `--bench` separately for timings.
 
-For foliage comparisons, add `--lossless` with an FFmpeg build that includes `libx264rgb`. This keeps all three colour channels at full resolution and leaves odd pixel dimensions intact. The files are large. Use a player with RGB H.264 support such as mpv or VLC. For a still, `--shot` writes the resolved RGB pixels directly to PNG.
+For a smaller file, use `--compact` with FFmpeg's 10-bit `libx265` encoder. This writes HEVC in MP4 at 1920×1080 by default, including on Retina displays. Set `--size` to change the output dimensions. Odd sizes are padded to even dimensions. Encoding takes longer and file size varies with the scene so fast movement through trees can use more bits.
+
+```sh
+build/odincraft --video=out/forest.mp4 --compact --fly --above=1718,17,511 --look=5,-2 --speed=1.25 --sweep=14 --hour=9.5
+```
+
+For pixel comparisons, use `--lossless` with an FFmpeg build that includes `libx264rgb`. This keeps all three colour channels at full resolution and leaves odd pixel dimensions intact. The files are large. Use a player with RGB H.264 support such as mpv or VLC. For a still, `--shot` writes the resolved RGB pixels directly to PNG.
 
 ```sh
 build/odincraft --video=out/trees.mp4 --lossless --duration=6 --size=2000x1125 --fly --above=1718,17,511 --look=5,-2 --sweep=14 --hour=9.5
