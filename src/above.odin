@@ -136,7 +136,7 @@ above_update :: proc(a: ^Above, dt: f64, pan: [2]f32, turn, tilt, zoom: f32, fas
 	ground := ground_top(a.at.x, a.at.z)
 	if a.follow do a.level = ground + HEADROOM
 	y := f64(min(ground, a.level) if a.cut else ground)
-	a.at.y = y if !a.settled else a.at.y + (y - a.at.y)*min(1, 10*dt)   // eased, so a cliff under the middle does not throw the view
+	a.at.y = y if !a.settled || abs(y - a.at.y) < 1e-6 else a.at.y + (y - a.at.y)*min(1, 10*dt)   // eased, so a cliff under the middle does not throw the view
 	a.settled = true
 }
 

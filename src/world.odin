@@ -65,6 +65,7 @@ World :: struct {
 	islands: int,                     // islands formed when the rings were last filled: a chunk over one not yet formed waits for it
 	behind:  bool,                    // the rings moved while a worker held the queue: they are filled next frame
 	backlog: int,                     // work queued, building or waiting for upload, when last counted
+	meshes:  int,                     // every mesh arrival, replacement or removal, at every level (sun shadows)
 	volume:  int,                     // counts every change to the block volume: a chunk of it come or gone, a block set
 	water:   Water,
 
@@ -253,6 +254,7 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 			if key.level == 0 do w.volume += 1
 			free(c)
 			delete_key(&w.chunks, key)
+			w.meshes += 1
 		}
 
 		// The queue: what has left the rings leaves it, and what has come into them joins it.
@@ -356,6 +358,7 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 			c.ranges, c.y_base, c.y_lo, c.y_hi = b.ranges, b.y_base, b.y_lo, b.y_hi
 			c.blocks, c.h = b.blocks, b.h
 			c.ready, c.building = true, false
+			w.meshes += 1
 			if b.key.level == 0 {
 				// All its plants, as the generator left them clear of its water. If the simulated water
 				// has risen over any, the next rebuild of its surface takes them out (plants_drowned).

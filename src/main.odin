@@ -228,8 +228,10 @@ main :: proc() {
 	start := p.pos if afoot else a.at
 	intervals: [dynamic]f32   // seconds between frames
 	work: [dynamic]f32        // seconds of our own work per frame: everything but the wait for the display
-	drawn: [dynamic][4]int    // faces, ground plants, creatures' boxes and quads of water drawn each frame
+	Drawn :: struct {faces, plants, boxes, water, layers, casters: int}
+	drawn: [dynamic]Drawn
 	idle_frames, title_from := 0, 0
+	last_eye: [3]f64
 
 	running := true
 	for running {
@@ -324,7 +326,8 @@ main :: proc() {
 			}
 		}
 
-		keys := sdl.GetKeyboardState(nil)
+		key_count: i32
+		keys := sdl.GetKeyboardState(&key_count)
 		down :: proc(keys: [^]bool, s: sdl.Scancode) -> f32 { return 1 if keys[int(s)] else 0 }
 		wish := [3]f32{down(keys, .D) - down(keys, .A), down(keys, .SPACE) - down(keys, .LCTRL), down(keys, .W) - down(keys, .S)}
 		hour = math.mod(hour + (down(keys, .RIGHTBRACKET) - down(keys, .LEFTBRACKET))*f32(dt)*3 + 24, 24)
@@ -434,7 +437,7 @@ main :: proc() {
 		view.mark[0], view.mark[1], _, _ = mark_box(&a)
 		render(&g, w, view, shot)
 		append(&work, f32(f64(sdl.GetPerformanceCounter() - now)/frequency - g.waited))
-		append(&drawn, [4]int{g.quads_drawn, g.plants_drawn, g.boxes_drawn, g.water_drawn})
+		if opt.bench > 0 do append(&drawn, Drawn{g.quads_drawn, g.plants_drawn, g.boxes_drawn, g.water_drawn, g.shadow_layers, g.shadow_quads})
 
 		if seconds - title_at > 0.5 {
 			recent := intervals[title_from:]
@@ -457,6 +460,23 @@ main :: proc() {
 			title_at, title_from = seconds, len(intervals)
 		}
 		free_all(context.temp_allocator)
+
+		// Pause stops the world, never the camera or streaming. Wait only once
+		// everything on screen has caught up, including staggered shadows.
+		if running && clock.paused && opt.bench == 0 && opt.shot == "" && shot == "" &&
+		   idle_frames > 3 && last_eye == eye && settled(w, &g.shadows) {
+			held := false
+			for key in keys[:key_count] do if key { held = true; break }
+			if !held {
+				sleep_from := sdl.GetPerformanceCounter()
+				// A nil event stays queued for PollEvent. Background island
+				// workers don't post SDL events, so check for them until done.
+				if w.islands < len(formed) do _ = sdl.WaitEventTimeout(nil, 250)
+				else do _ = sdl.WaitEvent(nil)
+				last += sdl.GetPerformanceCounter() - sleep_from
+			}
+		}
+		last_eye = eye
 	}
 
 	if opt.bench == 0 && opt.shot == "" && len(intervals) > 1 {
@@ -490,15 +510,22 @@ main :: proc() {
 		report("frame interval", intervals[skip:])
 		report("our work      ", work[skip:])
 		if skip < len(drawn) {
+			layers, faces_cast, reused := 0, 0, 0
+			for counts in drawn[skip:] {
+				layers += counts.layers
+				faces_cast += counts.casters
+				reused += int(counts.layers == 0)
+			}
+			fmt.printfln("sun shadows: %d layer updates, %d frames without updates, %.1f k faces/frame", layers, reused, f32(faces_cast)/f32(len(drawn) - skip)/1000)
 			mid := skip + (len(drawn) - skip)/2
-			slice.sort_by(drawn[skip:], proc(a, b: [4]int) -> bool { return a.x < b.x })
-			faces := drawn[mid].x
-			slice.sort_by(drawn[skip:], proc(a, b: [4]int) -> bool { return a.z < b.z })
-			boxes, most := drawn[mid].z, drawn[len(drawn) - 1].z
-			slice.sort_by(drawn[skip:], proc(a, b: [4]int) -> bool { return a.w < b.w })
-			water := drawn[mid].w
-			slice.sort_by(drawn[skip:], proc(a, b: [4]int) -> bool { return a.y < b.y })
-			fmt.printfln("drawn a frame (median): %d k faces, %d k ground plants, %d k quads of water, %d creatures' boxes (at most %d)", faces/1000, drawn[mid].y/1000, water/1000, boxes, most)
+			slice.sort_by(drawn[skip:], proc(a, b: Drawn) -> bool { return a.faces < b.faces })
+			faces := drawn[mid].faces
+			slice.sort_by(drawn[skip:], proc(a, b: Drawn) -> bool { return a.boxes < b.boxes })
+			boxes, most := drawn[mid].boxes, drawn[len(drawn) - 1].boxes
+			slice.sort_by(drawn[skip:], proc(a, b: Drawn) -> bool { return a.water < b.water })
+			water := drawn[mid].water
+			slice.sort_by(drawn[skip:], proc(a, b: Drawn) -> bool { return a.plants < b.plants })
+			fmt.printfln("drawn a frame (median): %d k faces, %d k ground plants, %d k quads of water, %d creatures' boxes (at most %d)", faces/1000, drawn[mid].plants/1000, water/1000, boxes, most)
 		}
 		fmt.printfln("the world's clock ran %.1f s in %.1f s", clock.seconds, seconds)
 		at := p.pos if afoot else a.at
@@ -513,4 +540,13 @@ main :: proc() {
 		}
 	}
 	world_destroy(w)
+}
+
+// No worker result, edited block, water surface or shadow still waiting
+// for another frame. The caller checks the worker and water backlogs.
+settled :: proc(w: ^World, shadows: ^Shadow_Cache) -> bool {
+	if w.behind || len(w.dirty) != 0 || w.water.mask_stale do return false
+	if shadows.day && shadows.current != {true, true, true, true} do return false
+	for c, i in w.water.chunks do if c != nil && w.water.stale[i] do return false
+	return true
 }

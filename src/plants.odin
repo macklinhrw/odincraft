@@ -130,7 +130,7 @@ plant_quad :: proc(x, y, z: i32, kind: Plant_Kind, wx, wz: i32, light: u16, slop
 	size := math.lerp(row.size[0], row.size[1], f32(h >> 16)/65535)
 	seasonal :: bit_set[Plant_Kind]{.Reed, .Sedge, .Susuki, .Bracken, .Grass, .Knotweed}
 	info := light | u16(kind in seasonal) << 8
-	return {i16(x), i16(y), i16(z), i16(u16(kind) | u16(row.tall) << 8), u16(h), u16(size*100), info, slope, .Air, .Air}
+	return {i16(x), i16(y), i16(z), i16(u16(kind) | u16(row.tall) << 8), u16(h), u16(size*100), info, slope, .Air, {}}
 }
 
 // A flooded passage can lie under an intact forest floor.

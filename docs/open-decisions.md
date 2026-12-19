@@ -6,10 +6,11 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
-**2026-12-19, by the owner** (bring the four worktrees together on `main`)
+**2026-12-19, by the owner** (bring the four worktrees together on `main`, integration choices by Codex)
 
 - Merge seasonal rivers, the Linux runner, flooding and lake shores, lighting and the mountain comparison tools. Keep the range trials separate from playable terrain until the owner chooses a result.
 - Use the seed 7 hashes and generated brook from the flooding work, which changed the coastline and catchments after the Linux baseline was measured. Check the seasonal rise independently and keep the depth stored in lake vertices. The Mac measurements remain open.
+- Keep the 20-byte face. On nearby blocks the word that stores a distant canopy's floor material is free for moss and decay. Give lighting its own bits in the face flags so a mossy stone can also carry shade and a wet highlight.
 
 **2026-12-19, flooding and lake shores continued** (Codex's call, visual judgment open)
 
@@ -45,6 +46,21 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 - The three sections produced multiple prominent peaks on 26 of 27 long islands. Try a fork on `2ee5769` as another way to break up a skyline. Let a share of the main belt diverge towards the back of the arc, leaving room between the arms for a river or an inlet. Keep the uplift budget and timing, with no change to how streams cut.
 - Use the shared Linux Vulkan runner for hidden game shots on `2ee5769`. Lock the flight camera because gravity moves a standing player while chunks load even at pace zero. The [comparison](../tools/ranges/README.md) makes the split worth looking at first. Keep the large late rise as a stress test. It cost four more islands their last sheltered landing. No change to the game has been selected.
 - Check the seed 7 starting inlet separately using the shared Linux ARM64 plate history. Keep its cache, images and figures apart from the native Linux worlds. Matching the island kind does not establish that every height matches the Mac.
+
+**2026-12-19, Codex's call** (first renderer pass, visual judgment open)
+
+- Keep native resolution, 4× MSAA, nearest magnification and the existing frame pacing. Allow all five atlas levels and orient texture footprints with the art. Test thin foliage separately from opaque ground.
+- Reuse a sun map only once drawn for the same view, sunlight, cut and loaded meshes. Keep the moving schedule. Let a settled paused game wait for input. Leave timed benches and picture taking active.
+- Combine the nine filtered shadow taps into four with the same weights. Blend neighbouring maps at their boundaries. Skip the cloud pass from above and sun lookups at night. Stop easing within a micrometre of the intended camera height so the view can settle even over sea level.
+- Try the existing sun maps on water, a warmer low sun with cooler open shade, sheltered forest light, and highlights on exposed leaves and wet stone. Preserve the cut and the single scene pass. Local lights await a source of light in play. Check the result on the Mac before accepting the look or any power saving.
+
+**2026-12-19, by the owner** (renderer work)
+
+- Proceed with the improvements in the [renderer review](rendering.md), keeping generation separate and the Mac comfortable.
+
+**2026-12-19, by the owner** (rendering research)
+
+- Review the engine, lighting and anti-aliasing and investigate recent rendering techniques, including Unreal Engine's. Keep this separate from generation. Smooth play on the owner's Mac matters alongside modest sustained GPU load and fan noise. The [renderer review](rendering.md) proposes experiments. No change of look or refresh rate has been chosen.
 
 **2026-12-19, by the owner** (second natural world pass on `main`)
 
