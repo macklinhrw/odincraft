@@ -35,7 +35,9 @@ build/odincraft --video=out/dawn.mp4 --duration=8 --above=1300,90,-190 --look=86
 
 The default recording is a silent 1920×1080 MP4 with 10-bit HEVC, including on Retina displays. Constant quality lets fast movement through trees use more bits than open sky. Use `--size=1600x900` to change the dimensions. Odd sizes are padded to even dimensions. Existing commands with `--compact` select this same format.
 
-The game waits for the view to load, then streams the frames to FFmpeg without opening a window or saving temporary images. The duration defaults to six seconds. The camera starts still unless you set a forward speed in metres per second or a sweep in degrees. Positive angles turn right. From above, the view orbits its focus. In first person, the camera flies at a fixed altitude and turns about the eye.
+The game waits for the view to load, then streams the frames to FFmpeg without opening a window or saving temporary images. It alternates two buffers so the GPU can draw the next frame while the previous one goes to FFmpeg. If the encoder falls behind, capture waits without dropping frames. HEVC uses x265's `veryfast` preset at CRF 23.
+
+The duration defaults to six seconds. The camera starts still unless you set a forward speed in metres per second or a sweep in degrees. Positive angles turn right. From above, the view orbits its focus. In first person, the camera flies at a fixed altitude and turns about the eye.
 
 Use `--after` for seconds of simulation warm-up at the selected pace before the camera moves. Use `--pace=0` to move through a frozen scene. The game advances at 30 frames per second of video, or 60 at 4×. The time it takes to encode a frame does not affect the clock. Use `--bench` separately for timings.
 

@@ -242,7 +242,7 @@ main :: proc() {
 		dt := f64(now - last)/frequency
 		last = now
 		seconds += dt
-		append(&intervals, f32(dt))
+		if !filming do append(&intervals, f32(dt))
 		dt = min(dt, 0.1)
 		// Let streaming and the shadow maps settle before the first frame.
 		if filming do dt = 1/f64(movie.fps) if movie.started else 0
@@ -428,6 +428,20 @@ main :: proc() {
 			}
 		}
 		if opt.bench > 0 && seconds > opt.bench do running = false
+		// A movie holds the clock still during loading. Let workers fill the view
+		// before drawing it, then give the shadow maps their usual settling frames.
+		if filming && !movie.started {
+			if idle_frames > 3 && settled(w, &g.shadows) {
+				movie.started = true
+			} else if seconds > 120 {
+				fmt.eprintln("video timed out waiting for the world to load")
+				break
+			} else if backlog > 0 {
+				free_all(context.temp_allocator)
+				sdl.Delay(1)
+				continue
+			}
+		}
 
 		// The creatures' clock runs from the day and hour; a picture is taken `after` seconds into it, so two
 		// runs show the same animals, and two pictures with different `after` show them moved on.
@@ -443,24 +457,15 @@ main :: proc() {
 			fov = fov, focus = eye if afoot else a.at, above = !afoot, level = NO_CUT if afoot else above_level(&a), bare = !afoot && a.bare, has_mark = !afoot && a.marked,
 		}
 		view.mark[0], view.mark[1], _, _ = mark_box(&a)
-		output: ^Movie
-		if filming {
-			if !movie.started && idle_frames > 3 && settled(w, &g.shadows) do movie.started = true
-			if !movie.started && seconds > 120 {
-				fmt.eprintln("video timed out waiting for the world to load")
-				break
-			}
-			if movie.started && movie.frame >= 0 do output = &movie
-		}
-		render(&g, w, view, shot, output)
+		render(&g, w, view, shot, &movie if filming else nil)
 		if filming && movie.started {
 			movie.frame += 1
 			if movie.frame >= movie.count do running = false
 		}
-		append(&work, f32(f64(sdl.GetPerformanceCounter() - now)/frequency - g.waited))
+		if !filming do append(&work, f32(f64(sdl.GetPerformanceCounter() - now)/frequency - g.waited))
 		if opt.bench > 0 do append(&drawn, Drawn{g.quads_drawn, g.plants_drawn, g.boxes_drawn, g.water_drawn, g.shadow_layers, g.shadow_quads})
 
-		if seconds - title_at > 0.5 {
+		if !filming && seconds - title_at > 0.5 {
 			recent := intervals[title_from:]
 			at := p.pos if afoot else a.at
 			island := island_near(at.x, at.z)

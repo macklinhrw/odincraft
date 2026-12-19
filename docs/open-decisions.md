@@ -6,6 +6,10 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
+**2026-12-19, by the owner** (faster capture, implementation by Codex)
+
+- Keep the 1080p 10-bit HEVC format and the simulation step. Use x265's `veryfast` preset at CRF 23. It kept leaf detail and file size close to the forest reference. Skip drawing while chunks are loading, then let the shadows settle before recording. Let the GPU draw the next picture while the previous one goes to FFmpeg. Keep only two readback buffers, wait for each in order and send the last frame before closing the pipe. Hidden video runs need no display refresh delay.
+
 **2026-12-19, by the owner** (default video format)
 
 - Record 1920×1080 10-bit HEVC in MP4 by default with the same constant quality as the compact forest flight. Keep `--compact` working for existing commands. Use `--h264` for the previous default and `--lossless` for exact RGB comparisons. Still pictures and normal play keep their own sizes.
