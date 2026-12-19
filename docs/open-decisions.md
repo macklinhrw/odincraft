@@ -6,6 +6,12 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
+**2026-12-19, flooding and lake shores** (the owner's picture, engineering choices by Codex, still for the owner to judge)
+
+- The straight shore seen from 2097, 183, 1033 on seed 7 is the head of a sea inlet. Let the stream's silt spread by the distance it travels through sheltered water. A diagonal costs its length. The bay floor and the amount carried set where the deposit's sloping front ends.
+- For a slide lake, flood to the actual sill without the slight slope used to route streams. Only touching hollows share a level. The same silt budget fills the bottom and builds a shoal at the strongest inlet. The 80 m front in the bay and 1 in 20 shoal in the lake are first guesses.
+- **Checkpoint.** Reproduce the picture with `--pos=2097,183,1033 --look=22,-57 --fly --hour=9.5`. Check the surviving tidal flat at `--over=180,730 --span=850 --tilt=75` and the lake at `--over=-2000,-2000 --span=530 --tilt=75`. The inlet lost its straight edge, but the island has less reed marsh and a pale line still crosses its bed. Next, resolve the overlapping margins of separate ponds in `lake_near` and `lakes_draw`, replace the square raised bank, and remove the distant lakebed clamp in `ground` together with the constant depth in `vs_river`. The running water simulation is unchanged. Run the three benches after the drawing changes.
+
 **2026-11-17, by the owner** (the play track moved onto its own branch)
 
 - **`main` holds the world's making and the view from above, and play is on the branch `play`.** The owner asked that all the interface and play work be put on a branch, and that `main` end at the view from above and the islands' improvements. `main` now ends at 4649d5b (P1, the view from above, with the cut, the cursor and the clock), after steps 25 and 27 and the interface's design notes. Everything merged after it is on `play`, at f6a7f5e: P2 to P4, I-1 and I-2, E-1, the goods, winter's food, a first year played through, and also step 21's three parts (land larger than a region formed as land, kept, drawn from afar and reached from inside the game), which were built on top of the play work and touch it. Nothing was lost: `play` holds every commit `main` had. Neither is pushed.
