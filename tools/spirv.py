@@ -34,6 +34,8 @@ def translate(s):
              .replace("any(local > size + 0.001)", "any(greaterThan(local, size + 0.001))")
              .replace("all(abs(away) < 16)", "all(lessThan(abs(away), ivec2(16)))")
              .replace("simulated.read(uvec2(chunk & 31))", "texelFetch(simulated, chunk & 31, 0)")
+             .replace("all(abs(taway) < 8)", "all(lessThan(abs(taway), ivec2(8)))")
+             .replace("simulated.read(uvec2(tile & 15))", "texelFetch(simulated, tile & 15, 0)")
              .replace("discard_fragment()", "discard")
              .replace(" / 255.0, 2.2)", " / 255.0, vec3(2.2))"))
 

@@ -26,6 +26,7 @@ import "core:strings"
 //   why             with cursor: print what the block under the pointer is and why its ground is so
 //   pace=N          how fast the world's clock runs: 0 paused, or 1, 2 or 4 times (default 1)
 //   first           first person, at the start
+//   mainland        start on a scenic river valley / coastal spot on the continent mainland
 //   pos=x,y,z  above=x,height,z (over the ground)  look=yaw,pitch (degrees)  hour=0..24  fly  size=WxH
 //   day=N           day of the year, 0 on 1 January (default: the first fair day from 80, the March
 //                   equinox, on): sets the sun's path
@@ -120,6 +121,7 @@ Options :: struct {
 	has_cut:       bool,
 	cut_ground:    bool,
 	bare, first:   bool,
+	mainland:      bool,
 	cursor:        [4]f64,
 	has_cursor:    bool,
 	cursor_box:    bool,
@@ -200,6 +202,7 @@ options :: proc(args: []string) -> Options {
 			}
 		case "bare":  o.bare = true
 		case "first": o.first = true
+		case "mainland": o.mainland = true; ok = value == ""
 		case "pace":
 			ok = numbers(value, ",", v[:1]) && (v.x == 0 || v.x == 1 || v.x == 2 || v.x == 4)
 			o.pace = int(v.x)

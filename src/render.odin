@@ -11,6 +11,7 @@ import "core:math/linalg"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import "core:sync"
 import sdl "vendor:sdl3"
 
 // Drawing. A frame is: four sun shadow maps, the cloud layer at half size, then terrain, sky (where no terrain is) and water
@@ -174,7 +175,9 @@ Frame :: struct {
 		if key.level != 0 || !c.ready || len(c.blocks) == 0 do continue
 		ly := level - 1 - c.y_base   // the layer under the level
 		if ly >= c.h do continue      // the level passes over everything here
-		sea := !bind_at(f64(key.x*CHUNK + CHUNK/2), f64(key.z*CHUNK + CHUNK/2))
+		hold := region_acquire_at(f64(key.x*CHUNK + CHUNK/2), f64(key.z*CHUNK + CHUNK/2))
+		if hold.formed != nil && hold.formed != here do bind(hold.formed)
+		sea := hold.formed == nil
 		first := len(quads)
 		for z in 0..<i32(CHUNK) {
 			run := -1   // the face before this one in the row
@@ -198,6 +201,7 @@ Frame :: struct {
 			}
 		}
 		if len(quads) > first do append(&g.cap_list, Cap{key, u32(first), u32(len(quads) - first)})
+		region_release(hold)
 	}
 	if len(quads) == 0 do return
 	if len(quads) > g.caps_room {
@@ -526,6 +530,40 @@ islands_upload :: proc(g: ^Gpu, flood: f32) {
 			g.continent_lifted = sdl.CreateGPUTexture(g.dev, {type = .D2, format = .R16_FLOAT, usage = {.SAMPLER}, width = u32(lifted_n), height = u32(lifted_n), layer_count_or_depth = 1, num_levels = 1})
 			upload(g, raw_data(lifted_data), len(lifted_data)*2, g.continent_lifted, u32(lifted_n))
 		}
+	}
+	// Reap retired continental tiles (once readers == 0) and upload newly-Ready tile ribbons/falls
+	// strictly on the main render thread.
+	if continent_world.ready {
+		reaped := false
+		uploaded := 0
+		for i in 0..<TILE_POOL_SIZE {
+			slot := &tile_pool.slots[i]
+			st := sync.atomic_load_explicit(&slot.state, .Acquire)
+			if st == .Retiring && sync.atomic_load_explicit(&slot.readers, .Acquire) == 0 {
+				if slot.formed.ribbon != nil do sdl.ReleaseGPUBuffer(g.dev, slot.formed.ribbon)
+				if slot.formed.falls != nil do sdl.ReleaseGPUBuffer(g.dev, slot.formed.falls)
+				if slot.formed.lifted != nil do sdl.ReleaseGPUTexture(g.dev, slot.formed.lifted)
+				tile_free(&slot.formed)
+				sync.lock(&tile_pool.mu)
+				delete_key(&tile_pool.by_key, slot.key)
+				slot.gpu_ready = false
+				slot.gpu_free = false
+				sync.atomic_store_explicit(&slot.state, .Free, .Release)
+				sync.unlock(&tile_pool.mu)
+				reaped = true
+			} else if st == .Ready && !slot.gpu_ready && uploaded < 1 {
+				r := &slot.formed.rivers
+				ribbon := river_surface(r, flood)
+				slot.formed.ribbon, slot.formed.ribbon_count = upload(g, raw_data(ribbon), len(ribbon)*size_of([4]f32)), u32(len(ribbon))
+				slot.formed.falls, slot.formed.falls_count = upload(g, raw_data(r.falls), len(r.falls)*size_of(Water_Quad)), u32(len(r.falls))
+				sync.lock(&tile_pool.mu)
+				slot.gpu_ready = true
+				tile_pool.mask_dirty = true
+				sync.unlock(&tile_pool.mu)
+				uploaded += 1
+			}
+		}
+		if reaped do sync.cond_signal(&tile_pool.wake)
 	}
 }
 
@@ -990,11 +1028,40 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 		}
 	}
 
+	// Ready 16 m continental tile ribbons & falls (main-thread synchronized by islands_upload above).
+	if continent_world.ready {
+		for &slot in tile_pool.slots {
+			if sync.atomic_load_explicit(&slot.state, .Acquire) != .Ready || !slot.gpu_ready do continue
+			tf := &slot.formed
+			if tf.ribbon == nil && tf.falls == nil do continue
+			dx := f64(tf.region.origin.x) - v.eye.x
+			dz := f64(tf.region.origin.y) - v.eye.z
+			if abs(dx) > 32_000 || abs(dz) > 32_000 do continue
+			from_eye := [4]f32{f32(dx), f32(-v.eye.y), f32(dz), 0}
+			if tf.ribbon != nil && tf.ribbon_count > 0 {
+				sdl.BindGPUGraphicsPipeline(pass, g.river)
+				sdl.BindGPUFragmentSamplers(pass, 0, &water_bindings[0], 4)
+				sdl.PushGPUVertexUniformData(cmd, 1, &from_eye, size_of(from_eye))
+				binding := sdl.GPUBufferBinding{buffer = tf.ribbon}
+				sdl.BindGPUVertexBuffers(pass, 0, &binding, 1)
+				sdl.DrawGPUPrimitives(pass, tf.ribbon_count, 1, 0, 0)
+			}
+			if tf.falls != nil && tf.falls_count > 0 {
+				sdl.BindGPUGraphicsPipeline(pass, g.pool)
+				sdl.BindGPUFragmentSamplers(pass, 0, &water_bindings[0], 4)
+				sdl.PushGPUVertexUniformData(cmd, 1, &from_eye, size_of(from_eye))
+				binding := sdl.GPUBufferBinding{buffer = tf.falls}
+				sdl.BindGPUVertexBuffers(pass, 0, &binding, 1)
+				sdl.DrawGPUPrimitives(pass, 4, tf.falls_count, 0, 0)
+			}
+		}
+	}
+
 	if g.continent_ribbon != nil && g.continent_ribbon_count > 0 {
 		sdl.BindGPUGraphicsPipeline(pass, g.river)
 		sdl.BindGPUFragmentSamplers(pass, 0, &water_bindings[0], 4)
 		centre := continent_centre_world()
-		from_eye := [4]f32{f32(centre.x - v.eye.x), f32(-v.eye.y), f32(centre.y - v.eye.z), 0}
+		from_eye := [4]f32{f32(centre.x - v.eye.x), f32(-v.eye.y), f32(centre.y - v.eye.z), 1}
 		sdl.PushGPUVertexUniformData(cmd, 1, &from_eye, size_of(from_eye))
 		binding := sdl.GPUBufferBinding{buffer = g.continent_ribbon}
 		sdl.BindGPUVertexBuffers(pass, 0, &binding, 1)

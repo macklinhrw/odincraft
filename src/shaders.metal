@@ -703,7 +703,7 @@ vertex WaterV vs_river(RiverIn in [[stage_in]], constant Frame &f [[buffer(0)]],
     bool lake = in.p.w >= 2.0;   // a lake carries 2 + depth in place of the channel coordinate
     o.river = float2(lake ? 0.0 : in.p.w, smoothstep(0.0, 1.2, in.p.y - f.cam.w));   // near sea level a river takes on the sea's look
     o.flow = float2(0.0);
-    o.kind = float3(lake ? -1.0 : 0.0, 0.0, lake ? in.p.w - 2.0 : 1.5);
+    o.kind = float3((lake ? -1.0 : 0.0) - (d.origin.w > 0.5 ? 2.0 : 0.0), 0.0, lake ? in.p.w - 2.0 : 1.5);
     o.roof = 0.0;
     o.position = drawn(o.rel, f);
     o.clip = f.cut.x - o.rel.y + 0.002;
@@ -763,6 +763,12 @@ fragment float4 fs_water(WaterV in [[stage_in]], constant Frame &f [[buffer(0)]]
         int2 chunk = int2(floor((w + edge) / 32.0));
         int2 away = chunk - int2(floor((f.cam.xz + f.focus.xz) / 32.0));
         if (all(abs(away) < 16) && simulated.read(uint2(chunk & 31)).r > 0.5) discard_fragment();
+        // Coarse continental macro water yields cleanly to Ready 16 m continental tile ribbons.
+        if (in.kind.x < -1.5) {
+            int2 tile = int2(floor(w / 4096.0));
+            int2 taway = tile - int2(floor((f.cam.xz + f.focus.xz) / 4096.0));
+            if (all(abs(taway) < 8) && (uint(simulated.read(uint2(tile & 15)).r * 255.0 + 0.5) & 1u) != 0u) discard_fragment();
+        }
     }
 
     // Water receives the banks' shadows, but the sky it reflects stays

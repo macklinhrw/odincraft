@@ -480,7 +480,7 @@ tile_compute_inflows :: proc(g: ^Grid) {
 	for mj in mj0..=mj1 do for mi in mi0..=mi1 {
 		mc := mj*w.n + mi
 		mr := int(w.next[mc])
-		if mr < 0 || w.area[mc] < 0.25 || w.h[mc] <= 0 do continue
+		if mr < 0 || w.area[mc] < 0.25 || (w.h[mc] <= 0 && w.lake[mc] <= NO_LAKE*0.5) do continue
 		p_out := world_of(macro_km(mi, mj, w.n))
 		if in_grid(p_out, x0, z0, x1, z1) do continue
 		p_in := world_of(macro_km(mr%w.n, mr/w.n, w.n))
@@ -871,11 +871,10 @@ tile_climate_init :: proc() {
 
 // ---- Main Tile Forming & Lifecycle API ------------------------------------------------------
 
-// Form walkable 16 m continental tile `(tx, tz)` into `out`, conditioned on the Macro continent
-// and earlier-color neighbour bands `bands` (indexed in OFFSETS order 0..7; pass nil for higher-color
-// or ocean neighbours). If `out_band != nil`, writes this tile's reusable 3-level perimeter band.
-tile_form :: proc(tx, tz: i32, bands: [8]^Tile_Band, out: ^Formed, out_band: ^Tile_Band) {
-	started := time.now()
+// Shared 64 -> 32 -> 16 m bounded equilibrium forming phases used by both `tile_form` and
+// `tile_form_band`, guaranteeing bit-identical perimeter `Tile_Band` captures.
+@(private="file")
+tile_form_phases :: proc(tx, tz: i32, bands: [8]^Tile_Band, out: ^Formed, out_band: ^Tile_Band) -> ^Grid {
 	assert(continent_world.ready, "continent_form() must complete before tile_form()")
 	out^ = {}
 	origin := [2]i32{tx*TILE_CORE + TILE_CORE/2, tz*TILE_CORE + TILE_CORE/2}
@@ -885,7 +884,7 @@ tile_form :: proc(tx, tz: i32, bands: [8]^Tile_Band, out: ^Formed, out_band: ^Ti
 		size   = f64(TILE_KEPT),
 		seed   = world_seed,
 	}
-	bound(out)
+	bind(out)
 
 	region.kind = "continent"
 	region.on_continent = true
@@ -958,6 +957,31 @@ tile_form :: proc(tx, tz: i32, bands: [8]^Tile_Band, out: ^Formed, out_band: ^Ti
 		}
 	}
 	if out_band != nil do out_band.ready = true
+	g.holding = nil
+	return g
+}
+
+// Form only the reusable 3-level perimeter `Tile_Band` for an earlier-wave dependency tile that
+// lies outside the active playable ring (skipping rivers, flora, hollows, trails, and creatures).
+tile_form_band :: proc(tx, tz: i32, bands: [8]^Tile_Band, out_band: ^Tile_Band) {
+	prev := here
+	defer bind(prev)
+	tmp := new(Formed)
+	defer { tile_free(tmp); free(tmp) }
+	g := tile_form_phases(tx, tz, bands, tmp, out_band)
+	delete(g.open); delete(g.reached)
+	g.open, g.reached = nil, nil
+	grid_free(g)
+}
+
+// Form walkable 16 m continental tile `(tx, tz)` into `out`, conditioned on the Macro continent
+// and earlier-color neighbour bands `bands` (indexed in OFFSETS order 0..7; pass nil for higher-color
+// or ocean neighbours). If `out_band != nil`, writes this tile's reusable 3-level perimeter band.
+tile_form :: proc(tx, tz: i32, bands: [8]^Tile_Band, out: ^Formed, out_band: ^Tile_Band) {
+	started := time.now()
+	prev := here
+	defer bind(prev)
+	g := tile_form_phases(tx, tz, bands, out, out_band)
 
 	// Final routing & full-halo (384²) hydrology, climate, weathering, soil, and wide river belt carving.
 	route(g)
@@ -965,7 +989,6 @@ tile_form :: proc(tx, tz: i32, bands: [8]^Tile_Band, out: ^Formed, out_band: ^Ti
 	route(g)
 	delete(g.open); delete(g.reached)
 	g.open, g.reached = nil, nil
-	g.holding = nil
 
 	land.n, land.at, land.grid, land.z[0] = g.n, g.at, g, g.z
 	land.slid, land.lake = make([]f32, g.n*g.n), make([]u8, g.n*g.n)
@@ -1090,6 +1113,56 @@ tile_band_free :: proc(b: ^Tile_Band) {
 		}
 	}
 	b^ = {}
+}
+
+// Pick a scenic coastal / river-valley mainland start spot deterministically from `continent_world`,
+// preferring a broad continental river valley with nearby hills/mountains and a short walk to the coast.
+mainland_start_spot :: proc() -> (wx, wz: f64, yaw: f32, ok: bool) {
+	w := &continent_world
+	if !w.ready do return
+	n := w.n
+	best_score := f32(-1e9)
+	for j := 160; j < n - 160; j += 2 {
+		for i := 160; i < n - 160; i += 2 {
+			c := j*n + i
+			h := w.h[c]
+			if h < 12 || h > 220 || w.flow[c] < 10 || w.lake[c] > NO_LAKE*0.5 do continue
+			if w.inland[c] < 0.8 || w.inland[c] > 28 do continue
+			wp := world_of(macro_km(i, j, n))
+			// Never pick inside an offshore island's apron.
+			near_isl := false
+			for &f in formed do if off_island(&f, wp.x, wp.y) < 4000 { near_isl = true; break }
+			if near_isl do continue
+			// Measure nearby relief within 6 km so the valley has dramatic mountains/hills behind it.
+			hi_near := h
+			for dy := -12; dy <= 12; dy += 4 do for dx := -12; dx <= 12; dx += 4 {
+				hi_near = max(hi_near, w.h[(j + dy)*n + (i + dx)])
+			}
+			relief := clamp(hi_near - h, 0, 900)
+			coast_bonus := f32(180) * smoothstep(28, 3, w.inland[c])
+			score := 35*math.sqrt(w.flow[c]) + 0.45*relief + coast_bonus
+			if score > best_score {
+				best_score = score
+				wx, wz, ok = wp.x, wp.y, true
+				if r := w.next[c]; r >= 0 {
+					rx, rz := int(r)%n - i, int(r)/n - j
+					yaw = f32(math.atan2(f64(rx), f64(-rz)))
+				}
+			}
+		}
+	}
+	// Fallback: any dry continental land cell clear of offshore islands.
+	if !ok {
+		for j := 120; j < n - 120; j += 8 do for i := 120; i < n - 120; i += 8 {
+			c := j*n + i
+			if w.h[c] <= 10 || w.h[c] > 400 || w.lake[c] > NO_LAKE*0.5 do continue
+			wp := world_of(macro_km(i, j, n))
+			near_isl := false
+			for &f in formed do if off_island(&f, wp.x, wp.y) < 4000 { near_isl = true; break }
+			if !near_isl do return wp.x, wp.y, 0, true
+		}
+	}
+	return
 }
 
 // ---- Visual Diagnostic: Stitched 2×2 16 m Mainland Tile Map ---------------------------------
