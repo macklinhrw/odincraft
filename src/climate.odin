@@ -283,7 +283,9 @@ Climate_Point :: struct {
 
 // Stretched climate latitude at known-world km coordinates (e, s).
 climate_latitude_km :: proc(e, s: f32) -> (climate, truly: f32) {
-	truly = math.to_degrees(math.asin(linalg.normalize(known.centre + (e*known.east - s*known.north)/PLANET).z))
+	if !(e == e && s == s) do return world_frame.latitude, world_frame.latitude
+	z := clamp(linalg.normalize(known.centre + (e*known.east - s*known.north)/PLANET).z, -1, 1)
+	truly = math.to_degrees(math.asin(z))
 	return world_frame.latitude + (truly - world_frame.latitude)*CLIMATE_DEGREES/math.to_degrees(f32(1000/PLANET)), truly
 }
 

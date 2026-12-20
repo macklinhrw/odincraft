@@ -21,11 +21,13 @@ import "core:time"
 // a fast thread-safe read-only query surface (`continent_ground`, `continent_height_at`) for distant
 // 3D terrain rendering (Milestone 2) and on-demand 16 m local tile forming (Milestone 3).
 
-CONTINENT_N    :: 2048                                         // cells along a side (power-of-2, exact 32x LAND_CELL)
-CONTINENT_CELL :: f32(512)                                     // metres per cell (exact LOD level 9 cell size)
-CONTINENT_SIDE :: f64(CONTINENT_N)*f64(CONTINENT_CELL)         // 1,048,576 m (1,048.576 km, covering 1,000 km Known + margin)
-NO_LAKE        :: f32(-1e6)
-MACRO_OUT      :: i32(-3)                                      // river exiting the 1,000 km known world's continental edge
+CONTINENT_N      :: 2048                                       // cells along a side (power-of-2, exact 32x LAND_CELL)
+CONTINENT_CELL   :: f32(512)                                   // metres per cell (exact LOD level 9 cell size)
+CONTINENT_SIDE   :: f64(CONTINENT_N)*f64(CONTINENT_CELL)       // 1,048,576 m (1,048.576 km, covering 1,000 km Known + margin)
+CONTINENT_BLOCK  :: 16                                         // cells per coarse acceleration block (8,192 m)
+CONTINENT_BLOCKS :: CONTINENT_N/CONTINENT_BLOCK                // 128 x 128 coarse block-max grid (64 KB)
+NO_LAKE          :: f32(-1e6)
+MACRO_OUT        :: i32(-3)                                    // river exiting the 1,000 km known world's continental edge
 
 Continent_Lake :: struct {
 	id:        i32,
@@ -86,9 +88,10 @@ Continent_World :: struct {
 	next:       []i32,           // receiver cell index (-1 ocean, -2 endorheic sink, MACRO_OUT world edge)
 	biome:      []Biome_Kind,
 	province:   []Province_Kind,
-	// Extracted summary catalogues.
-	lakes:      [dynamic]Continent_Lake,
-	rivers:     [dynamic]Continent_River,
+	// Extracted summary catalogues and 128 x 128 coarse block-max acceleration grid (64 KB).
+	lakes:       [dynamic]Continent_Lake,
+	rivers:      [dynamic]Continent_River,
+	block_max_h: [CONTINENT_BLOCKS*CONTINENT_BLOCKS]f32,
 }
 continent_world: Continent_World
 
@@ -233,7 +236,8 @@ macro_strike_sample :: #force_inline proc(g: ^Macro_Grid, x, y: int) -> [2]f32 {
 // Deterministic row-then-column prefix sums.
 box_blur :: proc(src, tmp: []f32, n, radius, passes: int) {
 	if radius <= 0 do return
-	buf := make([]f64, n + 1, context.temp_allocator)
+	buf := make([]f64, n + 1)
+	defer delete(buf)
 	for _ in 0..<passes {
 		// Horizontal pass: src -> tmp
 		for y in 0..<n {
@@ -467,7 +471,8 @@ macro_init_stage0 :: proc(g: ^Macro_Grid) {
 macro_mark_ocean :: proc(g: ^Macro_Grid) {
 	n := g.n
 	slice.fill(g.ocean, false)
-	q := make([dynamic]i32, 0, n*4, context.temp_allocator)
+	q := make([dynamic]i32, 0, n*4)
+	defer delete(q)
 	for x in 0..<n {
 		for c in ([2]int{x, (n - 1)*n + x}) do if g.z[c] <= 0 && !g.ocean[c] { g.ocean[c] = true; append(&q, i32(c)) }
 	}
@@ -619,7 +624,8 @@ macro_rebound :: proc(g: ^Macro_Grid) {
 	crew_run(g.n, proc(id, lo, hi: int) {
 		g, r := reb.g, reb.r
 		n := g.n
-		pref := make([]f64, n + 1, context.temp_allocator)
+		pref := make([]f64, n + 1)
+		defer delete(pref)
 		#no_bounds_check for y in lo..<hi {
 			row := y*n
 			pref[0] = 0
@@ -634,7 +640,8 @@ macro_rebound :: proc(g: ^Macro_Grid) {
 	crew_run(g.n, proc(id, lo, hi: int) {
 		g, r := reb.g, reb.r
 		n := g.n
-		pref := make([]f64, n + 1, context.temp_allocator)
+		pref := make([]f64, n + 1)
+		defer delete(pref)
 		#no_bounds_check for x in lo..<hi {
 			pref[0] = 0
 			for y in 0..<n do pref[y + 1] = pref[y] + f64(g.scratch[y*n + x])
@@ -774,14 +781,16 @@ macro_mark_lakes :: proc(g: ^Macro_Grid, min_depth: f32, min_km2: f32) {
 	n := g.n
 	N := n*n
 	slice.fill(g.lake_mask, false)
-	hollow := make([]bool, N, context.temp_allocator)
+	hollow := make([]bool, N)
+	defer delete(hollow)
 	for ci in g.order {
 		c := int(ci)
 		if g.fill[c] - g.z[c] > 3.0 do hollow[c] = true
 	}
-	visited := make([]bool, N, context.temp_allocator)
-	comp := make([dynamic]i32, 0, 1024, context.temp_allocator)
-	stack := make([dynamic]i32, 0, 1024, context.temp_allocator)
+	visited := make([]bool, N)
+	comp := make([dynamic]i32, 0, 1024)
+	stack := make([dynamic]i32, 0, 1024)
+	defer { delete(visited); delete(comp); delete(stack) }
 	cell_km2 := (g.d*g.d)/1e6
 	for ci in g.order {
 		start := int(ci)
@@ -1036,14 +1045,16 @@ macro_finalize_hydrology_and_biomes :: proc(w: ^Continent_World, g: ^Macro_Grid)
 
 	// Extract connected depressions where fill > h + 1.5 m and check lake viability.
 	clear(&w.lakes)
-	hollow := make([]bool, N, context.temp_allocator)
+	hollow := make([]bool, N)
+	defer delete(hollow)
 	for ci in g.order {
 		c := int(ci)
 		if w.fill[c] - w.h[c] > 1.5 do hollow[c] = true
 	}
-	visited := make([]bool, N, context.temp_allocator)
-	comp := make([dynamic]i32, 0, 2048, context.temp_allocator)
-	stack := make([dynamic]i32, 0, 2048, context.temp_allocator)
+	visited := make([]bool, N)
+	comp := make([dynamic]i32, 0, 2048)
+	stack := make([dynamic]i32, 0, 2048)
+	defer { delete(visited); delete(comp); delete(stack) }
 	for ci in g.order {
 		start := int(ci)
 		if !hollow[start] || visited[start] do continue
@@ -1210,8 +1221,9 @@ macro_finalize_hydrology_and_biomes :: proc(w: ^Continent_World, g: ^Macro_Grid)
 
 	// Extract major continental river systems (length, mouth, headwaters, catchment area, discharge).
 	clear(&w.rivers)
-	longest := make([]f32, N, context.temp_allocator)
-	head := make([]i32, N, context.temp_allocator)
+	longest := make([]f32, N)
+	head := make([]i32, N)
+	defer { delete(longest); delete(head) }
 	for c in 0..<N do head[c] = i32(c)
 	#reverse for ci in g.order {
 		c := int(ci)
@@ -1320,10 +1332,30 @@ continent_load :: proc(path: string) -> bool {
 	read_slice(w.lakes[:], data, &at)
 	resize_dynamic_array(&w.rivers, int(hdr.rivers))
 	read_slice(w.rivers[:], data, &at)
+	continent_build_blocks(w)
 	w.seed = hdr.seed
 	w.ready = true
 	w.from_cache = true
 	return true
+}
+
+// Build the 128 x 128 coarse block-max surface elevation grid (<1 ms) for O(1) AABB land rejection.
+continent_build_blocks :: proc(w: ^Continent_World) #no_bounds_check {
+	n := w.n
+	for by in 0..<CONTINENT_BLOCKS do for bx in 0..<CONTINENT_BLOCKS {
+		hi := f32(-1e9)
+		y0, x0 := by*CONTINENT_BLOCK, bx*CONTINENT_BLOCK
+		for y in y0..<y0 + CONTINENT_BLOCK {
+			row := y*n
+			for x in x0..<x0 + CONTINENT_BLOCK {
+				c := row + x
+				top := w.h[c]
+				if w.lake[c] > top do top = w.lake[c]
+				if top > hi do hi = top
+			}
+		}
+		w.block_max_h[by*CONTINENT_BLOCKS + bx] = hi
+	}
 }
 
 continent_alloc :: proc(n: int, cell: f32) {
@@ -1398,6 +1430,7 @@ continent_form :: proc() {
 
 	macro_finalize_hydrology_and_biomes(w, g)
 	macro_grid_free(g)
+	continent_build_blocks(w)
 
 	w.ready = true
 	w.from_cache = false
@@ -1446,12 +1479,45 @@ continent_bilerp :: #force_inline proc(v: []f32, e, s: f32) -> f32 {
 	return math.lerp(math.lerp(v[k], v[k + 1], fx), math.lerp(v[k + n], v[k + n + 1], fx), fy)
 }
 
+// Fast O(1) read-only upper bound on terrain/lake elevation inside game-metre AABB (x0, z0)..(x1, z1).
+// Used by Milestone 2 (`open_sea` / `afar.odin`) to reject open-ocean chunks without scanning 2048².
+continent_max_h :: proc(x0, z0, x1, z1: f64) -> f32 {
+	w := &continent_world
+	if !w.ready || !(x0 == x0 && z0 == z0 && x1 == x1 && z1 == z1) do return -4500
+	a, b := known_point(x0, z0), known_point(x1, z1)
+	if !(a.x == a.x && a.y == a.y && b.x == b.x && b.y == b.y) do return -4500
+	half_km := f32(CONTINENT_SIDE/2000.0)
+	pad_km := f32(CONTINENT_CELL/1000.0)
+	e_lo, e_hi := min(a.x, b.x) - pad_km, max(a.x, b.x) + pad_km
+	s_lo, s_hi := min(a.y, b.y) - pad_km, max(a.y, b.y) + pad_km
+	if e_hi < -half_km || e_lo > half_km || s_hi < -half_km || s_lo > half_km do return -4500
+	block_km := f32(CONTINENT_SIDE/1000.0)/f32(CONTINENT_BLOCKS)
+	bx0 := clamp(int(math.floor((e_lo + half_km)/block_km)), 0, CONTINENT_BLOCKS - 1)
+	bx1 := clamp(int(math.floor((e_hi + half_km)/block_km)), 0, CONTINENT_BLOCKS - 1)
+	by0 := clamp(int(math.floor((s_lo + half_km)/block_km)), 0, CONTINENT_BLOCKS - 1)
+	by1 := clamp(int(math.floor((s_hi + half_km)/block_km)), 0, CONTINENT_BLOCKS - 1)
+	hi := f32(-1e9)
+	#no_bounds_check for by in by0..=by1 {
+		row := by*CONTINENT_BLOCKS
+		for bx in bx0..=bx1 {
+			if v := w.block_max_h[row + bx]; v > hi do hi = v
+		}
+	}
+	return hi
+}
+
+// Fast O(1) read-only check whether game-metre AABB (x0, z0)..(x1, z1) can contain land or lakes
+// (above `-margin` metres). Thread-safe once continent_form() completes.
+continent_has_land :: proc(x0, z0, x1, z1: f64, margin: f32 = 0) -> bool {
+	return continent_max_h(x0, z0, x1, z1) > -margin
+}
+
 // Fast smooth elevation query at game world metres (wx, wz). Thread-safe once continent_form() completes.
 continent_height_at :: proc(wx, wz: f64) -> f32 {
 	if !continent_world.ready do return SEA_BED
 	at := known_point(wx, wz)
 	half_km := f32(CONTINENT_SIDE/2000.0)
-	if abs(at.x) >= half_km || abs(at.y) >= half_km do return -4000
+	if !(abs(at.x) < half_km && abs(at.y) < half_km) do return -4000
 	return continent_cubic(continent_world.h, at.x, at.y)
 }
 
@@ -1459,7 +1525,7 @@ continent_height_at :: proc(wx, wz: f64) -> f32 {
 continent_ground_km :: proc(e, s: f32) -> (out: Continent_Sample) {
 	w := &continent_world
 	half_km := f32(CONTINENT_SIDE/2000.0)
-	if !w.ready || abs(e) >= half_km || abs(s) >= half_km {
+	if !w.ready || !(abs(e) < half_km && abs(s) < half_km) {
 		lat, _ := climate_latitude_km(e, s)
 		return {h = -4500, lake_level = NO_LAKE, rain = sea_rain(lat), temp = sea_mean(lat), swing = sea_swing(lat, 500), inland = -500, biome = .Ocean, province = .Ocean_Floor}
 	}
@@ -1503,10 +1569,11 @@ continent_info :: proc() {
 
 	land_cells := 0
 	top_c, top_h := 0, f32(-1e9)
-	elevs := make([dynamic]f32, 0, N/2, context.temp_allocator)
-	rains_all := make([dynamic]f32, 0, N/2, context.temp_allocator)
-	windward := make([dynamic]f32, 0, N/8, context.temp_allocator)
-	leeward := make([dynamic]f32, 0, N/8, context.temp_allocator)
+	elevs := make([dynamic]f32, 0, N/2)
+	rains_all := make([dynamic]f32, 0, N/2)
+	windward := make([dynamic]f32, 0, N/8)
+	leeward := make([dynamic]f32, 0, N/8)
+	defer { delete(elevs); delete(rains_all); delete(windward); delete(leeward) }
 	biomes: [Biome_Kind]int
 	provs: [Province_Kind]int
 	t_min, t_max := f32(1e9), f32(-1e9)

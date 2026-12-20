@@ -2,6 +2,7 @@ package main
 
 import "core:fmt"
 import "core:math"
+import "core:sync"
 
 // The rock under the island: one function of a point, fixed in the finished world. The
 // land forming reads it shifted by the uplift still to come, so the beds the erosion cut
@@ -804,18 +805,26 @@ PROVINCES := [Province_Kind]Province_Info{
 }
 
 World_Rocks :: struct {
+	mu:          sync.Mutex,
+	ready_tag:   u64,        // (1 << 32) | u64(seed) once built; atomic Acquire/Release for lock-free reads
 	seed:        u32,
-	ready:       bool,
 	tables:      [len(STORIES)][ROCK_LEVELS][STACK_LEN]Mat,
 	law:         [Mat]Rock_Law,
 	story_index: [Province_Kind]int,
 }
 world_rocks: World_Rocks
 
+world_rocks_tag :: #force_inline proc() -> u64 {
+	return (u64(1) << 32) | u64(world_seed)
+}
+
 // Precompute deterministic world-space rock stacks for every story in STORIES from world_seed.
-// Safe to call repeatedly; idempotent per world_seed.
+// Thread-safe and idempotent per world_seed (double-checked under mutex with Acquire/Release tag).
 world_rocks_init :: proc() {
-	if world_rocks.ready && world_rocks.seed == world_seed do return
+	tag := world_rocks_tag()
+	if sync.atomic_load_explicit(&world_rocks.ready_tag, .Acquire) == tag do return
+	sync.mutex_guard(&world_rocks.mu)
+	if sync.atomic_load_explicit(&world_rocks.ready_tag, .Acquire) == tag do return
 	w := &world_rocks
 	w.seed = world_seed
 	for m in Mat {
@@ -875,7 +884,7 @@ world_rocks_init :: proc() {
 			}
 		}
 	}
-	w.ready = true
+	sync.atomic_store_explicit(&w.ready_tag, tag, .Release)
 }
 
 // World-space geological province at known-world km coordinates (east, south of known.centre).
@@ -960,7 +969,7 @@ world_rock_under :: proc(wx, wz, cell: f64) -> (prov: Province_Kind, u: Under) {
 
 // Thread-safe world-space rock material query at game world metres (wx, wz, y) and cell size.
 rock_at_world :: proc(wx, wz, y: f64, cell: f64 = 1) -> Mat {
-	if !world_rocks.ready || world_rocks.seed != world_seed do world_rocks_init()
+	if sync.atomic_load_explicit(&world_rocks.ready_tag, .Acquire) != world_rocks_tag() do world_rocks_init()
 	prov, u := world_rock_under(wx, wz, cell)
 	yf := f32(y)
 	if yf < u.roof do return u.body
