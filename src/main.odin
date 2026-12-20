@@ -104,6 +104,12 @@ main :: proc() {
 		known_map(opt.known)
 		return
 	}
+	if opt.continent != "" || opt.continent_info {
+		continent_form()
+		continent_info()
+		if opt.continent != "" do continent_map(opt.continent, opt.overlay)
+		return
+	}
 	if opt.island < 0 || opt.island >= len(archipelago) {
 		fmt.eprintfln("no island %d: there are %d near the start, from 0", opt.island, len(archipelago))
 		os.exit(2)
