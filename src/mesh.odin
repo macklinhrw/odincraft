@@ -91,8 +91,9 @@ solid :: #force_inline proc(blocks: []Mat, h, x, y, z: i32) -> bool {
 // a ray is taken to have come out. `at` is the block (0, 0, 0) relative to the region's middle.
 SKY_RAYS :: [13][3]f32{{0.99, 0.14, 0}, {0.70, 0.14, 0.70}, {0, 0.14, 0.99}, {-0.70, 0.14, 0.70}, {-0.99, 0.14, 0}, {-0.70, 0.14, -0.70}, {0, 0.14, -0.99}, {0.70, 0.14, -0.70},
 	{0.45, 0.77, 0.45}, {-0.45, 0.77, 0.45}, {-0.45, 0.77, -0.45}, {0.45, 0.77, -0.45}, {0, 1, 0}}
-sky_seen :: proc(blocks: []Mat, h: i32, cover: ^[P*P]i32, at: [3]i32, x, y, z: i32, n: [3]i32) -> f32 {
+sky_seen :: proc(blocks: []Mat, h: i32, cover: ^[P*P]i32, at: [3]i32, x, y, z: i32, n: [3]i32, box: ^Region_Box = nil) -> f32 {
 	seen, all: f32
+	ox, oz := region.origin.x, region.origin.y
 	for d in SKY_RAYS {
 		w := max(d.x*f32(n.x) + d.y*f32(n.y) + d.z*f32(n.z), 0) + 0.1
 		all += w
@@ -102,6 +103,14 @@ sky_seen :: proc(blocks: []Mat, h: i32, cover: ^[P*P]i32, at: [3]i32, x, y, z: i
 			if u >= -1 && t >= -1 && u <= CHUNK && t <= CHUNK {
 				if v > cover[(u + 1) + (t + 1)*P] { seen += w; break }
 				if solid(blocks, h, u, v, t) && !is(blocks[(u + 1) + (t + 1)*P + v*P*P], PLANT_BLOCKS) do break
+			} else if box != nil {
+				wx, wz := ox + at.x + u, oz + at.z + t
+				if f := regions_lookup(box, f64(wx) + 0.5, f64(wz) + 0.5); f != nil {
+					if rock, known := hollow_rock_in(f, wx, at.y + v, wz); rock do break
+					else if !known { seen += w; break }
+				} else {
+					seen += w; break
+				}
 			} else if rock, known := hollow_rock(at.x + u, at.y + v, at.z + t); rock do break
 			else if !known { seen += w; break }
 		}
@@ -143,7 +152,7 @@ grain :: proc(blocks: []Mat, h, x, y, z: i32, n: [3]i32, m: Mat) -> Mat {
 // after the solid faces in `out`, and after those the faces where two blocks of leaves meet, one
 // for each pair, seen from both sides and dim, as the inside of a crown is; how many of each is
 // returned, for the renderer to draw them apart.
-mesh_volume :: proc(blocks: []Mat, h: i32, c: ^Columns, out, plants: ^[dynamic]Quad, at: [3]i32) -> (outer, inner: u32) {
+mesh_volume :: proc(blocks: []Mat, h: i32, c: ^Columns, out, plants: ^[dynamic]Quad, at: [3]i32, box: ^Region_Box = nil) -> (outer, inner: u32) {
 	leaf :: proc(blocks: []Mat, h, x, y, z: i32) -> bool { return y >= 0 && y < h && is(blocks[(x + 1) + (z + 1)*P + y*P*P], LEAVES) }
 	leaves, within := make([dynamic]Quad, context.temp_allocator), make([dynamic]Quad, context.temp_allocator)
 	cover: [P*P]i32   // the highest block in each column that is not part of a plant
@@ -192,7 +201,7 @@ mesh_volume :: proc(blocks: []Mat, h: i32, c: ^Columns, out, plants: ^[dynamic]Q
 					face_slope := slope
 					closed: u16
 					if !solid(blocks, h, nx, ny, nz) && ny < cover[(nx + 1) + (nz + 1)*P] {
-						closed = u16(math.round(13*(1 - math.sqrt(sky_seen(blocks, h, &cover, at, nx, ny, nz, n)))))   // light the walls throw keeps the deepest from black
+						closed = u16(math.round(13*(1 - math.sqrt(sky_seen(blocks, h, &cover, at, nx, ny, nz, n, box)))))   // light the walls throw keeps the deepest from black
 						face_slope = {}
 					}
 					q := quad(x + max(n.x, 0), y + max(n.y, 0), z + max(n.z, 0), 1, 1, f, grain(blocks, h, x, y, z, n, m) if GRAIN[m] != {} else m, corners, face_slope)

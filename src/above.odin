@@ -246,16 +246,18 @@ box_of :: proc(a, b: [3]i32) -> (lo, hi: [3]i32) {
 // What a block of the world is made of: the volume's where it is loaded, edits and all, and
 // otherwise the generator's ground, which knows no caves or trees.
 block_made :: proc(w: ^World, b: [3]i32) -> Mat {
-	f := island_at(f64(b.x) + 0.5, f64(b.z) + 0.5)
+	hold := region_acquire_at(f64(b.x) + 0.5, f64(b.z) + 0.5)
+	defer region_release(hold)
+	f := hold.formed
 	was := here
 	defer bind(was)
-	if f != nil && is_formed(f) do bind(f)
+	if f != nil do bind(f)
 	if c := w.chunks[Key{0, b.x >> CHUNK_SHIFT, b.z >> CHUNK_SHIFT}] or_else nil; c != nil && c.ready {
 		ly := b.y - c.y_base
 		k := int(b.x & (CHUNK - 1) + 1) + int(b.z & (CHUNK - 1) + 1)*P
 		return .Air if ly >= c.h else c.blocks[k + int(ly)*P*P] if ly >= 0 else under_rock(c, k, b.y, f == nil)
 	}
-	if f == nil || !is_formed(f) {
+	if f == nil {
 		if continent_world.ready {
 			wx, wz := f64(b.x) + 0.5, f64(b.z) + 0.5
 			top := i32(math.round(far_ground(wx, wz, 1)))
@@ -298,8 +300,10 @@ why_words :: proc(w: ^World, b: [3]i32) -> string {
 // What a block is and why the ground it lies in is as it is: the block, then what `--why=` says of
 // its column.
 why_block :: proc(w: ^World, b: [3]i32) {
-	f := island_at(f64(b.x) + 0.5, f64(b.z) + 0.5)
-	if f == nil || !is_formed(f) {
+	hold := region_acquire_at(f64(b.x) + 0.5, f64(b.z) + 0.5)
+	defer region_release(hold)
+	f := hold.formed
+	if f == nil {
 		if continent_world.ready {
 			wx, wz := f64(b.x) + 0.5, f64(b.z) + 0.5
 			s := continent_ground(wx, wz)

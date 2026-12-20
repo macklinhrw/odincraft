@@ -463,7 +463,14 @@ reach_build :: proc(traced: []River_Point, id: u32) {
 		return {p.x - left.x*wide[0], water, p.y - left.y*wide[0], -1}, {p.x + left.x*wide[1], water, p.y + left.y*wide[1], 1}
 	}
 	wide := make([][2]f32, len(pts), context.temp_allocator)
-	for i in 0..=last do wide[i] = half[i]*(1.3 + 0.45*[2]f32{max(-bend[i], 0), max(bend[i], 0)}) + 0.3   // the bar is on the side the channel turns toward
+	for i in 0..=last {
+		if region.on_continent && half[i] >= BELT_HALF {
+			w := half[i]*1.15 + 2
+			wide[i] = {w, w}
+		} else {
+			wide[i] = half[i]*(1.3 + 0.45*[2]f32{max(-bend[i], 0), max(bend[i], 0)}) + 0.3   // the bar is on the side the channel turns toward
+		}
+	}
 	rise := make([]f32, len(pts), context.temp_allocator)
 	for p, i in pts {
 		if i > 0 && gorge[i - 1] || i < last && gorge[i] do continue
@@ -471,29 +478,59 @@ reach_build :: proc(traced: []River_Point, id: u32) {
 		bank := from[i] if i < last else to[last - 1]
 		rise[i] = section_rise(bank - FREEBOARD, p.flood)
 	}
-	at_sea := false
-	for i in 0..=last {
-		if i > 0 && !at_sea {
-			before, water := from[i - 1] - FREEBOARD, to[i - 1] - FREEBOARD
-			if water > MEETS {
-				river_pair(rivers, rise[i], false, across(pts[i].p, flow[i], wide[i], water))
+	if region.on_continent {
+		// Emit each continental stretch strictly in the tile whose half-open core [-2048, +2048)
+		// owns its start vertex so adjacent tiles' ribbons meet seamlessly with zero double-water overlap.
+		CORE_HALF :: f32(TILE_CORE/2)
+		in_strip := false
+		for i in 0..<last {
+			p0 := pts[i].p
+			own := p0.x >= -CORE_HALF && p0.x < CORE_HALF && p0.y >= -CORE_HALF && p0.y < CORE_HALF
+			w0, w1 := from[i] - FREEBOARD, to[i] - FREEBOARD
+			if !own || w0 <= MEETS {
+				in_strip = false
+				continue
+			}
+			if !in_strip || (i > 0 && from[i] < to[i - 1] - 0.01) {
+				bridge := !in_strip || (i > 0 && to[i - 1] - from[i] > FALL_MIN)
+				river_pair(rivers, rise[i], bridge, across(pts[i].p, flow[i], wide[i], w0))
+			}
+			if w1 > MEETS {
+				river_pair(rivers, rise[i + 1], false, across(pts[i + 1].p, flow[i + 1], wide[i + 1], w1))
+				in_strip = true
 			} else {
-				t := clamp((before - MEETS)/max(before - water, 0.001), 0, 1)
-				river_pair(rivers, 0, false, across(math.lerp(pts[i - 1].p, pts[i].p, t), flow[i], math.lerp(wide[i - 1], wide[i], t), MEETS))
-				at_sea = true
+				t := clamp((w0 - MEETS)/max(w0 - w1, 0.001), 0, 1)
+				river_pair(rivers, 0, false, across(math.lerp(pts[i].p, pts[i + 1].p, t), flow[i + 1], math.lerp(wide[i], wide[i + 1], t), MEETS))
+				in_strip = false
 			}
 		}
-		if i < last && !at_sea && (i == 0 || from[i] < to[i - 1] - 0.01) {
-			water := from[i] - FREEBOARD
-			bridge := i == 0 || to[i - 1] - from[i] > FALL_MIN
-			river_pair(rivers, rise[i], bridge, across(pts[i].p, flow[i], wide[i], max(water, MEETS)))
-			at_sea = water <= MEETS
+	}
+	at_sea := false
+	for i in 0..=last {
+		if !region.on_continent {
+			if i > 0 && !at_sea {
+				before, water := from[i - 1] - FREEBOARD, to[i - 1] - FREEBOARD
+				if water > MEETS {
+					river_pair(rivers, rise[i], false, across(pts[i].p, flow[i], wide[i], water))
+				} else {
+					t := clamp((before - MEETS)/max(before - water, 0.001), 0, 1)
+					river_pair(rivers, 0, false, across(math.lerp(pts[i - 1].p, pts[i].p, t), flow[i], math.lerp(wide[i - 1], wide[i], t), MEETS))
+					at_sea = true
+				}
+			}
+			if i < last && !at_sea && (i == 0 || from[i] < to[i - 1] - 0.01) {
+				water := from[i] - FREEBOARD
+				bridge := i == 0 || to[i - 1] - from[i] > FALL_MIN
+				river_pair(rivers, rise[i], bridge, across(pts[i].p, flow[i], wide[i], max(water, MEETS)))
+				at_sea = water <= MEETS
+			}
 		}
 		if i == last do break
 
 		a, b := pts[i], pts[i + 1]
 		if i%8 == 4 && slope[i] <= FALL_STEEP && !gorge[i] {   // a bank to start on, but not by a fall or a cascade
-			bank := a.p + [2]f32{-flow[i].y, flow[i].x}*(half[i]*1.3 + 5)
+			off_bank := (half[i]*1.04 + 2) if (region.on_continent && half[i] >= BELT_HALF) else (half[i]*1.3 + 5)
+			bank := a.p + [2]f32{-flow[i].y, flow[i].x}*off_bank
 			append(&rivers.spots, Spot{{bank.x, from[i], bank.y}, math.atan2(flow[i].x, -flow[i].y), a.flow})
 		}
 		index := i32(len(rivers.segments))
@@ -581,9 +618,14 @@ falls_make :: proc(pts: []River_Point, along, slope, half, from, to: []f32, flow
 		}
 		k = end
 	}
+	CORE_HALF :: f32(TILE_CORE/2)
 	for i in 0..<last - 1 {
 		h := to[i] - from[i + 1]
 		if h <= FALL_MIN do continue
+		if region.on_continent {
+			lp := pts[i + 1].p
+			if lp.x < -CORE_HALF || lp.x >= CORE_HALF || lp.y < -CORE_HALF || lp.y >= CORE_HALF do continue
+		}
 		top, foot := to[i] - FREEBOARD, max(from[i + 1] - FREEBOARD, SEA_SURFACE)
 		gorge := i + 1
 		for gorge < last && pts[gorge].bank > from[i + 1] + 2 do gorge += 1

@@ -221,6 +221,16 @@ creatures_pose :: proc(eye: [3]f64, clock: f64, dt, hour, day: f32, wt: ^Water) 
 		bound(&f)
 		island_pose(&out, eye, clock, dt, hour, day, wt)
 	}
+	if continent_world.ready {
+		box := regions_acquire_box(eye.x - BIRD_FAR, eye.z - BIRD_FAR, eye.x + BIRD_FAR, eye.z + BIRD_FAR, true)
+		defer regions_release_box(&box)
+		for i in 0..<box.count {
+			f := box.holds[i].formed
+			if !f.region.on_continent do continue
+			bound(f)
+			island_pose(&out, eye, clock, dt, hour, day, wt)
+		}
+	}
 	return out[:]
 }
 
@@ -291,6 +301,10 @@ island_pose :: proc(out: ^[dynamic]Box, eye: [3]f64, clock: f64, dt, hour, day: 
 				r := draws(i32(id), i32(j) + 1000*i32(k))
 				u := r[0]*r[0] if s.pool > 0 else r[0]   // crowded into a fall's pool, at the segment's head
 				at := [2]f64{f64(s.a.x + ab.x*u), f64(s.a.y + ab.y*u)} + side*f64((r[1] - 0.5)*1.4*math.lerp(s.half_a, s.half_b, u))
+				if region.on_continent {
+					wpt := at + o
+					if wpt.x < region.core_lo.x || wpt.x >= region.core_hi.x || wpt.y < region.core_lo.y || wpt.y >= region.core_hi.y do continue
+				}
 				fish(out, k, u64(id) << 24 | u64(j) << 4 | u64(k), at, flow, e, o, clock, dt, day, wt)
 			}
 		}

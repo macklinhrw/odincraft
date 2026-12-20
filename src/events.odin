@@ -384,7 +384,12 @@ lakes_draw :: proc() {
 		return {f32(x), level, f32(z), 2 + depth}
 	}
 	D :: LAND_CELL/2
-	for z in 0..<land.n - 1 do for x in 0..<land.n - 1 {
+	lo, hi := 0, land.n - 1
+	if region.on_continent {
+		off := TILE_CROP/LAND_CELL
+		lo, hi = off, min(off + TILE_CORE/LAND_CELL, land.n - 1)
+	}
+	for z in lo..<hi do for x in lo..<hi {
 		c := z*land.n + x
 		lake := lake_patch(c)
 		if lake == nil do continue
@@ -828,6 +833,18 @@ hollow_rock :: proc(x, y, z: i32) -> (rock, known: bool) {
 		s := h.span[(z - h.z0)*h.w + x - h.x0]
 		if s[2] == 0 && (region.features[h.feature].kind == .Karst || region.features[h.feature].kind == .Tube) do return false, false
 		return y < i32(s[2]) && (y < i32(s[0]) || y >= i32(s[1])), true
+	}
+	return false, false
+}
+
+// Same check in a specific Formed record using world coordinates, safe across tile borders.
+hollow_rock_in :: proc(f: ^Formed, wx, wy, wz: i32) -> (rock, known: bool) {
+	if f == nil do return false, false
+	x, z := wx - f.region.origin.x, wz - f.region.origin.y
+	for h in f.hollows do if x >= h.x0 && z >= h.z0 && x < h.x0 + h.w && z < h.z0 + h.w {
+		s := h.span[(z - h.z0)*h.w + x - h.x0]
+		if s[2] == 0 && (f.region.features[h.feature].kind == .Karst || f.region.features[h.feature].kind == .Tube) do return false, false
+		return wy < i32(s[2]) && (wy < i32(s[0]) || wy >= i32(s[1])), true
 	}
 	return false, false
 }

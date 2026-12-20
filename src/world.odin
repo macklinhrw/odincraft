@@ -13,8 +13,9 @@ import sdl "vendor:sdl3"
 // The rings reach about 256 m at the nearest level and 524 km at the farthest, where the round
 // world has taken distant continental peaks under the horizon (drawn, shaders.metal).
 
-LEVELS :: 12  // cells of 1 m to 2,048 m (524 km reach)
-RADIUS :: 8   // chunks kept on each side of the camera, per level
+LEVELS    :: 12  // cells of 1 m to 2,048 m (524 km reach)
+RADIUS    :: 8   // chunks kept on each side of the camera, per level
+FAR_LEVEL :: 2   // cells >= 4 m render immediately from afar.odin while continental tiles stream in
 
 Key :: struct { level, x, z: i32 }
 
@@ -137,16 +138,26 @@ build :: proc(job: Job) -> (b: Built) {
 	c := new(Columns)
 	defer free(c)
 	defer free_all(context.temp_allocator)
-	gen_columns(job.key.level, job.key.x, job.key.z, c, job.flood)
+
+	s := i32(1) << u32(job.key.level)
+	cell := f64(s)
+	pad := f64(32) if job.key.level == 0 else f64(TREE_REACH)
+	lo_x, lo_z := f64(job.key.x*CHUNK - 1)*cell - pad, f64(job.key.z*CHUNK - 1)*cell - pad
+	hi_x, hi_z := f64(job.key.x*CHUNK - 1 + P)*cell + pad, f64(job.key.z*CHUNK - 1 + P)*cell + pad
+	box := regions_acquire_box(lo_x, lo_z, hi_x, hi_z, job.key.level <= 7)
+	defer regions_release_box(&box)
+	defer if home != nil do bind(home)   // never leave thread-local pointers on a released tile slot
+
+	gen_columns(job.key.level, job.key.x, job.key.z, c, job.flood, &box)
 
 	quads := make([dynamic]Quad, 0, 4096)
 	plants: [dynamic]Quad
 	parts: [4][2]u32
 	if job.key.level == 0 {
-		b.blocks, b.y_base, b.h = build_volume(job.key, c, job.edits)
+		b.blocks, b.y_base, b.h = build_volume(job.key, c, job.edits, &box)
 		b.under = make([]Under, P*P)
 		copy(b.under, c.under[:])
-		outer, inner := mesh_volume(b.blocks, b.h, c, &quads, &plants, {job.key.x*CHUNK - region.origin.x, b.y_base, job.key.z*CHUNK - region.origin.y})
+		outer, inner := mesh_volume(b.blocks, b.h, c, &quads, &plants, {job.key.x*CHUNK - region.origin.x, b.y_base, job.key.z*CHUNK - region.origin.y}, &box)
 		all := u32(len(quads))
 		parts[0], parts[1], parts[2] = {0, all - outer - inner}, {all - outer - inner, outer}, {all - inner, inner}   // at this level: the solid faces, the crowns' outer faces, the faces within them
 		b.y_lo, b.y_hi = b.y_base, b.y_base + b.h
@@ -165,7 +176,8 @@ build :: proc(job: Job) -> (b: Built) {
 			}
 		}
 	} else {
-		s := i32(1) << u32(job.key.level)
+		if cf := regions_lookup(&box, f64((job.key.x*CHUNK + CHUNK/2)*s), f64((job.key.z*CHUNK + CHUNK/2)*s)); cf != nil do bind(cf)
+		else if home != nil do bind(home)
 		skirt := min(2*s, 2048)
 		b.y_base = c.lo - skirt - 1
 		mesh_columns(c, s, b.y_base, &quads, &parts)
@@ -177,13 +189,13 @@ build :: proc(job: Job) -> (b: Built) {
 }
 
 // The block volume for a nearest-level chunk: the generated world, then the player's edits.
-build_volume :: proc(key: Key, c: ^Columns, edits: []Edit) -> (blocks: []Mat, y_base, h: i32) {
+build_volume :: proc(key: Key, c: ^Columns, edits: []Edit, box: ^Region_Box = nil) -> (blocks: []Mat, y_base, h: i32) {
 	lo, hi := max(i32), min(i32)
 	for e in edits {
 		lo = min(lo, e.y)
 		hi = max(hi, e.y + 1)
 	}
-	blocks, y_base, h = gen_volume(key.x, key.z, c, lo, hi)
+	blocks, y_base, h = gen_volume(key.x, key.z, c, lo, hi, box)
 	ox, oz := key.x*CHUNK - 1, key.z*CHUNK - 1
 	for e in edits {
 		blocks[int(e.x - ox) + int(e.z - oz)*P + int(e.y - y_base)*P*P] = e.mat
@@ -203,11 +215,35 @@ in_ring :: proc(w: ^World, key: Key, radius: i32) -> bool {
 clearance :: proc(p: [3]f64) -> (clear: f64) {
 	clear = max(f64)
 	max_l := 8 if p.y >= 2000 else 5
+	// Acquire overlapping regions/tiles once for the 4 km near box instead of locking 405 times per check.
+	box := regions_acquire_box(p.x - 4096, p.z - 4096, p.x + 4096, p.z + 4096)
+	was := here
+	defer {
+		bind(was)
+		regions_release_box(&box)
+	}
+	last_f: ^Formed
 	for l in 0..<max_l {
 		step := f64(i32(CHUNK*2) << u32(l))
 		for j in -4..=4 do for i in -4..=4 {
 			d := [2]f64{f64(i), f64(j)}*step
-			top := f64(max(height_in_world(p.x + d.x, p.z + d.y, step), SEA_SURFACE)) + 30 + step/4
+			wx, wz := p.x + d.x, p.z + d.y
+			h: f32
+			if l < 5 {
+				f := regions_lookup(&box, wx, wz)
+				if f != nil {
+					if f != last_f { bind(f); last_f = f }
+					h = height_at(wx - f64(region.origin.x), wz - f64(region.origin.y), step)
+				} else if continent_world.ready {
+					h = far_ground(wx, wz, step)
+				} else {
+					h = SEA_BED
+				}
+			} else {
+				h = height_in_world(wx, wz, step)
+				last_f = nil
+			}
+			top := f64(max(h, SEA_SURFACE)) + 30 + step/4
 			clear = min(clear, math.sqrt(d.x*d.x + d.y*d.y + math.pow(max(p.y - top, 0), 2)))
 		}
 	}
@@ -238,6 +274,30 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 	for &f in formed do islands += int(is_formed(&f))
 	if islands != w.islands do moved = true
 	w.islands = islands
+
+	// Stream continental 16 m tiles around the camera and smoothly upgrade overlapping afar chunks
+	// via `w.dirty` whenever a tile finishes forming (keeping the old mesh displayed until replaced).
+	tiles_update(cam.x, cam.z)
+	newly_ready := make([dynamic][2]i32, 0, 8, context.temp_allocator)
+	tiles_take_ready(&newly_ready)
+	if len(newly_ready) > 0 {
+		moved = true
+		for key, c in w.chunks {
+			if key.level > 7 || c.dirty do continue
+			s := f64(i32(CHUNK) << u32(key.level))
+			pad := s/CHUNK + TREE_REACH
+			lo_x, lo_z := f64(key.x)*s - pad, f64(key.z)*s - pad
+			hi_x, hi_z := f64(key.x + 1)*s + pad, f64(key.z + 1)*s + pad
+			for tk in newly_ready {
+				tlo_x, tlo_z := f64(tk.x)*TILE_CORE, f64(tk.y)*TILE_CORE
+				if lo_x < tlo_x + TILE_CORE && hi_x > tlo_x && lo_z < tlo_z + TILE_CORE && hi_z > tlo_z {
+					c.dirty = true
+					append(&w.dirty, key)
+					break
+				}
+			}
+		}
+	}
 
 	if moved {
 		w.started = true
@@ -286,14 +346,15 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 		}
 	}
 
-	// Rebuild chunks the player has changed. The old mesh stays up until the new one lands.
+	// Rebuild chunks the player has changed (or afar chunks upgrading to a newly-Ready continental tile).
+	// The old mesh stays up until the new one lands.
 	for i := len(w.dirty) - 1; i >= 0; i -= 1 {
 		c := w.chunks[w.dirty[i]] or_else nil
 		if c != nil && c.building do continue
 		if c != nil {
 			if !sync.try_lock(&w.mutex) do continue
 			c.building, c.dirty = true, false
-			append(&w.pending, Job{key = c.key, flood = w.flood, edits = edits_near(w, c.key), urgent = true})
+			append(&w.pending, Job{key = c.key, flood = w.flood, edits = edits_near(w, c.key), urgent = c.key.level == 0})
 			sync.unlock(&w.mutex)
 			sync.cond_signal(&w.wake)
 		}
@@ -383,7 +444,7 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 }
 
 // Whether a chunk, with its border and the trees reaching into it, lies over an island not yet
-// formed. It is not built until the island is, and nothing is drawn there meanwhile.
+// formed, or (at fine levels `< FAR_LEVEL`) an active-ring continental tile still forming.
 waits :: proc(key: Key) -> bool {
 	s := f64(i32(CHUNK) << u32(key.level))
 	lo, hi := [2]f64{f64(key.x), f64(key.z)}*s - s/CHUNK - TREE_REACH, [2]f64{f64(key.x + 1), f64(key.z + 1)}*s + s/CHUNK + TREE_REACH
@@ -391,6 +452,7 @@ waits :: proc(key: Key) -> bool {
 		o, h := [2]f64{f64(f.island.origin.x), f64(f.island.origin.y)}, f.island.size/2
 		if !is_formed(&f) && lo.x < o.x + h && hi.x > o.x - h && lo.y < o.y + h && hi.y > o.y - h do return true
 	}
+	if key.level < FAR_LEVEL && tiles_waiting_box(lo.x, lo.y, hi.x, hi.y) do return true
 	return false
 }
 

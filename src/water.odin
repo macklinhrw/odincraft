@@ -441,6 +441,7 @@ water_update :: proc(wt: ^Water, dev: ^sdl.GPUDevice, dt: f64) {
 			break
 		}
 	}
+	if tiles_mask_dirty() do wt.mask_stale = true
 	if len(pieces) == 0 && !wt.mask_stale do return
 
 	MASK :: WATER_SPAN*WATER_SPAN
@@ -448,7 +449,9 @@ water_update :: proc(wt: ^Water, dev: ^sdl.GPUDevice, dt: f64) {
 	staging := sdl.CreateGPUTransferBuffer(dev, {usage = .UPLOAD, size = bytes + MASK})
 	mapped := cast([^]u8)sdl.MapGPUTransferBuffer(dev, staging, false)
 	if bytes > 0 do copy(mapped[:bytes], (cast([^]u8)raw_data(quads))[:bytes])
-	for c, s in wt.chunks do mapped[int(bytes) + s] = 255 if c != nil && !wt.unbuilt[s] else 0   // the far water stays until a chunk's own is drawn
+	// Bit 7 (128): simulated level-0 water chunk; Bit 0 (1): Ready 16 m continental tile core.
+	for c, s in wt.chunks do mapped[int(bytes) + s] = 128 if c != nil && !wt.unbuilt[s] else 0
+	tiles_fill_mask(mapped[int(bytes):int(bytes) + MASK])
 	sdl.UnmapGPUTransferBuffer(dev, staging)
 
 	cmd := sdl.AcquireGPUCommandBuffer(dev)
