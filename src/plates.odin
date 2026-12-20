@@ -593,33 +593,76 @@ globe_step :: proc() {
 			// Crust stacks only where the boundary was converging: elsewhere two claims are the grid's noise.
 			closing := g.bound[c] == 1
 			for n in g.nbr[c][:4] do closing ||= g.bound[n] == 1
-			stack := STACK if closing else 0
+			stack := (0.35 if g.patch else STACK) if closing else 0
+			max_thick: f32 = 58 if g.patch else 75
 			for half in 0..<2 do for bits := reach[half]; bits != 0; bits &= bits - 1 {
 				p := half*64 + int(intrinsics.count_trailing_zeros(bits))
-				k := cell_of(g.plates[p].back*g.centre[c])
+				back_p := g.plates[p].back*g.centre[c]
+				k: int
 				cr: Crust
-				if k >= 0 {
-					if int(g.crust[k].plate) != p do continue
-					cr = g.crust[k]
-					cr.q = g.plates[p].quat*cr.q
-				} else {   // into a regional history from the planet round it, as the planet stood when the planet's step began
-					if p >= MICRO do continue
-					ok: bool
-					if cr, ok = planet_crust(inflow[p].back*g.centre[c], p); !ok do continue
-					cr.q = inflow[p].q*cr.q
-					k = -2
+				if g.patch {
+					u, v, inside := patch_uv(back_p)
+					if inside {
+						k = clamp(int(math.floor(v + 0.5)), 0, REGION_N - 1)*REGION_N + clamp(int(math.floor(u + 0.5)), 0, REGION_N - 1)
+						if int(g.crust[k].plate) != p do continue
+						cr = g.crust[k]
+						// Semi-Lagrangian bilinear advection across matching crust on the same plate,
+						// avoiding 6 km grid staircasing as mountains and margins move over 40 steps.
+						i0, j0 := clamp(int(math.floor(u)), 0, REGION_N - 2), clamp(int(math.floor(v)), 0, REGION_N - 2)
+						fx, fy := clamp(u - f32(i0), 0, 1), clamp(v - f32(j0), 0, 1)
+						cs := [4]int{j0*REGION_N + i0, j0*REGION_N + i0 + 1, (j0 + 1)*REGION_N + i0, (j0 + 1)*REGION_N + i0 + 1}
+						ws := [4]f32{(1 - fx)*(1 - fy), fx*(1 - fy), (1 - fx)*fy, fx*fy}
+						thick, born, lift, wsum: f32
+						max_went := cr.went
+						for m, idx in cs do if o := g.crust[m]; int(o.plate) == p && o.cont == cr.cont {
+							thick += ws[idx]*o.thick
+							born += ws[idx]*o.born
+							lift += ws[idx]*o.lift
+							wsum += ws[idx]
+							if closing && o.went > max_went do max_went = o.went
+						}
+						if wsum > 0 {
+							cr.thick, cr.born, cr.lift = thick/wsum, born/wsum, lift/wsum
+						}
+						// Carry slab depth across immediately adjacent migrating trench cells so a smoothly
+						// curving trench never resets to zero and fractures into circular arc artifacts.
+						if closing {
+							for nb in g.nbr[k][:4] do if o := g.crust[nb]; int(o.plate) == p && o.went > max_went do max_went = o.went
+							cr.went = max_went
+						}
+						cr.q = g.plates[p].quat*cr.q
+					} else {   // into a regional history from the planet round it, as the planet stood when the planet's step began
+						if p >= MICRO do continue
+						ok: bool
+						if cr, ok = planet_crust(inflow[p].back*g.centre[c], p); !ok do continue
+						cr.q = inflow[p].q*cr.q
+						k = -2
+					}
+				} else {
+					k = cell_of(back_p)
+					if k >= 0 {
+						if int(g.crust[k].plate) != p do continue
+						cr = g.crust[k]
+						cr.q = g.plates[p].quat*cr.q
+					} else {
+						if p >= MICRO do continue
+						ok: bool
+						if cr, ok = planet_crust(inflow[p].back*g.centre[c], p); !ok do continue
+						cr.q = inflow[p].q*cr.q
+						k = -2
+					}
 				}
 				if !has {
 					won, has, from = cr, true, i32(k)
 				} else if overrides(cr, won) {
 					if floats(won) { g.collide[c] = true } else { g.sank[c] = won.plate }
 					if accretes(cr, won) do cr.plate = won.plate
-					if floats(won) do cr.thick = min(cr.thick + stack*won.thick, 75)
+					if floats(won) do cr.thick = min(cr.thick + stack*won.thick, max_thick)
 					won, from = cr, i32(k)
 				} else {
 					if floats(cr) { g.collide[c] = true } else { g.sank[c] = cr.plate }
 					if accretes(won, cr) do won.plate = cr.plate
-					if floats(cr) do won.thick = min(won.thick + stack*cr.thick, 75)
+					if floats(cr) do won.thick = min(won.thick + stack*cr.thick, max_thick)
 				}
 			}
 			g.next[c], g.src[c] = won, from
@@ -652,11 +695,26 @@ globe_step :: proc() {
 			for i in 1..<n do if counts[i] > counts[best] || counts[i] == counts[best] && votes[i] < votes[best] do best = i
 			g.next[c] = {q = quaternion128(1), thick = 7, born = t - g.dt*max(0.1, 1 - 0.25*f32(pass - 1)), plate = votes[best]}
 			g.fresh[c] = u8(pass)
-			spreading := pass > 1 || g.bound[c] == 2
+			spreading := (pass > 3 if g.patch else pass > 1) || g.bound[c] == 2
 			for n in g.nbr[c] do spreading ||= g.bound[n] == 2
-			if !spreading do for k in g.nbr[c][:4] do if g.fresh[k] == 0 && g.next[k].plate == votes[best] {
-				g.next[c], g.src[c] = g.next[k], g.src[k]
-				break
+			if !spreading {
+				if g.patch {
+					thick, born, lift, wsum, cont_w: f32
+					picked := false
+					for k in g.nbr[c] do if g.fresh[k] < u8(pass) && g.next[k].plate == votes[best] {
+						o := g.next[k]
+						if !picked { g.next[c], g.src[c], picked = o, g.src[k], true }
+						thick += o.thick; born += o.born; lift += o.lift; wsum += 1
+						if o.cont do cont_w += 1
+					}
+					if wsum > 0 {
+						g.next[c].thick, g.next[c].born, g.next[c].lift = thick/wsum, born/wsum, lift/wsum
+						g.next[c].cont = cont_w >= 0.5*wsum
+					}
+				} else do for k in g.nbr[c][:4] do if g.fresh[k] == 0 && g.next[k].plate == votes[best] {
+					g.next[c], g.src[c] = g.next[k], g.src[k]
+					break
+				}
 			}
 		}
 		if !left do break
@@ -681,8 +739,34 @@ globe_step :: proc() {
 			}
 		}
 	})
-	for c in 0..<len(g.crust) do g.next[c].plate = g.fresh[c]
-	g.crust, g.next = g.next, g.crust
+	if g.patch {
+		crew_run(len(g.crust), proc(id, lo, hi: int) {
+			g := globe
+			for c in lo..<hi {
+				cr := g.next[c]
+				if np := g.fresh[c]; np != cr.plate {
+					// When rounding flips a boundary cell to a neighbouring plate, adopt that
+					// plate's crust so no orphaned continental/oceanic slivers remain along the seam.
+					thick, born, lift, wsum, cont_w: f32
+					picked := false
+					for n in g.nbr[c] do if o := g.next[n]; o.plate == np && g.fresh[n] == np {
+						if !picked { cr, picked = o, true }
+						thick += o.thick; born += o.born; lift += o.lift; wsum += 1
+						if o.cont do cont_w += 1
+					}
+					if wsum > 0 {
+						cr.thick, cr.born, cr.lift = thick/wsum, born/wsum, lift/wsum
+						cr.cont = cont_w >= 0.5*wsum
+					}
+					cr.plate = np
+				}
+				g.crust[c] = cr
+			}
+		})
+	} else {
+		for c in 0..<len(g.crust) do g.next[c].plate = g.fresh[c]
+		g.crust, g.next = g.next, g.crust
+	}
 	g.t = t
 	// --plates-why: keep where each cell's crust came from, or follow the crust along what was kept.
 	if recording do append(&trace_steps, slice.clone(g.src))
@@ -721,7 +805,7 @@ globe_step :: proc() {
 				rel := velocity(int(a.plate), x) - velocity(int(b.plate), x)
 				speed := linalg.length(rel)
 				closing := linalg.dot(rel, dir)
-				kind: u8 = 0 if speed < 3 else 1 if closing > (0.2 if was == 1 else 0.5)*speed else 2 if closing < -0.5*speed else 3
+				kind: u8 = 0 if speed < 3 else 1 if closing > (0.15 if was == 1 else (0.35 if g.patch else 0.5))*speed else 2 if closing < -0.5*speed else 3
 				if kind != 0 && (g.bound[c] == 0 || kind < g.bound[c]) do g.bound[c] = kind
 				if a.plate < b.plate {
 					acc.border[a.plate][b.plate] += edge
@@ -879,8 +963,8 @@ globe_step :: proc() {
 		for c in lo..<hi {
 			if g.crust[c].thick > MATURE do g.crust[c].cont = true
 			h := float_height(g.crust[c], g.t)
-			if d := g.dist[.Slab][c]; d < 150 do h -= 2500*(1 - d/150)
-			if d := g.dist[.Spot][c]; d < 400 do h += 900*(1 - d/400)
+			if d := g.dist[.Slab][c]; d < 150 do h -= 2500*(smoothstep(150, 0, d) if g.patch else (1 - d/150))
+			if d := g.dist[.Spot][c]; d < 400 do h += 900*(smoothstep(400, 0, d) if g.patch else (1 - d/400))
 			g.h[c] = outer_lift(c, h) if g.patch else h
 		}
 	})
@@ -908,10 +992,22 @@ globe_step :: proc() {
 			}
 		}
 	})
-	// A regional history's finer cells spread thickened crust as often as it takes to spread it as far.
-	if g.patch do for _ in 1..<int(math.round(CELL_KM*CELL_KM/DT/(g.cell_km*g.cell_km/g.dt))) {
-		crew_run(len(g.crust), proc(id, lo, hi: int) { for c in lo..<hi do globe.flow[c] = flow(c) })
-		crew_run(len(g.crust), proc(id, lo, hi: int) { for c in lo..<hi do globe.crust[c].thick += globe.flow[c] })
+	// A regional history's finer cells spread thickened crust as often as it takes to spread it as far,
+	// then refresh g.h from the diffused crust so no un-relaxed 1-cell collision spike remains on the final step.
+	if g.patch {
+		for _ in 1..<int(math.round(CELL_KM*CELL_KM/DT/(g.cell_km*g.cell_km/g.dt))) {
+			crew_run(len(g.crust), proc(id, lo, hi: int) { for c in lo..<hi do globe.flow[c] = flow(c) })
+			crew_run(len(g.crust), proc(id, lo, hi: int) { for c in lo..<hi do globe.crust[c].thick += globe.flow[c] })
+		}
+		crew_run(len(g.crust), proc(id, lo, hi: int) {
+			g := globe
+			for c in lo..<hi {
+				h := float_height(g.crust[c], g.t)
+				if d := g.dist[.Slab][c]; d < 150 do h -= 2500*smoothstep(150, 0, d)
+				if d := g.dist[.Spot][c]; d < 400 do h += 900*smoothstep(400, 0, d)
+				g.h[c] = h + g.crust[c].lift
+			}
+		})
 	}
 	crew_run(len(g.volcanoes), proc(id, lo, hi: int) {
 		g := globe
@@ -951,11 +1047,29 @@ globe_step :: proc() {
 flow :: proc(c: int) -> (f: f32) {
 	g := globe
 	a := g.crust[c]
-	if !a.cont do return
+	if !g.patch {
+		if !a.cont do return
+		slump := SLUMP*g.cell_km/CELL_KM
+		for n in g.nbr[c][:4] {
+			b := g.crust[n]
+			if d := b.thick - a.thick; b.plate == a.plate && b.cont && abs(d) > slump do f += FLOW*(d - math.sign(d)*slump)
+		}
+		return
+	}
+	// On a regional history's 6 km grid, use an isotropic 9-point stencil (2/3 cardinal, 1/3 diagonal)
+	// across all floating crust (continents and mature arcs) and across colliding sutures, plus mild
+	// background creep, so mountain belts spread into realistic orogens and foothill ramps rather
+	// than axis-aligned 1-cell cliff walls.
+	if !floats(a) do return
 	slump := SLUMP*g.cell_km/CELL_KM
-	for n in g.nbr[c][:4] {
+	for n, idx in g.nbr[c] {
 		b := g.crust[n]
-		if d := b.thick - a.thick; b.plate == a.plate && b.cont && abs(d) > slump do f += FLOW*(d - math.sign(d)*slump)
+		if !floats(b) do continue
+		w := f32(2.0/3.0) if idx < 4 else f32(1.0/3.0)
+		if b.plate != a.plate do w *= 0.90
+		d := b.thick - a.thick
+		excess := d - math.sign(d)*slump if abs(d) > slump else 0
+		f += w*FLOW*(0.88*excess + 0.09*d)
 	}
 	return
 }
@@ -1205,31 +1319,45 @@ corners :: proc(p: [3]f32) -> (cells: [4]i32, share: [4]f32) {
 	return {i32(c), n[0] if dx > 0 else n[1], n[2] if dy > 0 else n[3], n[4 + int(dx <= 0) + 2*int(dy <= 0)]}, {(1 - fx)*(1 - fy), fx*(1 - fy), (1 - fx)*fy, fx*fy}
 }
 
-// Choose the known world: a window 1,000 km across between 20° and 40° north, where land is
-// about a third of it, a continent reaches into it, and islands stand off its coast over a
-// sinking slab or a hotspot.
+// Choose the known world: a window 1,000 km across between 20° and 40° north, framing a cohesive
+// continent with mountain relief near its core, generous ocean around its rim, and offshore
+// islands over a sinking slab or hotspot.
 window_choose :: proc() {
 	g := globe
 	best: f32 = -1e9
 	tops := make([dynamic][3]f32, context.temp_allocator)
-	for v in g.volcanoes do if !v.gone && v.top > 0 do append(&tops, v.at)
-	for c := 0; c < GLOBE_CELLS; c += 3 {
+	for v in g.volcanoes do if !v.gone && v.top > 0 && g.h[cell_of(v.at)] <= g.sea do append(&tops, v.at)
+	for c := 0; c < GLOBE_CELLS; c += 2 {
 		x := g.centre[c]
 		lat := math.to_degrees(math.asin(x.z))
 		if lat < 20 || lat > 40 do continue
 		e, n := east_north(x)
-		land, cont, arc, spot: f32
+		land, core_land, rim_sea, high, cont, arc, arc_sea, arc_mid, spot: f32
 		for j in 0..<7 do for i in 0..<7 {
 			p := linalg.normalize(x + ((f32(i) - 3)*e - (f32(j) - 3)*n)*f32(WINDOW/6/PLANET))
 			k := cell_of(p)
-			if g.h[k] > g.sea do land += 1.0/49
+			over := g.h[k] - g.sea
+			is_land := over > 0
+			if is_land do land += 1.0/49
+			in_core := i >= 1 && i <= 5 && j >= 1 && j <= 5
+			in_mid := i >= 2 && i <= 4 && j >= 2 && j <= 4
+			if in_core {
+				if is_land do core_land += 1.0/25
+				if abs(g.dist[.Front][k]) < 120 {
+					arc = 1
+					if !is_land do arc_sea = 1
+					if in_mid do arc_mid = 1
+				}
+				if g.dist[.Spot][k] < 300 do spot = 1
+			} else {
+				if !is_land do rim_sea += 1.0/24
+			}
+			if over > 1100 && g.crust[k].cont do high += 1.0/49
 			if g.crust[k].cont do cont += 1.0/49
-			if abs(g.dist[.Front][k]) < 100 do arc = 1
-			if g.dist[.Spot][k] < 300 do spot = 1
 		}
 		islands: f32
-		for v in tops do if km(v, x) < WINDOW/2 do islands += 1
-		score := -4*abs(land - 0.3) + min(islands, 20)/4 + 2*arc + 0.5*spot + (1 if cont > 0.1 else 0)
+		for v in tops do if km(v, x) < 360 do islands += 1
+		score := -3.6*abs(land - 0.40) - 2.6*abs(core_land - 0.48) + 2.4*rim_sea + min(high*6, 1.5) + min(islands, 16)*0.28 + 1.2*arc + 1.0*arc_sea + 0.8*arc_mid + 0.6*spot + (1.2 if cont > 0.22 else 0)
 		if score > best do best, g.window = score, x
 	}
 	g.east, g.north = east_north(g.window)
@@ -1336,6 +1464,17 @@ toward :: proc(c: int, plate: u8) -> (d: [3]f32) {
 	return
 }
 
+// Continuous fractional cell coordinates in a regional history's square, and whether inside it.
+patch_uv :: proc(p: [3]f32) -> (u, v: f32, ok: bool) {
+	g := globe
+	d := linalg.dot(p, g.window)
+	if d <= 0 do return 0, 0, false
+	q := p/d - g.window
+	u = (linalg.dot(q, g.east)*PLANET + REGION_SIDE/2)/REGION_KM - 0.5
+	v = (-linalg.dot(q, g.north)*PLANET + REGION_SIDE/2)/REGION_KM - 0.5
+	return u, v, u >= -0.5 && v >= -0.5 && u < f32(REGION_N) - 0.5 && v < f32(REGION_N) - 0.5
+}
+
 // The cell of a regional history's square a point lies in, or -1 outside it.
 patch_cell :: proc(p: [3]f32) -> int {
 	g := globe
@@ -1366,37 +1505,103 @@ outer_lift :: proc(c: int, h: f32) -> f32 {
 	return h + cr.lift
 }
 
-// The planet's crust at a point, of plate p if p is not -1 (or false): of the plate most of the nine
-// cells round the point ride, each counted by a bell of its distance from the point (SMOOTH), and of
-// its crust the kind most of them have (continent, ocean floor that floats, ocean floor that sinks),
-// its thickness and age blended over those cells. So a regional history takes on boundaries, coasts
-// and the ocean floor's depth as they run over many of the planet's cells, not along their edges: a
-// vote of the four cells at the point's corners, by their bilinear shares, still stepped them every
-// 36 km.
-SMOOTH :: f32(0.6)   // the bell's width, in the planet's cells: a cell beside the nearest counts a quarter as much, one at its corner a sixteenth
+// Smooth two-band displacement on the sphere, breaking the 39 km cube-sphere axes when reading
+// the planet into a regional history while staying invertible (Lipschitz < 0.35).
+planet_warp :: proc(p: [3]f32) -> [3]f32 {
+	d1 := [3]f32{noise3(p, 360, 2, world_seed + 61), noise3(p, 360, 2, world_seed + 62), noise3(p, 360, 2, world_seed + 63)}
+	d2 := [3]f32{noise3(p, 125, 2, world_seed + 64), noise3(p, 125, 2, world_seed + 65), noise3(p, 125, 2, world_seed + 66)}
+	return linalg.normalize(p + (36*d1 + 12*d2)/PLANET)
+}
+
+// The planet's crust at a point, of plate p if p is not -1 (or false): sampled at a smoothly warped
+// point over a compact C2 Wendland 2-ring stencil (radius 1.75 cells, strictly inside the 21-cell
+// neighborhood so weights vanish before the stencil boundary with zero jump across cube-sphere
+// cell edges). Across a passive margin (continent and ocean on the same plate), crust thickness
+// tapers smoothly through a continental shelf, slope and rise rather than dropping 4 km vertically.
+SMOOTH_R :: f32(1.45)*CELL_KM
 planet_crust :: proc(at: [3]f32, p := -1) -> (cr: Crust, ok: bool) {
-	c := cube_cell(at)
-	cells: [9]i32
-	w: [9]f32
+	q := planet_warp(at)
+	c := cube_cell(q)
+	cells: [25]i32
+	n_cells := 1
 	cells[0] = i32(c)
-	for n, i in planet.nbr[c] do cells[i + 1] = n
-	for k, i in cells do w[i] = math.exp(-0.5*math.pow(km(at, planet.centre[k])/(SMOOTH*CELL_KM), 2))
-	kind :: proc(c: Crust) -> int { return 0 if c.cont else 1 if floats(c) else 2 }
-	by: [9]f32   // each cell's plate's weight, then its plate's and kind's
-	for a, i in cells do for b, j in cells do if planet.crust[a].plate == planet.crust[b].plate do by[i] += w[j]
-	most := 0
-	for i in 1..<9 do if by[i] > by[most] || by[i] == by[most] && w[i] > w[most] do most = i
-	if p >= 0 && int(planet.crust[cells[most]].plate) != p do return planet.crust[cells[most]], false
-	plate := planet.crust[cells[most]].plate
-	by = {}
-	for a, i in cells do for b, j in cells do if x, y := planet.crust[a], planet.crust[b]; x.plate == plate && y.plate == plate && kind(x) == kind(y) do by[i] += w[j]
-	for i in 0..<9 do if by[i] > by[most] || by[i] == by[most] && w[i] > w[most] do most = i
-	cr = planet.crust[cells[most]]
-	thick, born, total: f32
-	for k, n in cells do if o := planet.crust[k]; o.plate == cr.plate && kind(o) == kind(cr) {
-		thick, born, total = thick + w[n]*o.thick, born + w[n]*o.born, total + w[n]
+	add_unique :: proc(cells: ^[25]i32, n: ^int, k: i32) {
+		for i in 0..<n^ do if cells[i] == k do return
+		if n^ < len(cells) { cells[n^] = k; n^ += 1 }
 	}
-	cr.thick, cr.born = thick/total, born/total
+	for nb in planet.nbr[c] do add_unique(&cells, &n_cells, nb)
+	ring1 := n_cells
+	for i in 1..<ring1 do for nb in planet.nbr[cells[i]][:4] do add_unique(&cells, &n_cells, nb)
+
+	w: [25]f32
+	for i in 0..<n_cells {
+		u := clamp(1 - km(q, planet.centre[cells[i]])/SMOOTH_R, 0, 1)
+		u2 := u*u
+		w[i] = u2*u2*(5 - 4*u)   // compactly supported Wendland C2 kernel
+	}
+	// Vote winning plate by smooth weights.
+	plates: [25]u8
+	pw: [25]f32
+	np := 0
+	for i in 0..<n_cells do if w[i] > 0 {
+		pl := planet.crust[cells[i]].plate
+		found := false
+		for j in 0..<np do if plates[j] == pl { pw[j] += w[i]; found = true; break }
+		if !found { plates[np], pw[np] = pl, w[i]; np += 1 }
+	}
+	best_p := 0
+	for j in 1..<np do if pw[j] > pw[best_p] || pw[j] == pw[best_p] && plates[j] < plates[best_p] do best_p = j
+	plate := plates[best_p]
+	if p >= 0 && int(plate) != p do return planet.crust[c], false
+
+	// Within the winning plate, accumulate continental and oceanic crust separately so passive
+	// margins form a natural shelf, slope and rise while keeping active trenches sharp.
+	w_cont, thick_cont, born_cont: f32
+	w_ocean, thick_ocean, born_ocean: f32
+	best_w: f32 = -1
+	best_cell := cells[0]
+	for i in 0..<n_cells do if w[i] > 0 {
+		o := planet.crust[cells[i]]
+		if o.plate != plate do continue
+		if w[i] > best_w { best_w, best_cell = w[i], cells[i] }
+		if o.cont {
+			w_cont += w[i]; thick_cont += w[i]*o.thick; born_cont += w[i]*o.born
+		} else {
+			w_ocean += w[i]; thick_ocean += w[i]*o.thick; born_ocean += w[i]*o.born
+		}
+	}
+	cr = planet.crust[best_cell]
+	cr.plate = plate
+	w_all := w_cont + w_ocean
+	if w_cont == 0 {
+		cr.cont = false
+		cr.thick, cr.born = thick_ocean/w_ocean, born_ocean/w_ocean
+		return cr, true
+	}
+	if w_ocean == 0 {
+		cr.cont = true
+		cr.thick, cr.born = thick_cont/w_cont, born_cont/w_cont
+		return cr, true
+	}
+	tc, bc := thick_cont/w_cont, born_cont/w_cont
+	to, bo := thick_ocean/w_ocean, born_ocean/w_ocean
+	share := w_cont/w_all
+	// Ocean-side continental rise stays below BUOYANT so subduction mechanics remain intact,
+	// and continental-side slope meets its exact floating elevation at share == 0.42.
+	rise_thick := max(to, 16.5)
+	h_join := -ocean_depth(planet.t - bo) + (rise_thick - 7)*217
+	foot_thick := clamp(FLOATS + h_join/217, min(tc, 16.0), min(tc, 22.0))
+	if share >= 0.42 {
+		cr.cont = true
+		shelf := math.pow(smoothstep(0.42, 0.94, share), 0.72)
+		cr.thick = math.lerp(foot_thick, tc, shelf)
+		cr.born = bc
+	} else {
+		cr.cont = false
+		rise := smoothstep(0.06, 0.42, share)
+		cr.thick = math.lerp(to, rise_thick, rise)
+		cr.born = bo
+	}
 	return cr, true
 }
 
@@ -1440,9 +1645,9 @@ regional_init :: proc() {
 		for s, k in steps do r.nbr[c][k] = i32(clamp(j + s.y, 0, REGION_N - 1)*REGION_N + clamp(i + s.x, 0, REGION_N - 1))   // at the edge, itself
 		r.setback[c] = math.lerp(ARC_FRONT[0], ARC_FRONT[1], clamp(0.5 + 0.8*noise3(p, 1200, 2, world_seed + 77), 0, 1))
 		r.crust[c], _ = planet_crust(p)
-		k := cube_cell(p)
+		k := cube_cell(planet_warp(p))
 		r.bound[c] = planet.bound[k]
-		near := planet.bound[k] == 1   // beside a trench at work on the planet, the slab has long gone down
+		near := planet.bound[k] == 1 || planet.dist[.Front][k] < 120   // beside a trench at work on the planet, the slab has long gone down
 		for n in planet.nbr[k] do near ||= planet.bound[n] == 1
 		if near do r.crust[c].went = 1000
 		r.h[c] = float_height(r.crust[c], r.t)
