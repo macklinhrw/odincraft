@@ -417,7 +417,31 @@ fragment float4 fs_terrain(TerrainV in [[stage_in]], constant Frame &f [[buffer(
     // The edge is kept sharp at any size, so far off, where a tile is a pixel, a leaf is whole.
     float cut = max(saturate((tile.a - 0.5) / max(fwidth(tile.a), 1e-4) + 0.5), smoothstep(0.6 * LEAF_FAR, LEAF_FAR, dist));   // and whole by where the far leaves are drawn whole
     float patches = vnoise(inside.xz / 41.0) * 0.6 + vnoise(inside.xz / 11.0) * 0.4;
-    albedo *= 1.0 + (patches - 0.5) * 0.24 + (block - 0.5) * 0.10 * saturate(1.0 - dist / (in.cell * 200.0));
+    // Macro-scale geological & ecological mottling (280 m, 1,200 m, 5,200 m) fades in past walking
+    // distance so mid-to-orbital continental views show organic multi-km tonal structure rather than
+    // flat uniform swatches while 1 m blocks stay crisp up close.
+    float2 mp = inside.xz;
+    float m1 = vnoise(mp / 280.0 + float2(13.7, 29.1));
+    float m2 = vnoise(float2(mp.x * 0.8 - mp.y * 0.6, mp.x * 0.6 + mp.y * 0.8) / 1200.0 + float2(47.3, 19.4));
+    float m3 = vnoise(float2(mp.x * 0.6 + mp.y * 0.8, -mp.x * 0.8 + mp.y * 0.6) / 5200.0 + float2(81.2, 63.8));
+    float macro_v = m1 * 0.45 + m2 * 0.35 + m3 * 0.20;
+    float macro_w = smoothstep(80.0, 600.0, dist);
+    float micro_w = 1.0 - 0.45 * smoothstep(200.0, 2400.0, dist);
+    albedo *= 1.0 + (patches - 0.5) * 0.24 * micro_w
+                  + (macro_v - 0.5) * 0.22 * macro_w
+                  + (block - 0.5) * 0.10 * saturate(1.0 - dist / (in.cell * 200.0));
+    // Subtle warm/cool mineral-moisture mottling, steep-face crevice contrast and equatorward/poleward
+    // slope-aspect microclimate tinting (masked off bright snow and near 1 m vertical block sides).
+    float lum = dot(albedo, float3(0.30, 0.59, 0.11));
+    float non_snow = 1.0 - smoothstep(0.55, 0.78, lum);
+    float3 macro_tint = mix(float3(0.94, 0.98, 1.04), float3(1.07, 1.01, 0.92), m2 * 0.65 + m3 * 0.35);
+    albedo *= mix(float3(1.0), macro_tint, 0.55 * macro_w * non_snow);
+    float slope_mask = face == 2u ? 1.0 : smoothstep(2.0, 16.0, in.cell);
+    float steep_crev = smoothstep(0.06, 0.38, saturate(1.0 - in.soft.y)) * slope_mask * non_snow;
+    albedo = mix(albedo, float3(lum) * 0.84, 0.22 * steep_crev);
+    float aspect_strength = smoothstep(0.04, 0.30, length(in.soft.xz)) * slope_mask * non_snow;
+    float3 aspect_tint = mix(float3(0.94, 0.99, 1.05), float3(1.06, 1.01, 0.93), saturate(in.soft.z * 0.5 + 0.5));
+    albedo *= mix(float3(1.0), aspect_tint, 0.65 * aspect_strength);
     // Deciduous crowns turn in patches. The clock changes colour, never occupancy.
     if (mat == uint(f.cut.z) || mat == uint(f.cut.w)) {
         bool birch = mat == uint(f.cut.z);
@@ -829,8 +853,21 @@ fragment float4 fs_water(WaterV in [[stage_in]], constant Frame &f [[buffer(0)]]
     // to the eye show less sky, and sky from higher up, so it stays darker than the sky over its horizon.
     float rough = 0.08 * smoothstep(2000.0, 8000.0, dist) * (1.0 - in.river.y);
     float fresnel = 0.02 + 0.98 * pow(1.0 - max(saturate(dot(-rd, N)), rough), 5.0);
-    // A river is shallower and clearer than the sea, and thins to nothing at its edges.
-    float3 body = mix(float3(0.010, 0.045, 0.060), float3(0.022, 0.070, 0.058), in.river.y);
+    // Water body color varies naturally by depth, elevation and marine vs estuarine/alpine setting:
+    // rich navy abyssal ocean, turquoise coastal shallows, mineral olive-teal lowland rivers/estuaries,
+    // and clear cerulean-turquoise alpine/glacial lakes and snowmelt streams.
+    float water_y = in.rel.y + f.cam.y - f.cam.w;
+    float shallow_w = 1.0 - smoothstep(0.6, 5.5, in.kind.z);
+    float deep_lake = smoothstep(6.0, 32.0, in.kind.z);
+    float alpine_w = smoothstep(280.0, 1400.0, water_y);
+    float sea_var = vnoise(w / 2400.0 + float2(19.3, 7.1));
+    float3 sea_deep = mix(float3(0.006, 0.031, 0.056), float3(0.011, 0.044, 0.064), sea_var);
+    float3 sea_shallow = float3(0.022, 0.088, 0.084);
+    float3 sea_col = mix(sea_deep, sea_shallow, shallow_w * (in.kind.x > 0.5 ? 0.85 : 0.35));
+    float3 low_river = mix(float3(0.024, 0.074, 0.060), float3(0.028, 0.066, 0.048), smoothstep(1.0, 28.0, water_y));
+    float3 alpine_col = mix(float3(0.022, 0.094, 0.112), float3(0.009, 0.046, 0.086), deep_lake);
+    float3 fresh_col = mix(mix(low_river, float3(0.009, 0.038, 0.066), deep_lake * 0.85), alpine_col, alpine_w);
+    float3 body = mix(sea_col, fresh_col, in.river.y);
     float3 mirrored = sky_color(float3(r.x, max(abs(r.y), 2.0 * rough), r.z), f) * (1.0 - 0.35 * in.river.y);   // banks and trees dim a river's sky
     float above = (f.weather.y - f.cam.y - in.rel.y) / max(abs(r.y), 0.02);   // the cloud base over the reflected ray
     if (above > 0.0 && f.focus.w < 0.5) mirrored = mix(mirrored, f.skylight.xyz * 0.9 + f.sunlight.xyz * 0.3,

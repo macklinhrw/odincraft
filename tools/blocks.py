@@ -19,13 +19,28 @@ import re, sys
 from PIL import Image
 
 T, SOURCE = 16, "assets/pixel-perfection/"
-LIFT, RICH = 1.12, 1.18   # the game's colours, a little brighter and richer on the face than on the map
+LIFT, RICH = 1.05, 1.05   # subtle face lift and chroma without neon green oversaturation
+PLANT_LIFT, PLANT_RICH = 1.12, 1.18   # keep plant sprites' own contrast untouched
 
 # material: (top tile, side tile, turns of a quarter, contrast kept). A tile's name is its file.
 OAK, DARK, GREY, SPRUCE = "default_tree", "mcl_core_log_big_oak", "default_acacia_tree", "mcl_core_log_spruce"
 TILES = {
     "Birch_Leaves": ("mcl_core_leaves_birch", None, 0, 1), "Alder_Leaves": ("default_acacia_leaves", None, 0, 1),
     "Peat": ("mcl_core_dirt_podzol_top", "mcl_lush_caves_rooted_dirt", 0, 0.82),
+    # continental true-color Earth covers, drylands, alpine/glacial surfaces and canopies (Realism R1B)
+    "Dry_Grass": ("mcl_pale_oak_moss", None, 0, 0.9),
+    "Steppe_Earth": ("mcl_core_coarse_dirt", None, 0, 0.9),
+    "Sage_Scrub": ("mcl_lush_caves_moss_block", None, 1, 0.95),
+    "Red_Earth": ("hardened_clay", "mcl_mud_packed_mud", 0, 0.85),
+    "Alkali_Flat": ("mcl_colorblocks_concrete_powder_grey", None, 0, 0.65),
+    "Tundra_Heath": ("mcl_core_dirt_podzol_top", None, 0, 0.9),
+    "Lichen_Rock": ("default_cobble", "default_stone", 0, 0.85),
+    "Glacier_Ice": ("mcl_amethyst_calcite_block", "mcl_blackstone_basalt_smooth", 0, 0.6),
+    "Marsh_Reeds": ("mcl_lush_caves_rooted_dirt", None, 0, 0.95),
+    "Mudflat": ("mcl_mud_packed_mud", "mcl_mud", 0, 0.9),
+    "Conifer_Needles": ("mcl_core_leaves_spruce", None, 0, 1),
+    "Olive_Leaves": ("default_acacia_leaves", None, 0, 1),
+    "Deep_Canopy": ("mcl_core_leaves_big_oak", None, 0, 1),
     "Grass": ("mcl_lush_caves_moss_block", None, 0, 1), "Susuki": ("mcl_core_grass_block_top", None, 0, 1), "Dune": ("mcl_pale_oak_moss", None, 0, 1),
     "Dirt": ("mcl_core_coarse_dirt", None, 0, 1), "Loam": ("mcl_lush_caves_rooted_dirt", None, 0, 1), "Litter": ("mcl_core_dirt_podzol_top", None, 0, 1),
     "Silt": ("mcl_mud_packed_mud", "mcl_mud", 0, 1), "Red_Clay": ("hardened_clay", None, 0, 1), "Ash": ("mcl_colorblocks_concrete_powder_grey", None, 0, 1),
@@ -126,7 +141,7 @@ def picture(name, colour):
     mean = [sum(p[k] for p in solid) / len(solid) for k in range(3)]
     if colour:
         grey = sum(colour) / 3
-        target = [min(max((grey + (colour[k] - grey) * RICH) * LIFT, 0), 255) for k in range(3)]
+        target = [min(max((grey + (colour[k] - grey) * PLANT_RICH) * PLANT_LIFT, 0), 255) for k in range(3)]
         px = [tuple(target[k] * p[k] / mean[k] for k in range(3)) + (p[3],) for p in px]
         mean = target
     out = Image.new("RGBA", (T, T))
