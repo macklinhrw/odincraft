@@ -101,10 +101,13 @@ island_near :: proc(x, z: f64) -> (near: ^Formed) {
 }
 
 // The ground's height at a point in the world as seen at a cell size: the island's whose region
-// holds it, or the open sea's floor where none does or it is not yet formed.
+// holds it, or the formed continent's ground where none does (falling back to SEA_BED in open ocean).
 height_in_world :: proc(x, z, cell: f64) -> f32 {
 	f := island_at(x, z)
-	if f == nil || !is_formed(f) do return SEA_BED
+	if f == nil || !is_formed(f) {
+		if continent_world.ready do return far_ground(x, z, cell)
+		return SEA_BED
+	}
 	bound(f)
 	return height_at(x - f64(region.origin.x), z - f64(region.origin.y), cell)
 }

@@ -675,10 +675,13 @@ open_sea :: proc(key: Key) -> bool {
 	s := f64(i32(1) << u32(key.level))
 	if s <= COARSE do return false
 	lo := [2]f64{f64(key.x), f64(key.z)}*CHUNK*s
+	hi := lo + CHUNK*s
 	for &f in formed {
 		o, h := [2]f64{f64(f.island.origin.x), f64(f.island.origin.y)}, f.island.size/2
-		if lo.x < o.x + h && lo.x + CHUNK*s > o.x - h && lo.y < o.y + h && lo.y + CHUNK*s > o.y - h do return false
+		if lo.x < o.x + h && hi.x > o.x - h && lo.y < o.y + h && hi.y > o.y - h do return false
 	}
+	pad := max(s, f64(CONTINENT_CELL))
+	if continent_has_land(lo.x - pad, lo.y - pad, hi.x + pad, hi.y + pad, margin = 20) do return false
 	return true
 }
 
@@ -695,8 +698,13 @@ gen_columns :: proc(level, cx, cz: i32, c: ^Columns, flood: f32 = 0) {
 		for i in 0..<i32(P) {
 			ix, iz := cx*CHUNK + i - 1, cz*CHUNK + j - 1   // cell coordinates at this level, in the world
 			k := j*P + i
-			if !bind_at((f64(ix) + 0.5)*cell, (f64(iz) + 0.5)*cell) {
-				heights[k], c.water[k], c.mat[k], c.top[k], c.ground[k] = SEA_BED, SEA_SURFACE, .Sand, SEA_BED, SEA_BED
+			wx, wz := (f64(ix) + 0.5)*cell, (f64(iz) + 0.5)*cell
+			if !bind_at(wx, wz) {
+				if continent_world.ready {
+					heights[k] = far_column(wx, wz, cell, level, c, k)
+				} else {
+					heights[k], c.water[k], c.mat[k], c.floor[k], c.top[k], c.ground[k] = SEA_BED, SEA_SURFACE, .Sand, .Sand, SEA_BED, SEA_BED
+				}
 				continue
 			}
 			x, z := (f64(ix) + 0.5)*cell - f64(region.origin.x), (f64(iz) + 0.5)*cell - f64(region.origin.y)
@@ -735,11 +743,12 @@ gen_columns :: proc(level, cx, cz: i32, c: ^Columns, flood: f32 = 0) {
 		}
 	}
 	// The slope of the ground before it was cut into blocks. Light uses it so that a
-	// hillside shades as a hillside and not only as a staircase. Crowns keep zero.
+	// hillside shades as a hillside and not only as a staircase. Near island tree crowns keep zero
+	// for leafy texture; continental terrain (and coarse island slopes >= 64 m) keeps ground slope shading.
 	for j in 1..<P - 1 {
 		for i in 1..<P - 1 {
 			k := j*P + i
-			if c.top[k] > c.ground[k] do continue
+			if s < 64 && c.under[k].roof < 1e8 && c.top[k] > c.ground[k] do continue
 			gx := (heights[k + 1] - heights[k - 1])/f32(2*s)
 			gz := (heights[k + P] - heights[k - P])/f32(2*s)
 			inv := 127/math.sqrt(gx*gx + gz*gz + 1)
@@ -830,7 +839,17 @@ gen_volume :: proc(cx, cz: i32, c: ^Columns, lo, hi: i32) -> (blocks: []Mat, y_b
 		t := c.top[k]
 		x, z := x0 + i32(k%P), z0 + i32(k/P)
 		if sea || island_at(f64(x + region.origin.x) + 0.5, f64(z + region.origin.y) + 0.5) == nil {
-			for y in y_base..<t do blocks[k + int(y - y_base)*P*P] = .Sand
+			if continent_world.ready && t > SEA_BED {
+				rock := c.under[k].body if c.under[k].body != .Air else Mat.Stone
+				surf := c.mat[k]
+				sub := Mat.Dirt if is(surf, COVERS) else surf
+				for y in y_base..<t {
+					d := t - 1 - y
+					blocks[k + int(y - y_base)*P*P] = surf if d == 0 else sub if d < 3 else rock
+				}
+			} else {
+				for y in y_base..<t do blocks[k + int(y - y_base)*P*P] = .Sand
+			}
 			continue
 		}
 		soil, deep := &SOILS[0], i32(0)

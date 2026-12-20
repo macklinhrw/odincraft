@@ -169,6 +169,8 @@ main :: proc() {
 		return
 	}
 	islands_done(early, others[:soon])
+	continent_form()
+	fmt.printfln("continent: %dx%d at %.0f m cells (%s in %.2f s)", continent_world.n, continent_world.n, continent_world.cell, "loaded from cache" if continent_world.from_cache else "formed", continent_world.took)
 	if opt.above && opt.place == 0 do opt.pos.y += f64(height_in_world(opt.pos.x, opt.pos.z, 1))
 	// With no day named, the first fair day from the March equinox on: a person looking at the
 	// land sees it in sunlight, and pictures taken on different days of work can be compared.
@@ -475,8 +477,12 @@ main :: proc() {
 			recent := intervals[title_from:]
 			at := p.pos if afoot else a.at
 			island := island_near(at.x, at.z)
-			bound(island)
-			near, far := place_near(at.x - f64(region.origin.x), at.z - f64(region.origin.y))
+			where_str := "continent"
+			if island != nil && off_island(island, at.x, at.z) <= 2000 {
+				bound(island)
+				near, far := place_near(at.x - f64(region.origin.x), at.z - f64(region.origin.y))
+				where_str = fmt.tprintf("island %d   %s", island.island.id, "" if near < 0 else fmt.tprintf("at %s", places[near].name) if far < GATHER else fmt.tprintf("%s %.1f km", places[near].name, far/1000))
+			}
 			speeds := SPEEDS
 			view := fmt.tprintf("%s%s", "flying" if p.fly else "walking", "" if captured else "   (click to look around)")
 			if !afoot {
@@ -484,9 +490,9 @@ main :: proc() {
 				if aiming do view = fmt.tprintf("%s   block %d %d %d %v", view, hit.x, hit.y, hit.z, block_made(w, hit))
 			}
 			sdl.SetWindowTitle(window, fmt.ctprintf(
-				"OdinCraft   %.0f fps   worst %.1f ms   %d k quads   %d loading   %.0f %.0f %.0f   island %d   %s   %02d:%02d   %s   %s",
+				"OdinCraft   %.0f fps   worst %.1f ms   %d k quads   %d loading   %.0f %.0f %.0f   %s   %02d:%02d   %s   %s",
 				f64(len(recent))/(seconds - title_at), slice.max(recent)*1000, g.quads_drawn/1000, backlog,
-				at.x, at.y, at.z, island.island.id, "" if near < 0 else fmt.tprintf("at %s", places[near].name) if far < GATHER else fmt.tprintf("%s %.1f km", places[near].name, far/1000),
+				at.x, at.y, at.z, where_str,
 				int(hour), int(hour*60)%60, "paused" if clock.paused else fmt.tprintf("x%.0f", speeds[clock.speed]), view,
 			))
 			title_at, title_from = seconds, len(intervals)
