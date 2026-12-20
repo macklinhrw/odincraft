@@ -51,20 +51,23 @@ Continent_River :: struct {
 
 // Read-only answer returned by continent_ground(wx, wz) for 3D far terrain and 16 m tile conditioning.
 Continent_Sample :: struct {
-	h:           f32,            // ground elevation, m over sea
-	slope:       f32,            // rise over run
-	lake_level:  f32,            // lake surface elevation, m, or NO_LAKE
-	river_flow:  f32,            // mean annual discharge, m³/s
-	river_width: f32,            // estimated channel width, m
-	drainage:    f32,            // upstream catchment area, km²
-	sediment:    f32,            // alluvial deposit thickness, m
-	rain:        f32,            // annual precipitation with continental rain shadows, mm/yr
-	temp:        f32,            // mean annual temperature at elevation, °C
-	swing:       f32,            // seasonal temperature half-swing, °C
-	inland:      f32,            // signed distance from ocean coast, km (>0 land, <0 offshore)
-	lifted:      f32,            // upwind orographic cloud lift height, m
-	biome:       Biome_Kind,
-	province:    Province_Kind,
+	h:            f32,            // ground elevation, m over sea
+	slope:        f32,            // rise over run
+	lake_level:   f32,            // lake surface elevation, m, or NO_LAKE
+	river_flow:   f32,            // mean annual discharge, m³/s
+	river_width:  f32,            // estimated channel width, m
+	drainage:     f32,            // upstream catchment area, km²
+	sediment:     f32,            // alluvial deposit thickness, m
+	rain:         f32,            // annual precipitation with continental rain shadows, mm/yr
+	temp:         f32,            // mean annual temperature at elevation, °C
+	swing:        f32,            // seasonal temperature half-swing, °C
+	inland:       f32,            // signed distance from ocean coast, km (>0 land, <0 offshore)
+	lifted:       f32,            // upwind orographic cloud lift height, m
+	wave_exp:     f32,            // 0..1 directional coastal fetch / wave exposure
+	glacial:      f32,            // 0..1 Quaternary glacial scour intensity
+	valley_depth: f32,            // local depth below ~6 km ridge envelope, m
+	biome:        Biome_Kind,
+	province:     Province_Kind,
 }
 
 Continent_World :: struct {
@@ -74,7 +77,7 @@ Continent_World :: struct {
 	ready:      bool,
 	from_cache: bool,
 	took:       f64,
-	// Resident 2048 x 2048 macro arrays (~46 B/cell, ~193 MB total).
+	// Resident 2048 x 2048 macro arrays (~54 B/cell, ~226 MB total).
 	h:          []f32,           // elevation, m over sea
 	fill:       []f32,           // hydrologically filled surface, m
 	slope:      []f32,           // rise over run
@@ -85,6 +88,8 @@ Continent_World :: struct {
 	rain:       []f32,           // annual precipitation, mm/yr
 	inland:     []f32,           // signed km from ocean coast
 	lifted:     []f32,           // orographic lift, m
+	wave_exp:   []f32,           // 0..1 coastal wave exposure
+	glacial:    []f32,           // 0..1 Quaternary glacial scour intensity
 	next:       []i32,           // receiver cell index (-1 ocean, -2 endorheic sink, MACRO_OUT world edge)
 	biome:      []Biome_Kind,
 	province:   []Province_Kind,
@@ -173,9 +178,12 @@ Macro_Grid :: struct {
 	fill:      []f32,        // flooded surface, m
 	area:      []f32,        // catchment area, m²
 	uplift:    []f32,        // tectonic uplift rate, m/yr
+	orogen:    []f32,        // active orogen intensity (0=flat basin/plain, 1+=alpine range)
 	erodes:    []f32,        // rock erodibility multiplier
 	limit:     []f32,        // slope limit (rise over run)
 	sediment:  []f32,        // accumulated alluvium, m
+	glacial:   []f32,        // accumulated Quaternary glacial scour thickness, m
+	wave_exp:  []f32,        // 0..1 directional coastal wave exposure
 	worn:      []f32,        // eroded thickness this step, m (for Airy isostatic rebound)
 	load:      []f32,        // sediment volume transported through cell this step, m³
 	ocean:     []bool,       // true if connected to the open ocean (not an inland depression)
@@ -197,8 +205,9 @@ macro_grid_make :: proc(n: int) -> ^Macro_Grid {
 	N := n*n
 	g.n, g.d = n, f32(CONTINENT_SIDE/f64(n))
 	g.z, g.fill, g.area = make([]f32, N), make([]f32, N), make([]f32, N)
-	g.uplift, g.erodes, g.limit = make([]f32, N), make([]f32, N), make([]f32, N)
-	g.sediment, g.worn, g.load = make([]f32, N), make([]f32, N), make([]f32, N)
+	g.uplift, g.orogen, g.erodes, g.limit = make([]f32, N), make([]f32, N), make([]f32, N), make([]f32, N)
+	g.sediment, g.glacial, g.wave_exp = make([]f32, N), make([]f32, N), make([]f32, N)
+	g.worn, g.load = make([]f32, N), make([]f32, N)
 	g.ocean, g.lake_mask, g.seen = make([]bool, N), make([]bool, N), make([]bool, N)
 	g.next, g.rank, g.jitter = make([]i32, N), make([]i32, N), make([][2]f32, N)
 	g.scratch = make([]f32, N)
@@ -208,8 +217,9 @@ macro_grid_make :: proc(n: int) -> ^Macro_Grid {
 
 macro_grid_free :: proc(g: ^Macro_Grid) {
 	delete(g.z); delete(g.fill); delete(g.area)
-	delete(g.uplift); delete(g.erodes); delete(g.limit)
-	delete(g.sediment); delete(g.worn); delete(g.load)
+	delete(g.uplift); delete(g.orogen); delete(g.erodes); delete(g.limit)
+	delete(g.sediment); delete(g.glacial); delete(g.wave_exp)
+	delete(g.worn); delete(g.load)
 	delete(g.ocean); delete(g.lake_mask); delete(g.seen)
 	delete(g.next); delete(g.rank); delete(g.jitter); delete(g.order); delete(g.heap.items)
 	delete(g.scratch)
@@ -280,8 +290,8 @@ macro_fill_fields :: proc(g: ^Macro_Grid, provs: []Province_Kind) {
 			if provs != nil do provs[c] = p
 			strike := macro_strike_sample(g, x, y)
 			e, lim := world_rock_erodibility(at.x, at.y, g.z[c], strike, p)
-			// Mild outcrop heterogeneity keeps dendritic tributaries branching organically.
-			outcrop := math.exp(0.32*(hash01(gx, gz, world_seed + 5203) - 0.5))
+			// Stronger multi-scale outcrop heterogeneity encourages natural valley deflection & meandering.
+			outcrop := math.exp(0.42*(hash01(gx, gz, world_seed + 5203) - 0.5))
 			g.erodes[c] = e*outcrop
 			g.limit[c] = lim
 		}
@@ -290,7 +300,7 @@ macro_fill_fields :: proc(g: ^Macro_Grid, provs: []Province_Kind) {
 
 // ---- Stage 0: Initial Organic Continental Relief from Known ---------------------------------
 
-PRE_SEA_RISE :: f32(55)   // m: land carved at glacial lowstand, then drowned into Holocene rias & estuaries
+PRE_SEA_RISE :: f32(8)    // m: subtle Holocene estuary drowning (deep glacial fjords drown separately)
 
 macro_init_stage0 :: proc(g: ^Macro_Grid) {
 	n := g.n
@@ -312,8 +322,7 @@ macro_init_stage0 :: proc(g: ^Macro_Grid) {
 	@(static) init_ctx: Init
 	init_ctx = {g, base_h, base_thick, base_up, island_h, g.strike_x, g.strike_y}
 
-	// Pass 1: Sample Known directly (Milestone 1A already warps/smooths Known and aligns vents &
-	// offshore archipelago islands), adding at most a tiny <=1 km micro-ripple so coastlines, vents,
+	// Pass 1: Sample Known directly with tiny <=1 km micro-ripple so coastlines, vents,
 	// provinces and offshore islands stay accurately aligned.
 	crew_run(n, proc(id, lo, hi: int) {
 		ctx := &init_ctx
@@ -328,23 +337,22 @@ macro_init_stage0 :: proc(g: ^Macro_Grid) {
 			k, inl := known_clamped(we, ws)
 			ctx.base_h[c] = k.h
 			ctx.base_thick[c] = k.thick
-			// Preserve small offshore islands (!m.large) before continental smoothing blurs them.
 			if k.h > 5 && inl <= 0 do ctx.island_h[c] = k.h
-			// Mean uplift over the regional history's last 4 Myr (mm/yr -> m/yr), balanced for ~1 Myr macro carving.
+			// Mean uplift over the regional history's last 4 Myr (mm/yr -> m/yr), grounded in real
+			// Earth orogen rates (0.6-1.4 mm/yr active belts vs ~0 in quiescent basins/plains).
 			rates := past_at({we, ws})
 			mean_mm: f32
 			for r in rates do mean_mm += r/PAST
-			u := clamp(mean_mm*0.00032, -0.00018, 0.00055)
-			if k.row == 4 do u = max(u, 0.00026)           // active collision belt keeps rising
-			if k.front < 1e3 && abs(k.front) < 55 && k.cont do u = max(u, 0.00018)   // continental arc uplift
-			if k.thick > 39 && k.cont do u = max(u, 0.00014)
+			u := clamp(mean_mm*0.00045, -0.00018, 0.00075)
+			if k.row == 4 do u = max(u, 0.00045)                                      // active collision belt
+			if k.front < 1e3 && abs(k.front) < 55 && k.cont do u = max(u, 0.00038)    // continental arc belt
+			if k.thick > 39 && k.cont do u = max(u, 0.00025)
 			ctx.base_up[c] = u
 			st := continent_strike_km(we, ws)
 			ctx.strike_x[c], ctx.strike_y[c] = st.x, st.y
 		}
 	})
 
-	// Light smoothing on base plate fields (~2.5-4 km) now that Known is already smooth & warped.
 	box_blur(base_h, g.scratch, n, 1, 2)
 	box_blur(base_thick, g.scratch, n, 2, 2)
 	box_blur(base_up, g.scratch, n, 2, 2)
@@ -352,8 +360,10 @@ macro_init_stage0 :: proc(g: ^Macro_Grid) {
 	box_blur(g.strike_y, g.scratch, n, 6, 2)
 	box_blur(island_h, g.scratch, n, 1, 1)
 
-	// Pass 2: Synthesize strike-aligned tectonic mountain ranges, structural rift basins, coastal
-	// sinuosity and broad continental shelves on top of the smoothed plate foundation.
+	// Pass 2: Synthesize bimodal real-Earth tectonics:
+	//   - Sharp asymmetric fault-block & thrust-front cordilleras (active orogens, 0.8-3.2 mm/yr uplift)
+	//   - Broad, low-relief sedimentary/coastal plains (~0 uplift, zero constant pillow-hill noise)
+	//   - Elongated strike-parallel structural grabens/rift troughs hosting natural finger lakes
 	crew_run(n, proc(id, lo, hi: int) {
 		ctx := &init_ctx
 		g, n := ctx.g, ctx.g.n
@@ -367,70 +377,98 @@ macro_init_stage0 :: proc(g: ^Macro_Grid) {
 			st := linalg.normalize0([2]f32{ctx.strike_x[c], ctx.strike_y[c]})
 			if st == {} do st = {1, 0}
 			k, _ := known_clamped(at.x, at.y)
+			prov := continent_province_km(at.x, at.y)
 
 			// Tectonic strike coordinates (stretched along mountain chain strike for real linear cordilleras).
 			along := wx*f64(st.x) + wz*f64(st.y)
 			across := wx*f64(-st.y) + wz*f64(st.x)
-			// Organic curving of structural fold axes.
-			bend := 24_000*f64(fbm(wx, wz, 130_000, 2048, 3, world_seed + 5110))
-			r_main := ridged_fbm(along/3.6, across + bend, 54_000, 2048, 4, world_seed + 5111)
-			r_fine := ridged_fbm(along/2.6, across + bend*0.6, 18_000, 2048, 3, world_seed + 5112)
-			belt := 0.65*r_main + 0.35*r_fine
+			bend := 20_000*f64(fbm(wx, wz, 110_000, 2048, 3, world_seed + 5110))
+			r_main := ridged_fbm(along/3.0, across + bend, 34_000, 2048, 4, world_seed + 5111)
+			r_fine := ridged_fbm(along/2.0, across + bend*0.6, 12_000, 2048, 3, world_seed + 5112)
+			// Asymmetric fault-block escarpment profile across strike (steep thrust/fault scarp + dip ramp).
+			f_ph := (across + bend*0.85)/36_000.0 + 0.35*f64(fbm(wx, wz, 58_000, 2048, 2, world_seed + 5113))
+			ft := f32(f_ph - math.floor(f_ph))
+			scarp := math.pow(clamp(ft, 0, 1), 0.36)*(1 - smoothstep(0.74, 1.0, ft))
+			belt := 0.45*r_main + 0.30*r_fine + 0.25*scarp
 
-			// Orogenic mountain-building weight: thick continental crust, collision belts, active arcs, high relief.
-			orogen := smoothstep(32.5, 42.5, thick)
-			if k.row == 4 do orogen = max(orogen, 0.72)
-			if k.front < 1e3 && abs(k.front) < 70 && k.cont do orogen = max(orogen, 0.52*(1 - abs(k.front)/70))
-			orogen = clamp(orogen + 0.28*smoothstep(600, 2200, h), 0, 1.25)
+			// Orogenic intensity: strictly concentrated on actual mountain cores (~30-40% of land),
+			// leaving Coastal_Plain, low Sedimentary_Basin, and low foreland foothills genuinely
+			// quiet so flat <1° alluvial plains stand beside razor-sharp alpine ranges!
+			orogen := smoothstep(35.5, 44.5, thick)*0.95
+			if k.row == 4 do orogen = max(orogen, 0.78)
+			if k.front < 1e3 && abs(k.front) < 55 && k.cont do orogen = max(orogen, 0.65*(1 - abs(k.front)/55))
+			if prov == .Granite_Batholith || prov == .Volcanic_Arc {
+				orogen = max(orogen, 0.35 + 0.50*smoothstep(380, 1500, h))
+			} else if prov == .Fold_Belt {
+				orogen = max(orogen*0.82, 0.72*smoothstep(420, 1450, h))
+			} else if prov == .Craton_Shield || prov == .Flood_Basalt {
+				orogen = max(orogen*0.45, 0.25*smoothstep(550, 1500, h))
+			} else if prov == .Coastal_Plain {
+				orogen = 0
+			} else if prov == .Sedimentary_Basin {
+				orogen *= 0.14*smoothstep(350, 950, h)
+			}
+			orogen = clamp(orogen + 0.22*smoothstep(950, 2200, h), 0, 1.20)
+			g.orogen[c] = orogen
 
-			// Broad continental relief vs coastal shelves.
-			land_mask := smoothstep(-140, 160, h)
+			land_mask := smoothstep(-140, 140, h)
 			subside := f32(0)
 			if land_mask > 0 {
-				// Mean-balanced strike-aligned mountain chains: raises sharp cordillera crests and carves
-				// longitudinal structural valleys, gently tapered above 3,400 m (glacial/gravitational buzzsaw).
-				buzzsaw := smoothstep(5200, 2600, h)
-				mountain_relief := (240 + 1080*orogen)*(belt - 0.30)*land_mask*(0.35 + 0.65*buzzsaw)
-				trough_n := fbm(along/3.0, across + bend, 66_000, 2048, 3, world_seed + 5115)
-				valley_cut := 280*orogen*smoothstep(-0.12, -0.62, trough_n)*land_mask
-				// Tectonic rift grabens, intermontane fault troughs & shield depressions (hosts for real continental lakes).
+				// Zero constant rolling-hill floor on flat plains (6 m); crisp mid-scale relief in mountain belts.
+				buzzsaw := smoothstep(3500, 1700, h)
+				mountain_relief := (6 + 240*orogen)*(belt - 0.30)*land_mask*(0.40 + 0.60*buzzsaw)
+				trough_n := fbm(along/2.6, across + bend, 32_000, 2048, 3, world_seed + 5115)
+				valley_cut := 155*orogen*smoothstep(-0.10, -0.58, trough_n)*land_mask
+
+				// Active fault-controlled structural rift, foreland sag & piedmont graben lake basins
+				// (hosts genuine 1.4-2.1% continental lakes preserved by clear-water sill armoring).
 				basin := f32(0)
-				if k.cont && h > 45 {
-					// Elongated strike-aligned structural basin pockets (like Baikal / Biwa / Tahoe / East African rifts).
-					bn := fbm(along/2.4, across + bend*0.4, 62_000, 2048, 3, world_seed + 5118)
-					rift_boost := f32(1.5) if k.row == 5 else f32(1.15) if (thick <= 36.5 && ctx.base_up[c] <= 0.00018) else f32(0.85)
-					if bn < -0.24 {
-						b_str := smoothstep(-0.24, -0.62, bn)*smoothstep(45, 320, h)*rift_boost
-						basin = 360*b_str
-						subside = 0.00018*b_str   // active structural subsidence sustains deep rift/intermontane lakes
+				if k.cont && h > 16 {
+					bn := fbm(along/2.6, across*1.22 + bend*0.35, 66_000, 2048, 3, world_seed + 5118)
+					rift_boost := f32(1.60) if k.row == 5 else f32(1.30) if (prov == .Sedimentary_Basin || prov == .Coastal_Plain) else f32(1.05)
+					low_fav := smoothstep(16, 65, h)*smoothstep(0.85, 0.18, orogen)
+					if bn < -0.10 {
+						b_str := smoothstep(-0.10, -0.44, bn)*low_fav*rift_boost
+						basin += 215*b_str
+						subside += 0.00038*b_str
+					}
+					bn2 := fbm(along/2.4, across*1.35 + bend*0.25, 28_000, 2048, 2, world_seed + 5119)
+					if bn2 < -0.19 {
+						b2_str := smoothstep(-0.19, -0.49, bn2)*smoothstep(20, 105, h)*smoothstep(0.95, 0.28, orogen)
+						basin += 185*b2_str
+						subside += 0.00030*b2_str
 					}
 				}
-				// Coastal sinuosity: bays, capes, peninsulas & offshore skerries.
-				coast_band := smoothstep(-380, -30, h)*(1 - smoothstep(160, 620, h))
-				coast_n := 140*fbm(wx, wz, 26_000, 2048, 4, world_seed + 5120) + 52*fbm(wx, wz, 8_000, 2048, 2, world_seed + 5121)
+				// Regime-modulated coastal sinuosity (clean natural bays & beaches without Swiss-cheese shreds).
+				coast_scale := f32(0.26) if prov == .Coastal_Plain else f32(0.65)
+				coast_band := smoothstep(-260, -20, h)*(1 - smoothstep(120, 440, h))*coast_scale
+				coast_n := 36*fbm(wx, wz, 34_000, 2048, 3, world_seed + 5120) + 10*fbm(wx, wz, 10_000, 2048, 2, world_seed + 5121)
 				h += mountain_relief - valley_cut - basin + coast_n*coast_band
 			} else {
-				// Gentle underwater shelf and bathymetric roughness (ridges & seamounts).
-				h += 110*fbm(wx, wz, 48_000, 2048, 3, world_seed + 5125)
+				h += 80*fbm(wx, wz, 48_000, 2048, 3, world_seed + 5125)
 			}
 
-			// Continental shelf smoothing: keep stretched continental crust shallow (-15..-180 m) before slope drop.
-			if k.cont && h < 0 && h > -600 {
+			// Keep shallow shelves smooth on passive margins, while active mountain coasts drop cleanly.
+			if k.cont && h < 0 && h > -600 && orogen < 0.35 {
 				h = math.lerp(h, -15 - 150*smoothstep(0, -600, h), f32(0.35))
 			}
 
-			// Pre-raise land & shallow shelf by PRE_SEA_RISE so final Holocene sea rise carves realistic rias.
 			h += PRE_SEA_RISE*smoothstep(-200, 40, h)
 			g.z[c] = h
-			g.uplift[c] = ctx.base_up[c]*(0.50 + 0.80*belt)*smoothstep(5400, 2600, h) - subside
+
+			// Active-orogen uplift (0.6..1.7 mm/yr in mountain spines) vs quiescent basins/plains (~0..0.05 mm/yr).
+			oro_up := orogen*(0.00048 + 0.00084*clamp(belt, 0, 1.20))
+			plain_damp := f32(0.05) if (prov == .Coastal_Plain || (prov == .Sedimentary_Basin && orogen < 0.12)) else f32(0.25) if (orogen < 0.22) else f32(1.0)
+			u_tot := (ctx.base_up[c]*plain_damp + oro_up) - subside
+			g.uplift[c] = clamp(u_tot, -0.00046, 0.00175)
 		}
 	})
 
-	// Pass 3: Emplace `known.vents` stratovolcanoes (both continental arc volcanoes and offshore islands!).
+	// Pass 3: Emplace `known.vents` stratovolcanoes (continental arc peaks & offshore volcanic islands).
 	for v, vi in known.vents {
 		if v.built < 250 do continue
 		r_km := clamp(foot(v)*0.65, 5.5, 22.0)
-		vh := clamp(v.built*0.60, 220, 1950)
+		vh := clamp(v.built*0.55, 220, 1750)
 		step_km := f32(CONTINENT_SIDE/1000.0)/f32(n)
 		half_km := f32(CONTINENT_SIDE/2000.0)
 		cx := int((v.at.x + half_km)/step_km)
@@ -439,8 +477,7 @@ macro_init_stage0 :: proc(g: ^Macro_Grid) {
 		caldera := v.built > 1250 && v.born > 0.8
 		caldera_r := clamp(0.24*r_km, 2.2, 5.2)
 		base_z := g.z[clamp(cy, 0, n - 1)*n + clamp(cx, 0, n - 1)]
-		// Anchor volcano summit to realistic continental/island height (capped so stratovolcanoes stay ~2,500-4,600 m).
-		peak_h := max(v.top + PRE_SEA_RISE, base_z + vh) if base_z < 0 else min(base_z + vh, clamp(max(v.top + 550, base_z + vh*0.65), 600, 4500))
+		peak_h := max(v.top + PRE_SEA_RISE, base_z + vh) if base_z < 0 else min(base_z + vh, clamp(max(v.top + 450, base_z + vh*0.65), 650, 3900))
 		rise := max(peak_h - base_z, 0)
 		if rise < 80 do continue
 		for y in max(cy - rad, 0)..=min(cy + rad, n - 1) do for x in max(cx - rad, 0)..=min(cx + rad, n - 1) {
@@ -449,15 +486,18 @@ macro_init_stage0 :: proc(g: ^Macro_Grid) {
 			dist := math.hypot(dx, dy)
 			if dist >= r_km do continue
 			angle := math.atan2(dy, dx)
-			ribs := 1 + 0.10*math.sin(angle*7 + f32(vi)*1.7) + 0.06*math.cos(angle*13 + f32(vi))
+			ribs := 1 + 0.11*math.sin(angle*7 + f32(vi)*1.7) + 0.07*math.cos(angle*13 + f32(vi))
 			q := clamp(dist/(r_km*ribs), 0, 1)
-			cone_h := base_z + rise*math.pow(1 - q, 1.45)
+			cone_h := base_z + rise*math.pow(1 - q, 1.55)
 			if caldera && dist < caldera_r {
 				bowl := smoothstep(caldera_r, caldera_r*0.45, dist)
-				cone_h -= 320*bowl
+				cone_h -= 340*bowl
 			}
 			c := y*n + x
-			if cone_h > g.z[c] do g.z[c] = cone_h
+			if cone_h > g.z[c] {
+				g.z[c] = cone_h
+				g.orogen[c] = max(g.orogen[c], 0.9*(1 - q))
+			}
 		}
 	}
 
@@ -611,10 +651,10 @@ macro_route :: proc(g: ^Macro_Grid, trace: f32 = 0.00012) #no_bounds_check {
 	}
 }
 
-// Airy isostatic rebound (ISOSTASY = 0.82 averaged over REBOUND_KM = 24 km via exact separable prefix sums).
-// Lifts mountain crests as valleys incise so continental cordilleras stay 2,500-4,500+ m high.
-MACRO_ISOSTASY :: f32(0.82)
-REBOUND_KM     :: f32(24.0)
+// Flexural lithosphere isostatic rebound (ISOSTASY = 0.68 over REBOUND_KM = 44 km, Watts 2001):
+// supports broad continental cordilleras without puffing up artificial 16-32 km domes.
+MACRO_ISOSTASY :: f32(0.68)
+REBOUND_KM     :: f32(44.0)
 
 macro_rebound :: proc(g: ^Macro_Grid) {
 	Reb :: struct { g: ^Macro_Grid, r: int }
@@ -655,9 +695,11 @@ macro_rebound :: proc(g: ^Macro_Grid) {
 	})
 }
 
-// Implicit stream-power bedrock incision + tectonic uplift + alluvial basin deposition + coastal deltas.
-// Concavity exponent m = 0.42 produces realistic concave continental river profiles from 4,000 m peaks to sea level.
-MACRO_ERODE :: f32(1.45e-5)
+// Implicit stream-power bedrock incision + tectonic uplift + alluvial plain/piedmont fan
+// deposition + Galloway wave-modulated coastal deltas.
+// Concavity exponent m = 0.45 with high-contrast hard/soft rock erodibility produces both
+// steep 15-35° incised mountain ranges AND flat <1° alluvial foreland plains.
+MACRO_ERODE :: f32(2.20e-5)
 
 macro_erode :: proc(g: ^Macro_Grid, dt: f32, deposit: bool, keep_lakes: bool) #no_bounds_check {
 	n := g.n
@@ -669,9 +711,8 @@ macro_erode :: proc(g: ^Macro_Grid, dt: f32, deposit: bool, keep_lakes: bool) #n
 	for ci in g.order {
 		c := int(ci)
 		r := g.next[c]
-		// Outer continental edge cells stay pinned to gentle regional evolution (no sea-level cliff).
 		if r == MACRO_OUT {
-			g.z[c] += g.uplift[c]*dt*0.25
+			g.z[c] += g.uplift[c]*dt*0.18
 			continue
 		}
 		below, run := f32(0), g.d
@@ -679,68 +720,130 @@ macro_erode :: proc(g: ^Macro_Grid, dt: f32, deposit: bool, keep_lakes: bool) #n
 			below, run = g.z[r], macro_span(g, c, int(r))
 		}
 		was := g.z[c]
-		// Submerged depression floor (below its spill sill and below its downstream receiver):
-		// standing lake water protects the floor from fluvial incision; it evolves only by
-		// tectonic subsidence/uplift and upstream delta/alluvial infill, while its outlet rim erodes!
+		// Dynamic glacial/orogenic buzzsaw: real cordilleras self-limit around 3.2-4.2 km
+		// via gravitational collapse & alpine frost/glacial erosion.
+		up_rate := g.uplift[c]
+		if up_rate > 0 do up_rate *= smoothstep(3950, 1750, was)
 		if g.fill[c] > was + 1.0 && (was < below || (keep_lakes && g.lake_mask[c])) {
-			g.z[c] = was + g.uplift[c]*dt*0.55
+			g.z[c] = was + up_rate*dt*0.45
 			continue
 		}
-		lifted := was + g.uplift[c]*dt
-		// Stream power with m = 0.42 concavity (Whipple & Tucker 1999).
-		f := MACRO_ERODE*g.erodes[c]*math.pow(g.area[c], 0.42)*dt/run
+		lifted := was + up_rate*dt
+		// Clear-water lake outlet armoring (Sklar & Dietrich 2001): sediment-trapping lakes
+		// discharge clear water with minimal abrasive bedload, protecting bedrock & moraine sills
+		// from being sliced dry during subsequent fluvial steps!
+		sill_armor := f32(1.0)
+		if keep_lakes && !g.lake_mask[c] {
+			cx, cy := c%n, c/n
+			if cx > 0 && cy > 0 && cx < n - 1 && cy < n - 1 {
+				if g.lake_mask[c - 1] || g.lake_mask[c + 1] || g.lake_mask[c - n] || g.lake_mask[c + n] ||
+				   g.lake_mask[c - n - 1] || g.lake_mask[c - n + 1] || g.lake_mask[c + n - 1] || g.lake_mask[c + n + 1] {
+					sill_armor = 0.04
+				}
+			}
+		}
+		// Stream power with m = 0.45 concavity (Whipple & Tucker 1999).
+		f := MACRO_ERODE*g.erodes[c]*sill_armor*math.pow(g.area[c], 0.45)*dt/run
 		z_new := (lifted + f*below)/(1 + f)
-		z_new = clamp(z_new, below + 0.0002*run, below + g.limit[c]*run)
+		z_new = clamp(z_new, below + 0.00012*run, below + g.limit[c]*run)
 		g.z[c] = z_new
 		cut := max(lifted - z_new, 0)
 		g.worn[c] = cut
 		g.load[c] = cut*d2
 	}
 
-	// Accumulate eroded sediment volume downstream and deposit alluvium in low-gradient basins & deltas.
+	// Accumulate eroded sediment volume downstream, grade flat alluvial valley floors & piedmont
+	// fans where mountain rivers hit gentle basins, and build wave-modulated coastal deltas.
 	if deposit {
 		#reverse for ci in g.order {
 			c := int(ci)
 			r := g.next[c]
 			if g.load[c] <= 0 do continue
-			// Alluvial deposition in gentle foreland basins, broad valleys, and lake inlets.
 			if r >= 0 {
 				run := macro_span(g, c, int(r))
 				slope := max(g.z[c] - g.z[r], 0)/run
 				in_lake := keep_lakes && g.lake_mask[c] && g.fill[c] > g.z[c] + 0.5
-				if in_lake || slope < 0.018 {
-					// Transport capacity drops sharply as slope flattens -> sediment builds broad fertile plains.
+				if in_lake || slope < 0.026 {
 					area_km2 := g.area[c]/1e6
-					cap := f32(2.6e7)*math.pow(max(area_km2, 0.25), 1.02)*max(slope, 0.00012)*(dt/25000.0)
+					cap := f32(1.4e7)*math.pow(max(area_km2, 0.25), 1.02)*max(slope, 0.00008)*(dt/22000.0)
 					excess := g.load[c] if in_lake else max(g.load[c] - cap, 0)
 					if excess > 0 {
-						take_frac := f32(0.45) if in_lake else f32(0.28)*smoothstep(0.018, 0.001, slope)
-						dep := min(excess*take_frac/d2, 2.2 if in_lake else 1.5)
-						// Never build a dam higher than the lowest upstream valley rim.
-						if !in_lake do dep = min(dep, max(0.0045*run - max(g.z[c] - g.z[r], 0), 0.18))
+						take_frac := f32(0.45) if in_lake else f32(0.46)*smoothstep(0.026, 0.001, slope)
+						dep := min(excess*take_frac/d2, 3.0 if in_lake else 5.2)
+						if !in_lake do dep = min(dep, max(0.0022*run - max(g.z[c] - g.z[r], 0), 0.35))
 						if dep > 0 {
-							g.z[c] += dep
-							g.sediment[c] += dep
-							g.worn[c] -= dep
-							g.load[c] = max(g.load[c] - dep*d2, 0)
+							// Piedmont alluvial fan / braided floodplain lateral spreading when a river
+							// exits steep foothills onto a gentle foreland basin (grades broad <1° plains).
+							if !in_lake && area_km2 >= 16.0 && slope < 0.015 {
+								cx, cy := c%n, c/n
+								spread_dep := dep*0.48
+								core_dep := dep - spread_dep
+								g.z[c] += core_dep
+								g.sediment[c] += core_dep
+								g.worn[c] -= core_dep
+								// Distribute fan/floodplain alluvium across lower/level neighbors within radius 1..2.
+								rad := 2 if area_km2 >= 90.0 else 1
+								cnt := 0
+								for dy in -rad..=rad do for dx in -rad..=rad {
+									if dx == 0 && dy == 0 do continue
+									nx, ny := cx + dx, cy + dy
+									if nx < 1 || ny < 1 || nx >= n - 1 || ny >= n - 1 do continue
+									nb := ny*n + nx
+									if !g.ocean[nb] && !g.lake_mask[nb] && g.z[nb] <= g.z[c] + 10.0 && g.orogen[nb] < 0.35 {
+										cnt += 1
+									}
+								}
+								if cnt > 0 {
+									each := min(spread_dep/f32(cnt), 2.2)
+									used := f32(0)
+									for dy in -rad..=rad do for dx in -rad..=rad {
+										if dx == 0 && dy == 0 do continue
+										nx, ny := cx + dx, cy + dy
+										if nx < 1 || ny < 1 || nx >= n - 1 || ny >= n - 1 do continue
+										nb := ny*n + nx
+										if !g.ocean[nb] && !g.lake_mask[nb] && g.z[nb] <= g.z[c] + 10.0 && g.orogen[nb] < 0.35 {
+											// Grade neighbors gently toward river level (flattening braided plains).
+											gap := max(g.z[c] + 1.5 - g.z[nb], 0.15)
+											add := min(each, gap*0.65)
+											g.z[nb] += add
+											g.sediment[nb] += add
+											g.worn[nb] -= add
+											used += add
+										}
+									}
+									g.load[c] = max(g.load[c] - (core_dep + used)*d2, 0)
+								} else {
+									g.z[c] += spread_dep
+									g.sediment[c] += spread_dep
+									g.worn[c] -= spread_dep
+									g.load[c] = max(g.load[c] - dep*d2, 0)
+								}
+							} else {
+								g.z[c] += dep
+								g.sediment[c] += dep
+								g.worn[c] -= dep
+								g.load[c] = max(g.load[c] - dep*d2, 0)
+							}
 						}
 					}
 				}
 				g.load[r] += g.load[c]
-			} else if r == -1 && g.area[c] >= 150e6 {
-				// Coastal river delta progradation into shallow sea near major river mouths.
+			} else if r == -1 && g.area[c] >= 90e6 {
+				// Galloway wave-modulated coastal river delta progradation:
+				// sheltered low-wave coasts build broad flat wetland deltas; wave-pounded coasts sweep clean.
 				cx, cy := c%n, c/n
-				budget := min(g.load[c]*0.25/d2, 18.0)
-				rad := clamp(int(math.sqrt(g.area[c]/1e6)/45) + 1, 1, 4)
+				wave_mod := clamp(1.35 - 0.90*g.wave_exp[c], 0.25, 1.35)
+				budget := min(g.load[c]*0.32*wave_mod/d2, 24.0)
+				rad := clamp(int(math.sqrt(g.area[c]/1e6)/38) + 1, 1, 5)
 				for dy in -rad..=rad do for dx in -rad..=rad {
 					nx, ny := cx + dx, cy + dy
 					if nx < 1 || ny < 1 || nx >= n - 1 || ny >= n - 1 do continue
 					nb := ny*n + nx
-					if !g.ocean[nb] || g.z[nb] < -40 do continue
+					if !g.ocean[nb] || g.z[nb] < -45 do continue
 					dist := math.hypot(f32(dx), f32(dy))
 					if dist > f32(rad) + 0.5 do continue
 					w := 1 - dist/(f32(rad) + 0.8)
-					dep := min(budget*w*0.18, max(2.5 - g.z[nb], 0))
+					dep := min(budget*w*0.22, max(3.0 - g.z[nb], 0))
 					if dep > 0 {
 						g.z[nb] += dep
 						g.sediment[nb] += dep
@@ -753,7 +856,9 @@ macro_erode :: proc(g: ^Macro_Grid, dt: f32, deposit: bool, keep_lakes: bool) #n
 	macro_rebound(g)
 }
 
-// Thermal hillslope diffusion / creep: softens knife-edge single-cell noise while preserving major divides.
+// Lithology-dependent hillslope creep & alluvial plain planation:
+// keeps hard alpine ridges knife-sharp (~4-5x lower creep on fold/granite/volcanic rock)
+// while grading soft sedimentary basins and alluvial plains flat (<1°).
 macro_creep :: proc(g: ^Macro_Grid, coeff: f32) {
 	@(static) creep_g: ^Macro_Grid
 	@(static) creep_k: f32
@@ -765,13 +870,369 @@ macro_creep :: proc(g: ^Macro_Grid, coeff: f32) {
 		y0, y1 := max(lo, 1), min(hi, n - 1)
 		#no_bounds_check for y in y0..<y1 do for x in 1..<n - 1 {
 			c := y*n + x
-			if g.ocean[c] do continue
-			// Gentler creep on hard rock (low erodes), more rounding on soft sedimentary plains.
-			rate := k*clamp(g.erodes[c], 0.35, 1.5)
+			if g.ocean[c] || g.lake_mask[c] do continue
+			// Hard mountain rock hardly creeps (preserves 60-90 m crest sharpness);
+			// soft unconsolidated plains & thick alluvium grade smoothly flat!
+			rate: f32
+			if g.sediment[c] > 6.0 || (g.erodes[c] > 1.35 && g.orogen[c] < 0.25) {
+				rate = min(k*1.65, 0.16)
+			} else if g.orogen[c] > 0.35 || g.erodes[c] < 0.80 {
+				rate = k*0.18*clamp(g.erodes[c], 0.25, 0.90)
+			} else {
+				rate = k*0.55*clamp(g.erodes[c], 0.45, 1.30)
+			}
 			lap := old[c - 1] + old[c + 1] + old[c - n] + old[c + n] - 4*old[c]
 			g.z[c] = old[c] + rate*lap
 		}
 	})
+}
+
+// Fast 16-direction coastal fetch / wave exposure field (0..1), weighted toward prevailing swell.
+// Runs on a 256 x 256 proxy grid (~4 km cells, < 10 ms) and bilinearly upsamples to n x n.
+macro_compute_wave_exp :: proc(ocean: []bool, out: []f32, n: int) {
+	M :: 256
+	scale := max(n/M, 1)
+	oc_m := make([]bool, M*M)
+	exp_m := make([]f32, M*M)
+	defer { delete(oc_m); delete(exp_m) }
+
+	for my in 0..<M do for mx in 0..<M {
+		sea_cnt := 0
+		y0, x0 := my*scale, mx*scale
+		for dy in 0..<scale do for dx in 0..<scale {
+			if ocean[(y0 + dy)*n + (x0 + dx)] do sea_cnt += 1
+		}
+		oc_m[my*M + mx] = sea_cnt*2 >= scale*scale
+	}
+
+	bearing := math.to_radians(f32(world_frame.wind))
+	wind_from := [2]f32{math.sin(bearing), -math.cos(bearing)}
+	dirs: [16][2]f32
+	wts: [16]f32
+	w_sum := f32(0)
+	for k in 0..<16 {
+		a := f32(k)*2*math.PI/16.0
+		d := [2]f32{math.cos(a), math.sin(a)}
+		dirs[k] = d
+		// Prevailing swell direction carries more wave energy, while open ocean from any azimuth still beats cliffs.
+		wts[k] = 0.55 + 0.45*max(linalg.dot(d, wind_from), 0)
+		w_sum += wts[k]
+	}
+
+	MAX_STEPS :: 42   // ~170 km open-water fetch
+	for my in 0..<M do for mx in 0..<M {
+		if oc_m[my*M + mx] {
+			exp_m[my*M + mx] = 1.0
+			continue
+		}
+		// Only coastal-belt cells (within ~16 km of ocean) need ray-marching; deep interior is 0.
+		near_sea := false
+		for dy in -4..=4 {
+			ny := my + dy
+			if ny < 0 || ny >= M do continue
+			for dx in -4..=4 {
+				nx := mx + dx
+				if nx >= 0 && nx < M && oc_m[ny*M + nx] { near_sea = true; break }
+			}
+			if near_sea do break
+		}
+		if !near_sea do continue
+		score := f32(0)
+		for k in 0..<16 {
+			dx, dy := dirs[k].x, dirs[k].y
+			// First step past immediate shoreline into open water (up to 3 cells), then count open fetch.
+			reach := 0
+			in_sea := false
+			for s in 1..=MAX_STEPS {
+				px := int(math.round(f32(mx) + dx*f32(s)))
+				py := int(math.round(f32(my) + dy*f32(s)))
+				if px < 0 || py < 0 || px >= M || py >= M {
+					if in_sea do reach = MAX_STEPS
+					break
+				}
+				if oc_m[py*M + px] {
+					in_sea = true
+					reach += 1
+				} else if in_sea || s > 2 {
+					break
+				}
+			}
+			score += wts[k]*math.sqrt(f32(reach)/f32(MAX_STEPS))
+		}
+		exp_m[my*M + mx] = clamp(score/w_sum*1.75, 0, 1)
+	}
+
+	// Bilinear upsample M x M -> n x n.
+	for y in 0..<n do for x in 0..<n {
+		u := clamp((f32(x) + 0.5)*f32(M)/f32(n) - 0.5, 0, f32(M - 1))
+		v := clamp((f32(y) + 0.5)*f32(M)/f32(n) - 0.5, 0, f32(M - 1))
+		i, j := min(int(u), M - 2), min(int(v), M - 2)
+		fx, fy := u - f32(i), v - f32(j)
+		k := j*M + i
+		out[y*n + x] = math.lerp(math.lerp(exp_m[k], exp_m[k + 1], fx), math.lerp(exp_m[k + M], exp_m[k + M + 1], fx), fy)
+	}
+}
+
+// Active-margin wave-cut coastal cliff retreat & smooth headland straightening (Sunamura 1992):
+// trims narrow 1-cell jagged spikes, removes low wave-beaten talus aprons in front of active
+// mountain fronts so coastal ranges rise boldly from the surf (coast 0-2 km p90 -> 130-165 m),
+// while leaving sheltered passive coastal plains completely smooth and intact.
+macro_coast_retreat :: proc(g: ^Macro_Grid, strength: f32) {
+	n := g.n
+	copy(g.scratch, g.z)
+	#no_bounds_check for y in 2..<n - 2 do for x in 2..<n - 2 {
+		c := y*n + x
+		if g.ocean[c] || g.lake_mask[c] do continue
+		sea_cnt := int(g.ocean[c - 1]) + int(g.ocean[c + 1]) + int(g.ocean[c - n]) + int(g.ocean[c + n])
+		we := g.wave_exp[c]
+		z0 := g.scratch[c]
+		// Trim exposed 1-cell jagged headland spikes (surrounded on 3+ sides by sea) smoothly,
+		// keeping natural bays & headlands without sawtooth lace.
+		if sea_cnt >= 3 && z0 < PRE_SEA_RISE + 55.0 && g.sediment[c] < 10.0 {
+			g.z[c] = min(z0 - 18.0*strength, PRE_SEA_RISE - 4.0)
+			continue
+		}
+		// Check highest upland ground within 2-3 cells inland behind this coastal cell.
+		hi_back := z0
+		for dy in -2..=2 do for dx in -2..=2 {
+			nb := (y + dy)*n + (x + dx)
+			if !g.ocean[nb] && g.scratch[nb] > hi_back do hi_back = g.scratch[nb]
+		}
+		// Active-margin sea-cliff steepening (Sunamura 1992): on wave-beaten coasts backed by
+		// hills/mountains (>80 m within 1-2 km), steepen coastal bluffs across the outer 1-2 km band.
+		near_sea := sea_cnt > 0
+		if !near_sea {
+			for dy in -2..=2 do for dx in -2..=2 {
+				if g.ocean[(y + dy)*n + (x + dx)] { near_sea = true; break }
+			}
+		}
+		if near_sea && we > 0.16 && hi_back > 75.0 && g.sediment[c] < 16.0 {
+			// Wave-cut cliff toe retreat on exposed active mountain coasts: trims low narrow
+			// talus aprons in front of >120 m bluffs so sea cliffs rise boldly from the surf.
+			if sea_cnt >= 1 && z0 < 48.0 && g.orogen[c] > 0.12 && hi_back > 125.0 {
+				g.z[c] = PRE_SEA_RISE - 5.0
+			} else if z0 > PRE_SEA_RISE + 3.0 && z0 < 300.0 {
+				bluff := min(hi_back*0.88, z0 + 92.0)
+				w_coast := f32(1.0) if sea_cnt > 0 else f32(0.72)
+				g.z[c] = math.lerp(z0, bluff, clamp(0.65*strength*we*w_coast, 0, 0.74))
+			}
+		}
+	}
+}
+
+// Helper: true if cell c or any of its 8 immediate neighbors belongs to a protected lake basin.
+macro_near_lake :: #force_inline proc(g: ^Macro_Grid, c: int) -> bool #no_bounds_check {
+	n := g.n
+	if g.lake_mask[c] do return true
+	x, y := c%n, c/n
+	if x <= 0 || y <= 0 || x >= n - 1 || y >= n - 1 do return false
+	return g.lake_mask[c - 1] || g.lake_mask[c + 1] || g.lake_mask[c - n] || g.lake_mask[c + n] ||
+		g.lake_mask[c - n - 1] || g.lake_mask[c - n + 1] || g.lake_mask[c + n - 1] || g.lake_mask[c + n + 1]
+}
+
+// Fluvial floodplain lateral planation & soft alluvial basin grading:
+// meandering rivers (>=14 km^2, low gradient) plane flat 1-4 km braided floodplains beside
+// their channels (HAND < 15 m, slope < 1°), and quiet low-orogen coastal/sedimentary basins
+// grade flat while steep mountain ranges, active sea cliffs, and lake rims stay sharp & untouched!
+macro_alluvial_grade :: proc(g: ^Macro_Grid, smooth_passes: int) {
+	n := g.n
+	N := n*n
+	copy(g.scratch, g.z)
+
+	// 1. Lateral alluvial floodplain & piedmont fan planation around low-gradient trunk rivers.
+	#no_bounds_check for ci in g.order {
+		c := int(ci)
+		if g.ocean[c] || macro_near_lake(g, c) do continue
+		area_km2 := g.area[c]/1e6
+		if area_km2 < 14.0 do continue
+		r := g.next[c]
+		if r == MACRO_OUT do continue
+		below := f32(0) if r < 0 else g.scratch[r]
+		run := g.d if r < 0 else macro_span(g, c, int(r))
+		sl := max(g.scratch[c] - below, 0)/run
+		if sl > 0.020 || g.scratch[c] > 850.0 do continue
+
+		zc := g.scratch[c]
+		cx, cy := c%n, c/n
+		rad := 3 if area_km2 >= 380.0 else 2 if area_km2 >= 80.0 else 1
+		max_cut_h := f32(44.0) if area_km2 >= 200.0 else f32(30.0)
+		for dy in -rad..=rad do for dx in -rad..=rad {
+			if dx == 0 && dy == 0 do continue
+			nx, ny := cx + dx, cy + dy
+			if nx < 1 || ny < 1 || nx >= n - 1 || ny >= n - 1 do continue
+			nb := ny*n + nx
+			if g.ocean[nb] || macro_near_lake(g, nb) || g.orogen[nb] > 0.28 do continue
+			dist_c := math.hypot(f32(dx), f32(dy))
+			if dist_c > f32(rad) + 0.35 do continue
+			zn := g.z[nb]
+			target := zc + 0.0018*dist_c*g.d
+			if zn > target && zn < zc + max_cut_h {
+				w := (1.0 - dist_c/(f32(rad) + 0.90))*smoothstep(0.28, 0.04, g.orogen[nb])*smoothstep(0.020, 0.002, sl)
+				new_z := math.lerp(zn, target, clamp(w*0.72, 0, 0.76))
+				g.z[nb] = new_z
+				g.sediment[nb] = max(g.sediment[nb], 11.0*w)
+			}
+		}
+	}
+
+	// 2. Selective lowland basin & coastal plain planation (preserves mountain ranges, active coastal bluffs & lake sills!).
+	for _ in 0..<smooth_passes {
+		copy(g.scratch, g.z)
+		@(static) ag_g: ^Macro_Grid
+		ag_g = g
+		crew_run(n, proc(id, lo, hi: int) {
+			g := ag_g
+			n, old := g.n, g.scratch
+			d2 := 2*g.d
+			y0, y1 := max(lo, 1), min(hi, n - 1)
+			#no_bounds_check for y in y0..<y1 do for x in 1..<n - 1 {
+				c := y*n + x
+				if g.ocean[c] || macro_near_lake(g, c) do continue
+				if g.orogen[c] > 0.20 && g.sediment[c] < 6.0 do continue
+				if old[c] > 380.0 && g.sediment[c] < 8.0 do continue
+				// Keep wave-beaten active coastal cliffs crisp (do not flatten coastal headlands!).
+				if g.wave_exp[c] > 0.24 && g.orogen[c] > 0.12 && old[c] > 25.0 do continue
+				sl := math.hypot(old[c + 1] - old[c - 1], old[c + n] - old[c - n])/d2
+				if sl > 0.068 do continue
+				plain_w := max(smoothstep(0.20, 0.02, g.orogen[c])*smoothstep(380, 100, old[c]), smoothstep(4.5, 16.0, g.sediment[c]))
+				rate := 0.19*plain_w*smoothstep(0.068, 0.014, sl)
+				if rate <= 0.005 do continue
+				sum, wsum := f32(0), f32(0)
+				for off in ([4]int{-1, 1, -n, n}) {
+					nb := c + off
+					if !g.ocean[nb] && !g.lake_mask[nb] {
+						sum += old[nb]
+						wsum += 1
+					}
+				}
+				if wsum >= 2 {
+					avg := sum/wsum
+					if g.area[c] >= 20e6 && avg > old[c] do continue
+					g.z[c] = math.lerp(old[c], avg, rate)
+				}
+			}
+		})
+	}
+	_ = N
+}
+
+// Quaternary glacial carving pass (Harbor 1992 / MacGregor 2000 ice-flux proxy, landforms.md §5):
+// accumulates Pleistocene ice above the LGM snowline (~7.5 °C colder), concentrates basal sliding
+// overdeepening near the ELA / piedmont ablation zone (carving 80-250 m deep elongated finger lakes
+// & coastal fjords!), and builds broad terminal moraine amphitheaters across glacier snouts.
+macro_glaciate :: proc(g: ^Macro_Grid, passes: int) {
+	n := g.n
+	N := n*n
+	cell_km2 := (g.d*g.d)/1e6
+	ice := make([]f32, N)
+	dz := make([]f32, N)
+	defer { delete(ice); delete(dz) }
+
+	for _ in 0..<passes {
+		macro_route(g, trace = 0.00008)
+		slice.fill(ice, 0)
+		slice.fill(dz, 0)
+
+		// 1. Local LGM snow mass balance above paleosnowline (~7.5 °C Ice Age cooling).
+		#no_bounds_check for ci in g.order {
+			c := int(ci)
+			at := macro_km(c%n, c/n, n)
+			lat, _ := climate_latitude_km(at.x, at.y)
+			h_ice := max(g.z[c] - PRE_SEA_RISE, 0)
+			t_lgm := continent_sea_mean(lat) - LAPSE*h_ice - 7.5
+			rain_w := clamp(continent_sea_rain(lat)/800.0, 0.50, 1.90)
+			if t_lgm < 2.2 {
+				ice[c] = (2.2 - t_lgm)*0.78*rain_w*cell_km2
+			}
+		}
+
+		// 2. Route glacier ice flux down valley drainage tree with lower-valley ablation.
+		#reverse for ci in g.order {
+			c := int(ci)
+			fl := ice[c]
+			if fl <= 0 do continue
+			r := g.next[c]
+			if r < 0 do continue
+			at := macro_km(int(r)%n, int(r)/n, n)
+			lat, _ := climate_latitude_km(at.x, at.y)
+			h_r := max(g.z[r] - PRE_SEA_RISE, 0)
+			t_r := continent_sea_mean(lat) - LAPSE*h_r - 7.5
+			abl := max(t_r - 2.2, 0)*0.34*cell_km2
+			ice[r] += max(fl - abl, 0)
+		}
+
+		// 3. Parabolic U-valley carving, ELA/piedmont trough overdeepening, and broad moraine sills.
+		#no_bounds_check for ci in g.order {
+			c := int(ci)
+			fl := ice[c]
+			if fl < 1.5 do continue
+			r := g.next[c]
+			if r == MACRO_OUT do continue
+			below := f32(0) if r < 0 else g.z[r]
+			run := g.d if r < 0 else macro_span(g, c, int(r))
+			slope := clamp((g.z[c] - below)/run, 0.008, 0.55)
+			// Temperate wet-base glacial sliding peaks near the ELA / lower trunk trough where
+			// ice is thick & meltwater lubricates the bed -> true overdeepened finger-lake basins!
+			// Taper scour gently near sea level so coastal margins aren't shredded into -500 m lace
+			// while still carving dramatic alpine finger lakes & selective coastal fjords.
+			at := macro_km(c%n, c/n, n)
+			lat, _ := climate_latitude_km(at.x, at.y)
+			h_above := g.z[c] - PRE_SEA_RISE
+			z_guard := 0.22 + 0.78*smoothstep(-25, 180, h_above)
+			t_here := continent_sea_mean(lat) - LAPSE*max(h_above, 0) - 7.5
+			warm_base := 0.65 + 1.15*smoothstep(-2.0, 2.5, t_here)*smoothstep(7.0, 3.0, t_here)
+			gentle_boost := 1.0 + 0.85*smoothstep(0.08, 0.015, slope)*smoothstep(4.0, 25.0, fl)
+			scour := min(1.85*z_guard*warm_base*gentle_boost*math.pow(fl, 0.46)*math.pow(slope, 0.40)*clamp(g.erodes[c], 0.45, 1.45), 68.0)
+			if h_above - scour < -75.0 do scour = max(h_above + 75.0, 0)
+			if scour <= 0.2 do continue
+			dz[c] -= scour
+			g.glacial[c] += scour
+
+			// Widen parabolic U-trough laterally (wider in major piedmont trunk glaciers).
+			x, y := c%n, c/n
+			wrad := 2 if fl > 22.0 else 1
+			for dy in -wrad..=wrad do for dx in -wrad..=wrad {
+				if dx == 0 && dy == 0 do continue
+				nx, ny := x + dx, y + dy
+				if nx < 1 || ny < 1 || nx >= n - 1 || ny >= n - 1 do continue
+				nb := ny*n + nx
+				dist := math.hypot(f32(dx), f32(dy))
+				if dist > f32(wrad) + 0.25 do continue
+				if !g.ocean[nb] && g.z[nb] <= g.z[c] + 180.0 {
+					w := 0.44*(1.0 - dist/(f32(wrad) + 0.8))
+					dz[nb] -= scour*w
+					g.glacial[nb] += scour*w
+				}
+			}
+
+			// Deposit a wide terminal moraine amphitheater across the valley mouth where ablation
+			// outpaces ice flux, impounding genuine elongated piedmont & alpine finger lakes!
+			if r >= 0 && ice[r] < fl*0.74 && g.z[r] > PRE_SEA_RISE + 15.0 {
+				moraine := clamp(scour*0.90, 14.0, 52.0)
+				rx, ry := int(r)%n, int(r)/n
+				dz[r] += moraine
+				g.sediment[r] += moraine
+				for dy in -2..=2 do for dx in -2..=2 {
+					if dx == 0 && dy == 0 do continue
+					nx, ny := rx + dx, ry + dy
+					if nx < 1 || ny < 1 || nx >= n - 1 || ny >= n - 1 do continue
+					nb := ny*n + nx
+					dist := math.hypot(f32(dx), f32(dy))
+					if dist > 2.25 do continue
+					if !g.ocean[nb] && nb != c && g.z[nb] <= g.z[r] + 55.0 {
+						w := 0.72*(1.0 - dist/2.6)
+						dz[nb] += moraine*w
+						g.sediment[nb] += moraine*w
+					}
+				}
+			}
+		}
+
+		// Apply glacial elevation changes smoothly.
+		for c in 0..<N do if !g.ocean[c] {
+			g.z[c] += dz[c]
+		}
+	}
 }
 
 // Mark genuine closed tectonic/intermontane/caldera basins (>= min_depth m deep and >= min_km2)
@@ -841,12 +1302,28 @@ macro_refine :: proc(coarse: ^Macro_Grid, provs: []Province_Kind = nil) -> ^Macr
 			e := (f32(x) + 0.5)*step_km - half_km
 			s := (f32(y) + 0.5)*step_km - half_km
 			wx, wz := f64(e)*1000, f64(s)*1000
-			// Gentle world-space warp keeps coarse valleys winding organically upon refinement.
-			warp_wl := f64(g.d)*9.0
-			wu, _, _ := noise(wx/warp_wl, wz/warp_wl, world_seed + 5301 + u32(n))
-			wv, _, _ := noise(wx/warp_wl, wz/warp_wl, world_seed + 5302 + u32(n))
-			u := (f32(x) + 0.5)/2 - 0.5 + 1.15*(wu - 0.5)
-			v := (f32(y) + 0.5)/2 - 0.5 + 1.15*(wv - 0.5)
+			// Area-preserving divergence-free curl warp bends carved inland valleys into realistic
+			// sinuous meanders & curved fold belts (matching real-Earth Hack's Law L(100 km^2) ~ 20 km
+			// and drainage density 0.135-0.155 without ever pinching valleys or shredding shorelines!).
+			u_raw := (f32(x) + 0.5)/2 - 0.5
+			v_raw := (f32(y) + 0.5)/2 - 0.5
+			cx0, cy0 := clamp(int(math.floor(u_raw)), 0, m - 2), clamp(int(math.floor(v_raw)), 0, m - 2)
+			z_probe := coarse.z[cy0*m + cx0]
+			// Calm warp along the ocean shoreline (keeps compactness ~3-5 & coast D ~1.18) while
+			// meandering inland valleys strongly across Stage 2 & Stage 3 for Real Earth Hack's Law
+			// (dd_25 >= 0.128, dd_100 >= 0.060).
+			coast_calm := 0.08 + 0.92*smoothstep(0, 120, z_probe)
+			wl1 := f64(g.d)*22.0
+			wl2 := f64(g.d)*9.2
+			_, gx1, gz1 := noise(wx/wl1, wz/wl1, world_seed + 5301 + u32(n))
+			_, gx2, gz2 := noise(wx/wl2, wz/wl2, world_seed + 5302 + u32(n))
+			du := (5.3*gz1 + 2.25*gz2)*coast_calm
+			dv := (-5.3*gx1 - 2.25*gx2)*coast_calm
+			// Taper warp gently near outer map rim so edges stay well-behaved.
+			rim := min(min(f32(x), f32(n - 1 - x)), min(f32(y), f32(n - 1 - y)))
+			rim_w := smoothstep(0, 24, rim)
+			u := u_raw + du*rim_w
+			v := v_raw + dv*rim_w
 			x0, y0 := clamp(int(math.floor(u)), 0, m - 2), clamp(int(math.floor(v)), 0, m - 2)
 			tu, tv := clamp(u - f32(x0), 0, 1), clamp(v - f32(y0), 0, 1)
 			k := y0*m + x0
@@ -855,18 +1332,28 @@ macro_refine :: proc(coarse: ^Macro_Grid, provs: []Province_Kind = nil) -> ^Macr
 			}
 			z := bilerp(coarse.z, k, m, tu, tv)
 			up := bilerp(coarse.uplift, k, m, tu, tv)
+			oro := bilerp(coarse.orogen, k, m, tu, tv)
 			sed := bilerp(coarse.sediment, k, m, tu, tv)
-			// Fine-scale tectonic ridge texture on high land (zero in deep sea, flat alluvial plains or lake floors).
+			gl := bilerp(coarse.glacial, k, m, tu, tv)
+			// Crisp short-scale (1-3 km) branching ridge & spur fabric on orogenic uplands & foothills
+			// (strictly zero on flat alluvial plains, basins, deltas, and lakes -> true bimodal relief
+			// AND authentic Earth multi-scale roughness Hurst H = 0.22-0.32!).
 			if z > 0 && !coarse.lake_mask[k] {
-				plain := smoothstep(18, 2, sed)
-				rough := 0.016*g.d*(hash01(i32(x), i32(y), world_seed + 5305 + u32(n)) - 0.5)
-				st := macro_strike_sample(g, x, y)
-				along := wx*f64(st.x) + wz*f64(st.y)
-				across := wx*f64(-st.y) + wz*f64(st.x)
-				detail := (ridged_fbm(along/2.2, across, f64(g.d)*14, f64(g.d), 2, world_seed + 5308 + u32(n)) - 0.35)*min(z*0.08, 85.0)*plain
-				z = max(z + detail + rough, 0.2)
+				plain := smoothstep(10, 1.0, sed)*smoothstep(0.10, 0.36, oro)
+				if plain > 0.005 {
+					st := macro_strike_sample(g, x, y)
+					along := wx*f64(st.x) + wz*f64(st.y)
+					across := wx*f64(-st.y) + wz*f64(st.x)
+					r1 := ridged_fbm(along/1.8, across, f64(g.d)*6.2, f64(g.d), 3, world_seed + 5308 + u32(n))
+					r2 := ridged_fbm(across/1.5, along, f64(g.d)*3.6, f64(g.d), 2, world_seed + 5312 + u32(n))
+					scale_d := g.d/512.0
+					amp := min(74.0 + z*0.18, 225.0)*plain*(0.88 + 0.12*scale_d)
+					detail := (0.50*r1 + 0.50*r2 - 0.36)*amp
+					rough := 0.015*g.d*(hash01(i32(x), i32(y), world_seed + 5305 + u32(n)) - 0.5)*plain
+					z = max(z + detail + rough, 0.2)
+				}
 			}
-			g.z[c], g.uplift[c], g.sediment[c] = z, up, sed
+			g.z[c], g.uplift[c], g.orogen[c], g.sediment[c], g.glacial[c] = z, up, oro, sed, gl
 			g.lake_mask[c] = coarse.lake_mask[k]
 		}
 	})
@@ -909,102 +1396,7 @@ macro_compute_inland :: proc(ocean: []bool, inland: []f32, n: int, d_m: f32) {
 	for c in 0..<N do if ocean[c] do inland[c] = -inland[c]
 }
 
-// Continent-wide downwind advective moisture, orographic precipitation, Föhn rain shadow, and cloud lift.
-// Sweeps in exact downwind topological order along world_frame.wind.
-macro_climate_sweep :: proc(w: ^Continent_World, ocean: []bool) {
-	n := w.n
-	N := n*n
-	d_km := w.cell/1000.0
-	bearing := math.to_radians(f32(world_frame.wind))
-	// `world_frame.wind` is the bearing the wind comes FROM (0=N, 90=E). Downwind vector:
-	wind_to := [2]f32{-math.sin(bearing), math.cos(bearing)}
-	ax, ay := abs(wind_to.x), abs(wind_to.y)
-	sum_a := max(ax + ay, 1e-6)
-	wx_u, wy_u := ax/sum_a, ay/sum_a
-	sx := -1 if wind_to.x >= 0 else 1
-	sy := -1 if wind_to.y >= 0 else 1
-	ds_km := d_km/sum_a
-
-	moist := make([]f32, N)
-	defer delete(moist)
-	slice.fill(moist, 1.0)
-	slice.fill(w.lifted, 0)
-
-	// Perpendicular direction for slight lateral moisture mixing around mountain passes.
-	px_o := sy
-	py_o := -sx
-
-	y_start, y_end, y_step := 0, n, 1
-	if wind_to.y < 0 do y_start, y_end, y_step = n - 1, -1, -1
-	x_start, x_end, x_step := 0, n, 1
-	if wind_to.x < 0 do x_start, x_end, x_step = n - 1, -1, -1
-
-	for y := y_start; y != y_end; y += y_step {
-		for x := x_start; x != x_end; x += x_step {
-			c := y*n + x
-			at := macro_km(x, y, n)
-			lat, _ := climate_latitude_km(at.x, at.y)
-			base_rain := sea_rain(lat)
-
-			// Upwind moisture, elevation and cloud lift via directional finite-volume interpolation.
-			ux, uy := clamp(x + sx, 0, n - 1), clamp(y + sy, 0, n - 1)
-			cx_u, cy_u := y*n + ux, uy*n + x
-			m_up := wx_u*moist[cx_u] + wy_u*moist[cy_u]
-			h_up := wx_u*max(w.h[cx_u], 0) + wy_u*max(w.h[cy_u], 0)
-			l_up := wx_u*w.lifted[cx_u] + wy_u*w.lifted[cy_u]
-
-			// Small lateral mixing (6%) softens razor-thin shadow streaks behind single peaks.
-			lx0, ly0 := clamp(ux + px_o, 0, n - 1), clamp(uy + py_o, 0, n - 1)
-			m_up = 0.94*m_up + 0.06*moist[ly0*n + lx0]
-
-			if ocean[c] {
-				// Open sea rapidly recharges air-parcel moisture.
-				moist[c] = m_up + (1.0 - m_up)*(1 - math.exp(-ds_km/32.0))
-				w.lifted[c] = max(0, l_up - ds_km*130.0)
-				w.rain[c] = base_rain*(0.82 + 0.18*moist[c])
-				continue
-			}
-
-			if w.lake[c] > w.h[c] && w.lake[c] > NO_LAKE*0.5 {
-				// Large continental lakes partially recharge passing air (lake-effect moisture).
-				moist[c] = m_up + (0.90 - m_up)*(1 - math.exp(-ds_km/85.0))
-				w.lifted[c] = max(w.lake[c], l_up - ds_km*110.0)
-				w.rain[c] = base_rain*clamp(0.75*moist[c], 0.15, 2.5)
-				continue
-			}
-
-			hc := max(w.h[c], 0)
-			// Upwind slope along wind direction (rise/run).
-			slope_up := (hc - h_up)/(ds_km*1000.0)
-			// Clausius-Clapeyron moisture ceiling drops exponentially with mountain elevation.
-			m_cap := math.exp(-hc/2450.0)
-			// Orographic climb triggers intense windward precipitation; leeward descent creates dry Föhn subsidence.
-			lift_boost := clamp(slope_up*30.0, -0.52, 2.8)
-			elev_boost := 0.80*min(hc, 1800.0)/1000.0
-			rain_mult := max(0.10, m_up*(0.92 + elev_boost + lift_boost))
-			// Extra forced condensation whenever warm moist air is pushed above its elevation capacity.
-			forced := max(m_up - m_cap, 0)*1.35
-			rain_val := base_rain*(rain_mult + forced)
-			w.rain[c] = clamp(rain_val, 85.0, 6200.0)
-
-			// Update remaining precipitable moisture column downwind.
-			condense := (rain_val/max(base_rain, 400.0))*(ds_km/215.0) + max(m_up - m_cap, 0)*(1 - math.exp(-ds_km/20.0))*0.65
-			// Continental evapotranspiration recycles a modest share of moisture over warm lowlands.
-			et_recycle := (0.24*m_up + 0.07)*(ds_km/260.0)*smoothstep(2200, 200, hc)
-			moist[c] = clamp(m_up - condense + et_recycle, 0.12, 1.25)
-
-			// Orographic cloud lift decays downwind after passing crests.
-			w.lifted[c] = max(hc, l_up - ds_km*135.0)
-		}
-	}
-
-	// Smooth precipitation slightly (~1.5 km radius) so single-cell slope jitter does not speckle rain maps.
-	tmp := make([]f32, N)
-	defer delete(tmp)
-	box_blur(w.rain, tmp, n, 3, 2)
-}
-
-// Identify genuine continental lakes (humid exorheic lakes with spillways + arid endorheic salt lakes),
+// Identify genuine continental lakes (humid exorheic glacial/tectonic finger lakes + arid endorheic salt lakes),
 // finalize coupled river discharge `w.flow`, extract major lake & river catalogues, and classify biomes.
 macro_finalize_hydrology_and_biomes :: proc(w: ^Continent_World, g: ^Macro_Grid) {
 	n := w.n
@@ -1018,12 +1410,16 @@ macro_finalize_hydrology_and_biomes :: proc(w: ^Continent_World, g: ^Macro_Grid)
 	copy(w.fill, g.fill)
 	copy(w.next, g.next)
 	copy(w.sediment, g.sediment)
-	for c in 0..<N do w.area[c] = g.area[c]/1e6   // km²
+	for c in 0..<N {
+		w.area[c] = g.area[c]/1e6   // km²
+		w.glacial[c] = clamp(g.glacial[c]/160.0, 0, 1)
+	}
 
-	// Compute ocean coast distance and preliminary climate sweep (before lake moisture feedback).
+	// Compute ocean coast distance, final directional coastal wave exposure, and preliminary climate sweep.
 	macro_compute_inland(g.ocean, w.inland, n, w.cell)
+	macro_compute_wave_exp(g.ocean, w.wave_exp, n)
 	slice.fill(w.lake, NO_LAKE)
-	macro_climate_sweep(w, g.ocean)
+	continent_climate_sweep(w, g.ocean)
 
 	// Preliminary runoff & discharge (m³/s) to evaluate hydrological lake water balances!
 	q_local := make([]f32, N)
@@ -1033,7 +1429,7 @@ macro_finalize_hydrology_and_biomes :: proc(w: ^Continent_World, g: ^Macro_Grid)
 		c := int(ci)
 		at := macro_km(c%n, c/n, n)
 		lat, _ := climate_latitude_km(at.x, at.y)
-		temp := sea_mean(lat) - LAPSE*max(w.h[c], 0)
+		temp := continent_sea_mean(lat) - LAPSE*max(w.h[c], 0)
 		surf, deep, _ := water_yield(w.rain[c], temp, 0.72)
 		q := f32(f64(surf + 0.85*deep)*d2/(1000.0*YEAR_SECONDS))
 		q_local[c] = q
@@ -1081,12 +1477,11 @@ macro_finalize_hydrology_and_biomes :: proc(w: ^Continent_World, g: ^Macro_Grid)
 			}
 		}
 		area_km2 := f32(len(comp))*cell_km2
-		// Keep genuine continental lakes (>= 3.5 km² and >= 5 m deep); small noisy dimples fill gently to alluvial flats.
-		if area_km2 < 3.5 || max_d < 5.0 {
+		// Keep genuine continental, rift & glacial finger lakes (>= 2.5 km² and >= 3.0 m deep).
+		if area_km2 < 2.5 || max_d < 3.0 {
 			for c in comp do w.h[c] = w.fill[c]
 			continue
 		}
-		// Find lake spillway cell (the cell inside comp whose `next` leaves the hollow) and total inflow.
 		spill := i32(-1)
 		inflow := f32(0)
 		sum_e, sum_s := f64(0), f64(0)
@@ -1100,21 +1495,18 @@ macro_finalize_hydrology_and_biomes :: proc(w: ^Continent_World, g: ^Macro_Grid)
 				inflow += q_accum[c]
 			}
 		}
-		// Estimate lake surface evaporation (m³/s) from local temperature & dryness.
 		mid_km := [2]f32{f32(sum_e/f64(len(comp))), f32(sum_s/f64(len(comp)))}
 		lat, _ := climate_latitude_km(mid_km.x, mid_km.y)
-		t_lake := sea_mean(lat) - LAPSE*max(sill, 0)
-		pet_mm := clamp(450 + 48*max(t_lake, 0), 300, 1800)   // open-water pan evaporation, mm/yr
+		t_lake := continent_sea_mean(lat) - LAPSE*max(sill, 0)
+		pet_mm := clamp(450 + 48*max(t_lake, 0), 300, 1800)
 		evap_full := f32(f64(pet_mm)*f64(area_km2)*1e6/(1000.0*YEAR_SECONDS))
 
 		level := sill
 		endorheic := false
-		// Compute mean precipitation over this basin; only dry basins where inflow cannot overcome evaporation turn endorheic.
 		rain_sum := f64(0)
 		for c in comp do rain_sum += f64(w.rain[c])
 		mean_rain := f32(rain_sum/f64(len(comp)))
-		if inflow < evap_full*0.75 && mean_rain < 950 {
-			// Arid basin: endorheic lake stabilizes below sill where surface evaporation balances inflow.
+		if inflow < evap_full*0.75 && mean_rain < 750 {
 			endorheic = true
 			lo_l, hi_l := min_h + 1.0, sill
 			for _ in 0..<18 {
@@ -1134,7 +1526,7 @@ macro_finalize_hydrology_and_biomes :: proc(w: ^Continent_World, g: ^Macro_Grid)
 			wet_cells += 1
 			actual_depth = max(actual_depth, level - w.h[c])
 		}
-		if wet_cells < 10 || actual_depth < 3.0 {
+		if wet_cells < 6 || actual_depth < 2.0 {
 			for c in comp {
 				w.lake[c] = NO_LAKE
 				w.h[c] = w.fill[c]
@@ -1142,7 +1534,6 @@ macro_finalize_hydrology_and_biomes :: proc(w: ^Continent_World, g: ^Macro_Grid)
 			continue
 		}
 		if endorheic {
-			// Closed arid sink: sever every outlet leaving the basin so no phantom river flows out of it.
 			for c in comp {
 				r := w.next[c]
 				if r >= 0 && !hollow[r] do w.next[c] = -2
@@ -1169,7 +1560,7 @@ macro_finalize_hydrology_and_biomes :: proc(w: ^Continent_World, g: ^Macro_Grid)
 	}
 
 	// Re-run climate sweep now that genuine lakes exist (adds lake-effect humidity & accurate rain).
-	macro_climate_sweep(w, g.ocean)
+	continent_climate_sweep(w, g.ocean)
 
 	// Final climate-coupled continental river discharge `w.flow` (m³/s).
 	slice.fill(w.flow, 0)
@@ -1177,9 +1568,8 @@ macro_finalize_hydrology_and_biomes :: proc(w: ^Continent_World, g: ^Macro_Grid)
 		c := int(ci)
 		at := macro_km(c%n, c/n, n)
 		lat, _ := climate_latitude_km(at.x, at.y)
-		temp := sea_mean(lat) - LAPSE*max(w.h[c], 0)
+		temp := continent_sea_mean(lat) - LAPSE*max(w.h[c], 0)
 		if w.lake[c] > w.h[c] {
-			// Exorheic lakes lose a modest evaporation fraction on direct precipitation without zeroing transit rivers.
 			pet := clamp(450 + 48*max(temp, 0), 300, 1800)
 			net_mm := max(w.rain[c] - 0.45*pet, 0)
 			w.flow[c] = f32(f64(net_mm)*d2/(1000.0*YEAR_SECONDS))
@@ -1193,7 +1583,7 @@ macro_finalize_hydrology_and_biomes :: proc(w: ^Continent_World, g: ^Macro_Grid)
 		if r := w.next[c]; r >= 0 do w.flow[r] += w.flow[c]
 	}
 
-	// Compute surface slope and classify continuous continental biomes in parallel.
+	// Compute surface slope, aspect insolation & curvature, and classify continuous continental biomes.
 	@(static) fin_w: ^Continent_World
 	@(static) fin_ocean: []bool
 	fin_w, fin_ocean = w, g.ocean
@@ -1206,16 +1596,27 @@ macro_finalize_hydrology_and_biomes :: proc(w: ^Continent_World, g: ^Macro_Grid)
 			y0, y1 := max(y - 1, 0), min(y + 1, n - 1)
 			gx := (w.h[y*n + x1] - w.h[y*n + x0])/d2
 			gz := (w.h[y1*n + x] - w.h[y0*n + x])/d2
-			w.slope[c] = math.hypot(gx, gz)
+			sl := math.hypot(gx, gz)
+			w.slope[c] = sl
 			if ocean[c] {
 				w.biome[c] = .Ocean
 				continue
 			}
 			at := macro_km(x, y, n)
 			lat, _ := climate_latitude_km(at.x, at.y)
-			mean := sea_mean(lat) - LAPSE*max(w.h[c], 0)
+			mean := continent_sea_mean(lat) - LAPSE*max(w.h[c], 0)
 			sw := continent_swing(lat, w.inland[c])
-			w.biome[c] = continent_biome(w.h[c], w.slope[c], w.lake[c], w.flow[c], w.sediment[c], mean, sw, w.rain[c], w.inland[c])
+			// Aspect insolation: in N hemisphere (lat >= 0), south-facing (gz < 0, since z grows south) is sunny!
+			eq_sign := f32(-1) if lat >= 0 else f32(1)
+			aspect_sun := clamp((gz*eq_sign)/max(sl, 0.04), -1, 1)
+			mean_nb := 0.25*(w.h[y*n + x0] + w.h[y*n + x1] + w.h[y0*n + x] + w.h[y1*n + x])
+			curv := clamp((mean_nb - w.h[c])/90.0, -1, 1)
+			ev := continent_biome_eval(
+				w.h[c], sl, aspect_sun, curv, w.lake[c], w.flow[c], w.sediment[c],
+				mean, sw, w.rain[c], w.inland[c], lat, w.wave_exp[c], w.glacial[c],
+				w.province[c], f64(at.x)*1000, f64(at.y)*1000, f64(w.cell),
+			)
+			w.biome[c] = ev.primary
 		}
 	})
 
@@ -1253,7 +1654,7 @@ macro_finalize_hydrology_and_biomes :: proc(w: ^Continent_World, g: ^Macro_Grid)
 
 // ---- Disk Cache (build/worlds/continent-<seed>-<hash>.bin) ----------------------------------
 
-CONTINENT_MAGIC :: u32(0x434f4e31)   // "1NOC"
+CONTINENT_MAGIC :: u32(0x434f4e32)   // "2NOC" (v2: adds wave_exp & glacial arrays before next)
 
 Continent_Header :: struct {
 	magic, seed: u32,
@@ -1282,11 +1683,11 @@ continent_save :: proc(path: string) {
 	w := &continent_world
 	N := w.n*w.n
 	hdr := Continent_Header{CONTINENT_MAGIC, w.seed, i32(w.n), w.cell, i32(len(w.lakes)), i32(len(w.rivers))}
-	total := size_of(Continent_Header) + 10*N*size_of(f32) + N*size_of(i32) + 2*N + len(w.lakes)*size_of(Continent_Lake) + len(w.rivers)*size_of(Continent_River)
+	total := size_of(Continent_Header) + 12*N*size_of(f32) + N*size_of(i32) + 2*N + len(w.lakes)*size_of(Continent_Lake) + len(w.rivers)*size_of(Continent_River)
 	out := make([dynamic]u8, 0, total)
 	defer delete(out)
 	append(&out, ..mem.ptr_to_bytes(&hdr))
-	for arr in ([10][]f32{w.h, w.fill, w.slope, w.area, w.flow, w.lake, w.sediment, w.rain, w.inland, w.lifted}) {
+	for arr in ([12][]f32{w.h, w.fill, w.slope, w.area, w.flow, w.lake, w.sediment, w.rain, w.inland, w.lifted, w.wave_exp, w.glacial}) {
 		append(&out, ..mem.slice_to_bytes(arr))
 	}
 	append(&out, ..mem.slice_to_bytes(w.next))
@@ -1311,7 +1712,7 @@ continent_load :: proc(path: string) -> bool {
 	hdr := (^Continent_Header)(raw_data(data))^
 	if hdr.magic != CONTINENT_MAGIC || hdr.seed != world_seed || int(hdr.n) != CONTINENT_N || hdr.cell != CONTINENT_CELL do return false
 	N := int(hdr.n)*int(hdr.n)
-	expect := size_of(Continent_Header) + 10*N*size_of(f32) + N*size_of(i32) + 2*N + int(hdr.lakes)*size_of(Continent_Lake) + int(hdr.rivers)*size_of(Continent_River)
+	expect := size_of(Continent_Header) + 12*N*size_of(f32) + N*size_of(i32) + 2*N + int(hdr.lakes)*size_of(Continent_Lake) + int(hdr.rivers)*size_of(Continent_River)
 	if len(data) != expect do return false
 
 	continent_alloc(CONTINENT_N, CONTINENT_CELL)
@@ -1322,7 +1723,7 @@ continent_load :: proc(path: string) -> bool {
 		copy(mem.slice_to_bytes(dst), src[at^:at^ + bytes])
 		at^ += bytes
 	}
-	for arr in ([10][]f32{w.h, w.fill, w.slope, w.area, w.flow, w.lake, w.sediment, w.rain, w.inland, w.lifted}) {
+	for arr in ([12][]f32{w.h, w.fill, w.slope, w.area, w.flow, w.lake, w.sediment, w.rain, w.inland, w.lifted, w.wave_exp, w.glacial}) {
 		read_slice(arr, data, &at)
 	}
 	read_slice(w.next, data, &at)
@@ -1362,11 +1763,13 @@ continent_alloc :: proc(n: int, cell: f32) {
 	w := &continent_world
 	delete(w.h); delete(w.fill); delete(w.slope); delete(w.area); delete(w.flow)
 	delete(w.lake); delete(w.sediment); delete(w.rain); delete(w.inland); delete(w.lifted)
+	delete(w.wave_exp); delete(w.glacial)
 	delete(w.next); delete(w.biome); delete(w.province)
 	N := n*n
 	w.n, w.cell = n, cell
 	w.h, w.fill, w.slope, w.area, w.flow = make([]f32, N), make([]f32, N), make([]f32, N), make([]f32, N), make([]f32, N)
 	w.lake, w.sediment, w.rain, w.inland, w.lifted = make([]f32, N), make([]f32, N), make([]f32, N), make([]f32, N), make([]f32, N)
+	w.wave_exp, w.glacial = make([]f32, N), make([]f32, N)
 	w.next, w.biome, w.province = make([]i32, N), make([]Biome_Kind, N), make([]Province_Kind, N)
 }
 
@@ -1389,44 +1792,59 @@ continent_form :: proc() {
 	w := &continent_world
 	w.seed = world_seed
 
-	// Stage 1: 512 x 512 (2,048 m cells) — master continental watersheds, cordilleras & basins (~670 kyr).
+	// Stage 1: 512 x 512 (2,048 m cells) — master continental watersheds, fault-block cordilleras & subsiding rift basins (~572 kyr).
 	g := macro_grid_make(512)
 	macro_init_stage0(g)
-	for step in 0..<28 {
-		macro_route(g, trace = 0.00016)
-		macro_erode(g, 24_000, deposit = step >= 10, keep_lakes = false)
-		if step%3 == 0 do macro_creep(g, 0.040)
+	macro_mark_ocean(g)
+	macro_compute_wave_exp(g.ocean, g.wave_exp, g.n)
+	for step in 0..<22 {
+		macro_route(g, trace = 0.00015)
+		macro_erode(g, 26_000, deposit = step >= 7, keep_lakes = step >= 4)
+		if step == 3 || step == 12 do macro_mark_lakes(g, min_depth = 6.0, min_km2 = 5.0)
+		if step%4 == 0 do macro_creep(g, 0.032)
 	}
-	macro_mark_lakes(g, min_depth = 16.0, min_km2 = 12.0)
+	macro_mark_lakes(g, min_depth = 6.0, min_km2 = 4.5)
 
-	// Stage 2: 1024 x 1024 (1,024 m cells) — secondary ranges, tributaries, foreland plains & tectonic lakes (~224 kyr).
+	// Stage 2: 1024 x 1024 (1,024 m cells) — sinuous dendritic valleys, piedmont plains & early glaciation (~360 kyr).
 	g = macro_refine(g)
-	for step in 0..<14 {
-		macro_route(g, trace = 0.00010)
-		macro_erode(g, 16_000, deposit = true, keep_lakes = true)
-		if step%3 == 0 do macro_creep(g, 0.028)
+	macro_mark_lakes(g, min_depth = 5.0, min_km2 = 3.0)
+	macro_compute_wave_exp(g.ocean, g.wave_exp, g.n)
+	for step in 0..<20 {
+		macro_route(g, trace = 0.00009)
+		macro_erode(g, 18_000, deposit = true, keep_lakes = true)
+		if step%4 == 0 do macro_creep(g, 0.022)
+		if step == 10 || step == 18 do macro_coast_retreat(g, 0.85)
 	}
-	macro_mark_lakes(g, min_depth = 10.0, min_km2 = 5.0)
+	macro_alluvial_grade(g, 2)
+	macro_glaciate(g, 3)
+	macro_mark_lakes(g, min_depth = 4.5, min_km2 = 2.5)
 
-	// Stage 3: 2048 x 2048 (512 m cells) — crisp dendritic valleys, braided river plains, deltas & rias (~72 kyr).
+	// Stage 3: 2048 x 2048 (512 m cells) — knife-sharp alpine divides, canyons, braided floodplains, LGM glacial troughs & fjords (~105 kyr).
 	g = macro_refine(g, w.province)
-	for step in 0..<6 {
-		macro_route(g, trace = 0.00007)
-		macro_erode(g, 12_000, deposit = true, keep_lakes = true)
-		if step%3 == 0 do macro_creep(g, 0.018)
+	macro_mark_lakes(g, min_depth = 3.8, min_km2 = 2.0)
+	macro_compute_wave_exp(g.ocean, g.wave_exp, g.n)
+	for step in 0..<7 {
+		macro_route(g, trace = 0.00006)
+		macro_erode(g, 15_000, deposit = true, keep_lakes = true)
+		if step == 2 || step == 6 do macro_creep(g, 0.018)
+		if step == 3 || step == 6 do macro_coast_retreat(g, 0.90)
 	}
+	macro_glaciate(g, 2)
+	// Protect newly carved glacial finger lakes & moraine-dammed basins before Holocene sea-level rise!
+	macro_mark_lakes(g, min_depth = 3.2, min_km2 = 1.8)
 
-	// Holocene sea-level rise: drowns incised coastal valleys into rias, estuaries and coastal archipelagos.
+	// Gentle Holocene sea-level rise: drowns deep glacial fjords & estuaries without submerging flat coastal plains!
 	for c in 0..<g.n*g.n {
-		// Rising tectonic coasts offset part of the eustatic sea rise; passive margins drown fully.
-		local_rise := PRE_SEA_RISE*clamp(1 - g.uplift[c]*700, 0.35, 1.0)
+		gl_drown := smoothstep(25, 110, g.glacial[c])
+		local_rise := PRE_SEA_RISE*clamp(max(1 - g.uplift[c]*320, gl_drown), 0.30, 1.0)
+		// Only deeply glaciated alpine coastal troughs drown extra into selective dramatic fjords.
+		if gl_drown > 0.40 && g.z[c] < 95.0 do local_rise += 26.0*gl_drown
 		g.z[c] -= local_rise
 	}
-	// Short post-glacial river re-grading & estuary/delta fill at present sea level (~20 kyr).
-	for _ in 0..<2 {
-		macro_route(g, trace = 0.00005)
-		macro_erode(g, 10_000, deposit = true, keep_lakes = true)
-	}
+	// Post-glacial river re-grading, braided floodplain planation & Galloway delta build at present sea level.
+	macro_route(g, trace = 0.00005)
+	macro_erode(g, 12_000, deposit = true, keep_lakes = true)
+	macro_alluvial_grade(g, 2)
 
 	macro_finalize_hydrology_and_biomes(w, g)
 	macro_grid_free(g)
@@ -1527,7 +1945,7 @@ continent_ground_km :: proc(e, s: f32) -> (out: Continent_Sample) {
 	half_km := f32(CONTINENT_SIDE/2000.0)
 	if !w.ready || !(abs(e) < half_km && abs(s) < half_km) {
 		lat, _ := climate_latitude_km(e, s)
-		return {h = -4500, lake_level = NO_LAKE, rain = sea_rain(lat), temp = sea_mean(lat), swing = sea_swing(lat, 500), inland = -500, biome = .Ocean, province = .Ocean_Floor}
+		return {h = -4500, lake_level = NO_LAKE, rain = continent_sea_rain(lat), temp = continent_sea_mean(lat), swing = sea_swing(lat, 500), inland = -500, biome = .Ocean, province = .Ocean_Floor}
 	}
 	step_km := f32(CONTINENT_SIDE/1000.0)/f32(w.n)
 	ix := clamp(int((e + half_km)/step_km), 0, w.n - 1)
@@ -1540,15 +1958,37 @@ continent_ground_km :: proc(e, s: f32) -> (out: Continent_Sample) {
 	out.rain = continent_bilerp(w.rain, e, s)
 	out.inland = continent_bilerp(w.inland, e, s)
 	out.lifted = continent_bilerp(w.lifted, e, s)
+	out.wave_exp = continent_bilerp(w.wave_exp, e, s)
+	out.glacial = continent_bilerp(w.glacial, e, s)
+	// Fast O(1) ridge-envelope valley incision depth (~3 km cross sample, zero extra RAM).
+	n := w.n
+	env := out.h
+	for o in ([4][2]int{{-6, 0}, {6, 0}, {0, -6}, {0, 6}}) {
+		nx, ny := clamp(ix + o.x, 0, n - 1), clamp(iy + o.y, 0, n - 1)
+		env = max(env, w.h[ny*n + nx])
+	}
+	out.valley_depth = max(env - out.h, 0)
 	out.lake_level = w.lake[c]
 	out.drainage = w.area[c]
 	out.river_flow = w.flow[c]
 	out.river_width = continent_river_width(out.river_flow) if out.drainage >= 12.0 && out.h > 0 && out.lake_level <= out.h else 0
 	lat, _ := climate_latitude_km(e, s)
-	out.temp = sea_mean(lat) - LAPSE*max(out.h, 0)
+	out.temp = continent_sea_mean(lat) - LAPSE*max(out.h, 0)
 	out.swing = continent_swing(lat, out.inland)
 	out.province = w.province[c]
-	out.biome = continent_biome(out.h, out.slope, out.lake_level, out.river_flow, out.sediment, out.temp, out.swing, out.rain, out.inland)
+	x0, x1 := max(ix - 1, 0), min(ix + 1, n - 1)
+	y0, y1 := max(iy - 1, 0), min(iy + 1, n - 1)
+	gz := (w.h[y1*n + ix] - w.h[y0*n + ix])/(2*w.cell)
+	eq_sign := f32(-1) if lat >= 0 else f32(1)
+	aspect_sun := clamp((gz*eq_sign)/max(out.slope, 0.04), -1, 1)
+	mean_nb := 0.25*(w.h[iy*n + x0] + w.h[iy*n + x1] + w.h[y0*n + ix] + w.h[y1*n + ix])
+	curv := clamp((mean_nb - w.h[c])/90.0, -1, 1)
+	ev := continent_biome_eval(
+		out.h, out.slope, aspect_sun, curv, out.lake_level, out.river_flow, out.sediment,
+		out.temp, out.swing, out.rain, out.inland, lat, out.wave_exp, out.glacial,
+		out.province, f64(e)*1000, f64(s)*1000, f64(w.cell),
+	)
+	out.biome = ev.primary
 	return
 }
 
@@ -1595,7 +2035,7 @@ continent_info :: proc() {
 		}
 		at := macro_km(c%n, c/n, n)
 		lat, _ := climate_latitude_km(at.x, at.y)
-		t := sea_mean(lat) - LAPSE*max(h, 0)
+		t := continent_sea_mean(lat) - LAPSE*max(h, 0)
 		t_min, t_max = min(t_min, t), max(t_max, t)
 		r_min, r_max, r_sum = min(r_min, w.rain[c]), max(r_max, w.rain[c]), r_sum + f64(w.rain[c])
 		// Compare windward vs leeward flanks of ranges (elevation 200-1500 m).
@@ -1757,41 +2197,47 @@ continent_map :: proc(path, overlay: string) {
 			} else {
 				switch mode {
 				case "all":
-					// Naturalistic Earth-from-orbit coloring: continuous moisture/thermal vegetation
-					// blending + alluvial valleys + exposed rock on steep mountains + snow + rivers.
+					// True-color Earth-from-orbit satellite rendering driven continuously by
+					// continent_biome_eval (deep muted pine/olive forests, warm ochre-gold tussock
+					// grasslands & steppes, sage scrub, red-rock badlands, pale sand deserts,
+					// exposed crag bedrock on steep slopes, alpine glaciers & snow, bronze deltas).
 					at := macro_km(x, y, n)
 					lat, _ := climate_latitude_km(at.x, at.y)
-					t_here := sea_mean(lat) - LAPSE*h
+					t_here := continent_sea_mean(lat) - LAPSE*h
 					sw_here := continent_swing(lat, w.inland[c])
-					w_idx := warmth(t_here, sw_here)
-					d_idx := dryness(t_here, sw_here, w.rain[c])
-					// Continuous forest tone by warmth & wetness (boreal -> cool temperate -> subtropical / rainforest).
-					forest := linalg.lerp([3]f32{0.23, 0.36, 0.26}, [3]f32{0.31, 0.46, 0.24}, smoothstep(32, 95, w_idx))
-					forest = linalg.lerp(forest, [3]f32{0.17, 0.39, 0.17}, smoothstep(105, 195, w_idx))
-					forest = linalg.lerp(forest, [3]f32{0.13, 0.35, 0.22}, smoothstep(0.45, 0.20, d_idx)*smoothstep(45, 100, w_idx))
-					// Smooth transition from forest -> dry steppe -> arid rain-shadow ochre.
-					steppe := linalg.lerp([3]f32{0.61, 0.55, 0.35}, [3]f32{0.75, 0.65, 0.45}, smoothstep(1.35, 2.25, d_idx))
-					veg := linalg.lerp(forest, steppe, smoothstep(0.76, 1.24, d_idx))
-					// Lush green alluvial plains & riparian river valleys (even across semi-arid interiors).
-					rip := max(smoothstep(6, 22, w.sediment[c])*smoothstep(0.022, 0.004, w.slope[c])*smoothstep(1.8, 0.9, d_idx),
-						smoothstep(14, 75, w.flow[c])*smoothstep(0.030, 0.005, w.slope[c])*smoothstep(2.4, 1.0, d_idx))
-					veg = linalg.lerp(veg, [3]f32{0.32, 0.50, 0.26}, 0.72*rip*smoothstep(28, 60, w_idx))
-					// Alpine tundra above treeline.
-					veg = linalg.lerp(veg, [3]f32{0.55, 0.53, 0.48}, smoothstep(34, 16, w_idx))
-					// Narrow coastal sand/strand on flat dry shores.
-					strand := smoothstep(14, 1, h)*smoothstep(1.4, 0.3, w.inland[c])*smoothstep(0.04, 0.01, w.slope[c])*smoothstep(0.35, 0.65, d_idx)
-					veg = linalg.lerp(veg, [3]f32{0.72, 0.67, 0.49}, 0.75*strand)
-					// Exposed bedrock on steep mountain flanks & high alpine ridges.
-					rock_col := PROVINCES[w.province[c]].colour*0.72
-					steep := smoothstep(0.14, 0.42, w.slope[c])*smoothstep(300, 1400, h)
-					col = linalg.lerp(veg, rock_col, 0.65*steep)
-					// High alpine snow blending naturally above snowline.
-					snow := smoothstep(1.5, -2.5, t_here)*(1 - 0.45*smoothstep(0.35, 0.75, w.slope[c]))
-					col = linalg.lerp(col, [3]f32{0.93, 0.95, 0.98}, snow)
-					col *= shade
+					sl := w.slope[c]
+					raw_gz := (w.h[y1*n + x] - w.h[y0*n + x])/(2*w.cell)
+					eq_sign := f32(-1) if lat >= 0 else f32(1)
+					aspect_sun := clamp((raw_gz*eq_sign)/max(sl, 0.04), -1, 1)
+					curv := clamp((mean_nb - h)/90.0, -1, 1)
+					ev := continent_biome_eval(
+						h, sl, aspect_sun, curv, w.lake[c], w.flow[c], w.sediment[c],
+						t_here, sw_here, w.rain[c], w.inland[c], lat, w.wave_exp[c], w.glacial[c],
+						w.province[c], f64(at.x)*1000, f64(at.y)*1000, f64(w.cell),
+					)
+					veg := linalg.lerp(BIOMES[ev.primary].natural, BIOMES[ev.secondary].natural, ev.blend)
+					// Subtle warm-dry vs cool-moist satellite albedo modulation by aspect & macro texture.
+					tone_n := fbm(f64(at.x)*1000, f64(at.y)*1000, 14_000, 512, 2, world_seed + 7250)
+					veg *= clamp(1.0 + 0.10*tone_n, 0.85, 1.15)
+					veg = linalg.lerp(veg, veg*[3]f32{1.06, 1.01, 0.92}, clamp(aspect_sun*0.35, 0, 0.35))
+					// Riparian dark-green ribbon boost along major rivers crossing arid/steppe interiors.
+					if ev.riparian > 0.15 && ev.aridity < 0.95 && ev.warmth > 38 {
+						veg = linalg.lerp(veg, [3]f32{0.19, 0.30, 0.15}, 0.58*ev.riparian)
+					}
+					// Exposed bedrock on genuinely steep alpine crags, canyon cliffs & wave-cut coastal headlands.
+					rock_col := PROVINCES[w.province[c]].colour*0.58
+					steep := smoothstep(0.32, 0.65, sl)*smoothstep(550, 1600, h)
+					cliff_coast := smoothstep(0.22, 0.45, sl)*smoothstep(2.5, 0.4, w.inland[c])*smoothstep(0.25, 0.65, w.wave_exp[c])
+					col = linalg.lerp(veg, rock_col, clamp(0.75*max(steep, cliff_coast), 0, 0.85))
+					// Permanent snow & glacier cover clinging to cold heights and shaded glacial cirques.
+					if ev.snow_frac > 0.05 {
+						snow_c := [3]f32{0.78, 0.86, 0.94} if (w.glacial[c] > 0.35 && t_here > -3.0) else [3]f32{0.92, 0.94, 0.97}
+						col = linalg.lerp(col, snow_c, ev.snow_frac)
+					}
+					col *= clamp(0.55 + 0.65*(shade - 0.30), 0.32, 1.24)
 					if rv := rvis[c]; rv > 0 {
-						rcol := linalg.lerp([3]f32{0.16, 0.42, 0.68}, [3]f32{0.08, 0.26, 0.54}, rv)
-						col = linalg.lerp(col, rcol, clamp(0.45 + 0.55*rv, 0, 0.96))
+						rcol := linalg.lerp([3]f32{0.14, 0.36, 0.58}, [3]f32{0.07, 0.22, 0.46}, rv)
+						col = linalg.lerp(col, rcol, clamp(0.42 + 0.52*rv, 0, 0.94))
 					}
 				case "relief":
 					// Classic hypsometric relief (0..4500 m).
