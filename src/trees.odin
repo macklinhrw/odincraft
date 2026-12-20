@@ -786,16 +786,16 @@ trees_in :: proc(x0, z0, x1, z1: i32, out: ^[dynamic]Tree, near := false, col: ^
 					g := ground_core(fx, fz, 1, hints)
 					gh_val = g.h
 					if g.laid <= 0.3 {
-						if g.cover == .Gravel || g.fallen > 0 || g.steep > 1.555 || g.h <= 0.5 {
+						if g.cover == .Gravel || g.fallen > 0 || g.steep > SOIL_HIGH || g.h <= 0.5 {
 							soil = false
-						} else if g.steep > 1.045 {
+						} else if g.steep > SOIL_LOW {
 							if !vary_nc_init {
 								noise_cache_init(&vary_nc[0][0]); noise_cache_init(&vary_nc[0][1])
 								noise_cache_init(&vary_nc[1][0]); noise_cache_init(&vary_nc[1][1])
 								vary_nc_init = true
 							}
 							v := fbm2_cached(&vary_nc[0], fx, fz, 120, 1, seed + 100) + 0.7*fbm2_cached(&vary_nc[1], fx, fz, 22, 1, seed + 101)
-							soil = g.steep - (SOIL_HOLDS + 0.15*v) <= 0
+							soil = g.steep - soil_limit(fx, fz, 1, v) <= 0
 						} else {
 							soil = true
 						}

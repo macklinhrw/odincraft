@@ -460,7 +460,7 @@ HOLLOWS := #partial [Feature_Kind]Hollow_Row{
 	.Notch   = {"the waves cut it at the sea's level into the foot of a cliff open to the swell", {{.Swell, 0.15, ANY, 0.1}, {.Inland, -ANY, 24, 16}, {.Slope, 1.5, ANY, 0.5}}, {1, 3}, 400, {50, 110}, {2.5, 5}, {2.5, 4}, -1},
 	.Shelter = {"a weak bed weathered back under a strong one at the foot of a face", {{.Contact, 0.25, ANY, 0.1}, {.At_Limit, 0.8, ANY, 0.2}, {.Inland, 150, ANY, 100}}, {2, 4}, 400, {16, 40}, {4, 16}, {2, 4}, 0},
 	.Cave    = {"the waves widened a crack in the headland and broke into a second one across it", {{.Headland, 0.5, ANY, 0.1}, {.Swell, 0.15, ANY, 0.1}, {.Slope, 1.5, ANY, 0.5}, {.Strength, 0.5, ANY, 0.1}}, {1, 2}, 300, {18, 40}, {7, 13}, {8, 16}, -2},
-	// A stack is not a hollow but is placed the same way: `reach` is how far off the cliff's foot it
+	// A stack may have a through arch and uses the same placement: `reach` is how far off the cliff's foot it
 	// stands, `deep` its radius and `high` the share of the cliff's height it keeps.
 	.Stack   = {"the waves cut the cliff back round it and left its harder rock standing", {{.Headland, 0.5, ANY, 0.15}, {.Swell, 0.2, ANY, 0.1}, {.Strength, 0.5, ANY, 0.15}, {.Slope, 1, ANY, 0.5}}, {2, 6}, 250, {5, 40}, {6, 13}, {0.4, 0.9}, 0},
 }
@@ -570,6 +570,7 @@ hollows_make :: proc() {
 	fmt.printf("roofed places and stacks in %.0f ms: %d sea notches, %d rock shelters, %d sea caves, %d sea stacks with %d skerries; at", time.duration_milliseconds(time.since(started)), made[.Notch], made[.Shelter], made[.Cave], made[.Stack], len(pillars) - made[.Stack])
 	for f, i in region.features[first:] do fmt.printf("%s %v %.0f, %.0f", "," if i > 0 else "", f.kind, f.at.x + f64(region.origin.x), f.at.y + f64(region.origin.y))
 	fmt.println()
+	undercuts_make()
 	passages_make()
 }
 
@@ -741,6 +742,17 @@ hollow_carve :: proc(kind: Feature_Kind, c: int, at: [2]f64) -> bool {
 	row, g, i := HOLLOWS[kind], land.grid, i32(len(hollows))
 	draw :: proc(r: [2]f32, i, k: i32) -> f32 { return math.lerp(r[0], r[1], hash01(i, k, seed + 722)) }
 	reach, deep, high := draw(row.reach, i, 0), draw(row.deep, i, 1), draw(row.high, i, 2)
+	contrast, contact: f32
+	strong: int
+	if kind == .Shelter {
+		contrast, contact = contact_at(c)
+		strong = int(rocks.bed[stack_index(contact + 0.5, grid_under(g, c))])
+		// A more resistant cap lets a weak contact retreat farther into the face.
+		growth := smoothstep(0.25, 0.55, contrast)
+		reach *= 1 + 0.55*growth
+		deep *= 1 + 0.45*growth
+		high += 2*growth
+	}
 	// A cave runs along the set of cracks nearer the way into the land, from where its line
 	// first meets the sea.
 	inland := [2]f64{-math.sin(math.to_radians(f64(land.facing[c]))), math.cos(math.to_radians(f64(land.facing[c])))}
@@ -761,12 +773,6 @@ hollow_carve :: proc(kind: Feature_Kind, c: int, at: [2]f64) -> bool {
 	h.span = make([][3]i16, n*n)
 	far: []f32   // metres from where the open air reaches the floor
 	if kind != .Cave do far = make([]f32, n*n, context.temp_allocator)
-	contrast, contact: f32
-	strong: int
-	if kind == .Shelter {
-		contrast, contact = contact_at(c)
-		strong = int(rocks.bed[stack_index(contact + 0.5, grid_under(g, c))])
-	}
 	Carve_Ctx :: struct {
 		h:      ^Hollow,
 		far:    []f32,
@@ -805,6 +811,11 @@ hollow_carve :: proc(kind: Feature_Kind, c: int, at: [2]f64) -> bool {
 					y := math.floor(b + STACK_LO + rocks.floor[cc.strong]) - 1
 					for int(rocks.bed[clamp(int(y + 0.5 - b - STACK_LO), 0, STACK_LEN - 1)]) < cc.strong do y += 1
 					floor, roof = y - cc.high, y
+					if gr.water != NO_WATER {
+						span[k][2] = i16(math.round(gr.h))
+						far[k] = 1e9
+						continue
+					}
 				}
 				span[k] = {i16(floor), i16(math.round(roof)), i16(math.round(gr.h))}
 				far[k] = 0 if span[k][2] <= span[k][0] + 1 else 1e9
@@ -837,13 +848,19 @@ hollow_carve :: proc(kind: Feature_Kind, c: int, at: [2]f64) -> bool {
 			if roof <= floor do continue
 		} else {   // deepest at its middle and tapering to its ends, its back ragged, rounded in section
 			ends := smoothstep(0, 0.4, 1 - f32(math.hypot(x - at.x, z - at.y))/(reach/2))
-			q := far[k]/max(deep*ends*(0.8 + 0.4*fbm(x, z, 5, 1, 2, seed + 726)), 0.01)
+			depth := deep*ends*(0.8 + 0.4*fbm(x, z, 5, 1, 2, seed + 726))
+			if kind == .Shelter {
+				if roof <= floor do continue
+				cross := (z - at.y)*along.x - (x - at.x)*along.y
+				depth *= 1 + 0.5*fbm(cross, 0, 10, 1, 2, seed + 727)
+			}
+			q := far[k]/max(depth, 0.01)
 			if q >= 1 do roof = floor
 			else if kind == .Notch do roof = floor + (roof - floor)*math.sqrt((1 - q*q)*ends)
 			else do floor = roof - (roof - floor)*math.sqrt((1 - q*q)*ends)
 		}
 		s[0], s[1] = i16(math.round(floor)), i16(math.round(roof))
-		if s[2] - s[1] < 2 do s[1] = max(s[1], s[2])   // a roof thinner than that has fallen in
+		if s[1] > s[0] && s[2] - s[1] < 2 do s[1] = max(s[1], s[2])   // a roof thinner than that has fallen in
 		if s[1] > s[0] && s[2] > s[0] do carved += f32(min(s[1], s[2]) - s[0])
 	}
 	if carved < 20 {
@@ -859,6 +876,13 @@ hollow_carve :: proc(kind: Feature_Kind, c: int, at: [2]f64) -> bool {
 	append(&region.features, Feature{kind = kind, at = middle if kind == .Cave else at, reach = reach, size = carved, level = f32(row.floor) if kind != .Shelter else contact, age = region.history[len(region.history) - 1].years*region.history[len(region.history) - 1].steps if kind != .Shelter else 0, cause = -1, measured = measured[kind]})
 	append(hollows, h)
 	return true
+}
+
+// Two hollows cannot share a column, even where one of them has no roof.
+// Their squares also bound the ground queries for the light under a roof.
+hollow_overlaps :: proc(h: Hollow) -> bool {
+	for old in hollows do if h.x0 < old.x0 + old.w && h.x0 + h.w > old.x0 && h.z0 < old.z0 + old.w && h.z0 + h.w > old.z0 do return true
+	return false
 }
 
 // The space carved at a column, relative to the region's middle: its floor and the roof over it,
@@ -904,11 +928,16 @@ hollow_rock :: proc(x, y, z: i32) -> (rock, known: bool) {
 hollow_words :: proc(x, z: f64) {
 	NAMES := #partial [Feature_Kind]string{.Notch = "sea notch", .Shelter = "rock shelter", .Cave = "sea cave"}
 	for h in hollows {
-		span := hollow_at(x, z, 1)
 		f := region.features[h.feature]
 		i, j := i32(math.floor(x)) - h.x0, i32(math.floor(z)) - h.z0
-		if span[1] <= span[0] || i < 0 || j < 0 || i >= h.w || j >= h.w do continue
+		if i < 0 || j < 0 || i >= h.w || j >= h.w do continue
 		s := h.span[j*h.w + i]
+		if min(s[1], s[2]) <= s[0] do continue
+		if f.kind == .Stack || f.kind == .Fall {
+			fmt.printfln("%s. The floor here is at %d m, the top of the opening at %d m.",
+				"The sea broke through the waist of a sea stack" if f.kind == .Stack else "The plunge pool wore a recess behind the fall", s[0], s[1])
+			return
+		}
 		if f.kind == .Karst || f.kind == .Tube {
 			passage_words(h, f, j*h.w + i)
 			return
