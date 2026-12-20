@@ -37,6 +37,9 @@ Mat :: enum u16 {
 	Mudstone_Gravel, Siltstone_Gravel, Sandstone_Gravel, Grit_Gravel, Limestone_Gravel, Basalt_Gravel, Scoria_Gravel, Rhyolite_Gravel, Tuff_Gravel, Reef_Gravel,
 	Red_Sandstone_Gravel, Chalk_Gravel, Coal_Gravel, Breccia_Gravel, Dolerite_Gravel, Granite_Gravel, Slate_Gravel, Schist_Gravel, Gneiss_Gravel, Quartzite_Gravel, Hornfels_Gravel, Marble_Gravel,
 	Birch_Leaves, Alder_Leaves, Peat,
+	// Continental true-color Earth surface covers, arid/alpine grounds and canopies (Realism R1B)
+	Dry_Grass, Steppe_Earth, Sage_Scrub, Red_Earth, Alkali_Flat, Tundra_Heath, Lichen_Rock, Glacier_Ice, Marsh_Reeds, Mudflat,
+	Conifer_Needles, Olive_Leaves, Deep_Canopy,
 }
 
 Material :: struct {
@@ -48,7 +51,7 @@ Material :: struct {
 
 MATERIALS := [Mat]Material{
 	.Air       = {{1.0, 0.0, 1.0}, 0, 0, .Air},
-	.Grass     = {{0.070, 0.135, 0.032}, 0, 0, .Air},
+	.Grass     = {{0.058, 0.098, 0.032}, 0, 0, .Air},
 	.Dirt      = {{0.130, 0.085, 0.048}, 0, 0, .Air},
 	.Stone     = {{0.165, 0.155, 0.140}, 0, 0, .Air},
 	.Sand      = {{0.330, 0.285, 0.180}, 0, 0, .Air},
@@ -57,13 +60,13 @@ MATERIALS := [Mat]Material{
 	.Leaves    = {{0.021, 0.074, 0.017}, 0, 0, .Air},   // tabu: dark and glossy
 	.Gravel    = {{0.105, 0.097, 0.085}, 0, 0, .Air},
 	.Shii_Bark       = {{0.087, 0.070, 0.055}, 0, 0, .Air},   // dark grey-brown, furrowed
-	.Shii_Leaves     = {{0.074, 0.139, 0.021}, 0, 0, .Air},  // olive with a yellow cast
+	.Shii_Leaves     = {{0.048, 0.088, 0.024}, 0, 0, .Air},   // muted olive-green evergreen broadleaf
 	.Grey_Bark       = {{0.184, 0.177, 0.151}, 0, 0, .Air},   // smooth and pale, on camellia and hisakaki
 	.Camellia_Leaves = {{0.010, 0.048, 0.013}, 0, 0, .Air},   // the darkest, with red flowers
 	.Hisakaki_Leaves = {{0.045, 0.087, 0.023}, 0, 0, .Air},   // small, dull
 	.Pine_Bark       = {{0.106, 0.087, 0.074}, 0, 0, .Air},   // black pine: dark plates
 	.Pine_Needles    = {{0.015, 0.058, 0.028}, 0, 0, .Air},
-	.Scrub_Leaves    = {{0.058, 0.128, 0.030}, 0, 0, .Air},  // tobira and its like: glossy mid green
+	.Scrub_Leaves    = {{0.050, 0.085, 0.034}, 0, 0, .Air},   // tobira and coastal scrub: muted earthy mid-green
 	.Wood_End        = {{0.300, 0.190, 0.105}, 0, 0, .Air},   // the wood inside: tabu's is reddish
 	.Shii_End        = {{0.330, 0.240, 0.140}, 0, 0, .Air},
 	.Grey_End        = {{0.400, 0.320, 0.210}, 0, 0, .Air},   // camellia's pale and fine
@@ -73,8 +76,8 @@ MATERIALS := [Mat]Material{
 	.Grey_Across     = {{0.184, 0.177, 0.151}, 0, 0, .Air},
 	.Pine_Across     = {{0.106, 0.087, 0.074}, 0, 0, .Air},
 	.Litter    = {{0.096, 0.058, 0.025}, 0, 0, .Air},      // fallen evergreen leaves
-	.Susuki    = {{0.096, 0.157, 0.038}, 0, 0, .Air},    // susuki grass and dwarf bamboo
-	.Dune      = {{0.128, 0.139, 0.062}, 0, 0, .Air},   // dune grass, straw
+	.Susuki    = {{0.122, 0.130, 0.048}, 0, 0, .Air},      // susuki grass and dwarf bamboo, warm olive-straw
+	.Dune      = {{0.185, 0.162, 0.086}, 0, 0, .Air},      // dune grass, warm coastal straw
 	.Black_Sand = {{0.060, 0.057, 0.054}, 0, 0, .Air},   // basalt and cinder sand, dark grey
 	.Shingle       = {{0.128, 0.120, 0.108}, 0, 0, .Air},   // sea-worn pebbles, paler than the rock they came from
 	.Black_Shingle = {{0.075, 0.072, 0.070}, 0, 0, .Air},
@@ -171,10 +174,23 @@ MATERIALS := [Mat]Material{
 	.Gneiss_Gravel         = {{0.176, 0.151, 0.140}, 0, 0, .Air},
 	.Quartzite_Gravel      = {{0.291, 0.286, 0.269}, 0, 0, .Air},
 	.Hornfels_Gravel       = {{0.067, 0.063, 0.060}, 0, 0, .Air},
-	.Birch_Leaves = {{0.090, 0.166, 0.031}, 0, 0, .Air},
-	.Alder_Leaves = {{0.038, 0.109, 0.035}, 0, 0, .Air},
+	.Birch_Leaves = {{0.068, 0.118, 0.030}, 0, 0, .Air},
+	.Alder_Leaves = {{0.036, 0.086, 0.032}, 0, 0, .Air},
 	.Peat         = {{0.042, 0.022, 0.012}, 0, 0, .Air},
 	.Marble_Gravel         = {{0.337, 0.333, 0.317}, 0, 0, .Air},
+	.Dry_Grass       = {{0.210, 0.168, 0.072}, 0, 0, .Air},   // warm golden-ochre steppe, savanna and Mediterranean dry grass
+	.Steppe_Earth    = {{0.235, 0.185, 0.105}, 0, 0, .Air},   // pale dusty semi-arid loess and steppe soil
+	.Sage_Scrub      = {{0.088, 0.096, 0.068}, 0, 0, .Air},   // silvery-olive sagebrush and dry chaparral
+	.Red_Earth       = {{0.225, 0.105, 0.056}, 0, 0, .Air},   // terracotta laterite and arid badlands soil
+	.Alkali_Flat     = {{0.460, 0.435, 0.375}, 0, 0, .Air},   // pale sun-baked endorheic salt and gypsum playa
+	.Tundra_Heath    = {{0.118, 0.092, 0.056}, 0, 0, .Air},   // rusty-brown alpine and arctic heather, sedge and moss
+	.Lichen_Rock     = {{0.155, 0.160, 0.132}, 0, 0, .Air},   // weathered alpine and shield lichen-crusted rock
+	.Glacier_Ice     = {{0.360, 0.500, 0.620}, 0, 0, .Air},   // blue-grey compacted glacier ice and névé
+	.Marsh_Reeds     = {{0.108, 0.102, 0.048}, 0, 0, .Air},   // bronze-olive delta and wetland reedbeds
+	.Mudflat         = {{0.072, 0.066, 0.056}, 0, 0, .Air},   // dark intertidal and estuarine silt mudflat
+	.Conifer_Needles = {{0.016, 0.036, 0.022}, 0, 0, .Air},   // dark boreal and subalpine spruce-fir slate-green
+	.Olive_Leaves    = {{0.052, 0.072, 0.030}, 0, 0, .Air},   // muted dusty olive Mediterranean, savanna and dry-oak canopy
+	.Deep_Canopy     = {{0.019, 0.052, 0.020}, 0, 0, .Air},   // rich dark MODIS-true rainforest and temperate canopy
 }
 
 // A rock's broken and gravel forms (its scree is its `loose` in MATERIALS), and the rock it becomes
@@ -207,9 +223,11 @@ Trait :: enum u8 {
 }
 @(rodata) TRAITS := #partial [Mat]bit_set[Trait]{
 	.Grass = {.Cover, .Grass}, .Litter = {.Cover, .Litter}, .Susuki = {.Cover, .Susuki}, .Dune = {.Cover, .Dune}, .Dirt = {.Cover},   // the dirt is the earth of a trail
-	.Sand = {.Sand}, .Silt = {.Silt},
+	.Dry_Grass = {.Cover, .Dune}, .Steppe_Earth = {.Cover}, .Sage_Scrub = {.Cover, .Dune}, .Red_Earth = {.Cover}, .Tundra_Heath = {.Cover}, .Marsh_Reeds = {.Cover, .Susuki},
+	.Sand = {.Sand}, .Silt = {.Silt}, .Alkali_Flat = {.Sand}, .Mudflat = {.Silt}, .Lichen_Rock = {.Rubble},
 	.Wood = {.Bark}, .Shii_Bark = {.Bark}, .Grey_Bark = {.Bark}, .Pine_Bark = {.Bark},
 	.Leaves = {.Leaf}, .Shii_Leaves = {.Leaf}, .Camellia_Leaves = {.Leaf}, .Hisakaki_Leaves = {.Leaf}, .Pine_Needles = {.Leaf}, .Scrub_Leaves = {.Leaf}, .Birch_Leaves = {.Leaf}, .Alder_Leaves = {.Leaf},
+	.Conifer_Needles = {.Leaf}, .Olive_Leaves = {.Leaf}, .Deep_Canopy = {.Leaf},
 	.Sandstone = {.Passes}, .Grit = {.Passes}, .Limestone = {.Passes}, .Basalt = {.Passes}, .Scoria = {.Passes}, .Tuff = {.Passes}, .Reef = {.Passes, .Sinks},
 	.Red_Sandstone = {.Passes}, .Chalk = {.Passes}, .Granite = {.Passes}, .Gneiss = {.Passes}, .Quartzite = {.Passes}, .Marble = {.Passes},   // through their pores, or the cracks of the hard ones
 	.Mudstone_Scree = {.Rubble}, .Siltstone_Scree = {.Rubble}, .Sandstone_Scree = {.Rubble}, .Grit_Scree = {.Rubble}, .Limestone_Scree = {.Rubble},
@@ -851,8 +869,9 @@ block_below :: proc(surface: Mat, depth: i32, bed: Mat, soil: ^Soil, deep: i32, 
 		return soil.top if depth == 1 else soil.foot if depth == deep - 1 && deep > 2 else soil.sub
 	}
 	#partial switch surface {
-	case .Sand, .Silt, .Black_Sand, .Shingle, .Black_Shingle: return surface if depth < 4 else bed
+	case .Sand, .Silt, .Black_Sand, .Shingle, .Black_Shingle, .Mudflat, .Alkali_Flat: return surface if depth < 4 else bed
 	case .Snow:  return .Snow if depth < 2 else bed
+	case .Glacier_Ice: return .Glacier_Ice if depth < 6 else bed
 	}
 	if is(surface, PEBBLES) do return surface if depth < 2 else bed
 	if is(surface, RUBBLE) do return surface if depth < 5 else bed   // loose rock lies on the bed

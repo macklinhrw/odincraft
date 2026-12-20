@@ -13,7 +13,7 @@ Field :: enum u8 {
 	Wetness, Livable, Slope, Drainage, Uplift, Rock, Facing, Humped, Inland, Sunlight, Exposure, Cold, Soil_Depth, Soil, Plants, Volcanic, Woods,
 	At_Limit, Cap, Valley, Slid, Disturbed, Stand_Age, Swell, Headland, Contact, Strength, Crossing, Risen, Trail, Lifted, Discharge, Surf, Sand_Kept, Washed, Canopy, Lift, Barrier, Fan, Grade, Water_Table,
 	// from the island's climate (climate.odin)
-	Temperature, Warmth, Rain, Dryness, Zone, Runoff, Recharge, Flora,
+	Temperature, Warmth, Rain, Dryness, Aridity, Zone, Runoff, Recharge, Flora,
 	Through, Soluble, Storage, Low_Flow, Seep, Saturation, Salinity, Flood, Alluvium, Peat_Depth, Weathered,
 	// from the world's plates at the point's place in the world (archipelago.odin)
 	Setting, Front, Trench, Track, Age, Rising, Depth, Crust, Offshore, Across, Vent,
@@ -110,6 +110,7 @@ FIELDS := [Field]Field_Info{
 	.Peat_Depth = {"peat", " m", "organic matter preserved under persistent saturation since the last disturbance", proc(p: ^Point) -> f32 { return land.hydro[land_cell(p.x, p.z)].peat }, 0, 3, .Ramp, {0.91, 0.95, 0.80}, {0.20, 0.11, 0.03}},
 	.Alluvium = {"alluvium", " m", "coarse and fine sediment left by recent flows", proc(p: ^Point) -> f32 { return land.hydro[land_cell(p.x, p.z)].deposit }, 0, 2, .Ramp, {0.94, 0.91, 0.79}, {0.56, 0.26, 0.09}},
 	.Dryness   = {"dryness", "", "Holdridge's ratio of the water the year's warmth could draw from the ground to the rain: under 0.25 rain forest, to 0.5 wet forest, to 1 moist, to 2 dry forest", proc(p: ^Point) -> f32 { return dryness(temperature_at(p), region.climate.swing, rain_at(p)) }, 0.1, 1.2, .Ramp, {0.05, 0.25, 0.60}, {0.95, 0.80, 0.40}},
+	.Aridity   = {"aridity", "", "UNEP aridity index P/PET (rain over potential evapotranspiration): under 0.20 arid desert, to 0.50 semi-arid steppe, to 0.65 dry sub-humid, over 1.0 humid forest", proc(p: ^Point) -> f32 { return 1/max(dryness(temperature_at(p), region.climate.swing, rain_at(p)), 0.01) }, 0.1, 1.5, .Ramp, {0.88, 0.68, 0.36}, {0.06, 0.38, 0.42}},
 	.Flora     = {"flora", "", "the climate mix of this wood, grey where the site keeps its usual trees", proc(p: ^Point) -> f32 { _, c := community_at(p.x, p.z, p.cell); return f32(land.flora[c]) }, 0, 0, .Floras, {}, {}},
 	.Zone      = {"zone", "", "the climate zone (ZONES)", proc(p: ^Point) -> f32 { return f32(zone_at(p)) }, 0, 0, .Zones, {}, {}},
 	.Setting   = {"setting", "", "where the plates put the point: 0 open sea, 1 a hotspot's track, 2 forearc, 3 the arc's volcanic front, 4 back-arc, 5 shelf, 6 the continent", proc(p: ^Point) -> f32 { return f32(world_point(p).setting) }, 0, 5, .Ramp, {0.10, 0.20, 0.50}, {0.95, 0.80, 0.30}},
