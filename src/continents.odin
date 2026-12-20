@@ -144,23 +144,69 @@ tile_macro_smooth :: #force_inline proc(wx, wz: f64) -> (h, slope, area_km2, sed
 	return
 }
 
-// World-space sub-512 m micro-relief added on the initial 64 m grid before local valley carving.
-// Band-limited to < 1,024 m and strictly zero on oceans, lakes, alluvial plains, and Macro trunks.
+// World-space sub-512 m bimodal province-driven micro-relief added on the initial 64 m grid before
+// local valley carving. Strictly zero on oceans, lakes, alluvial floodplains/fans/deltas, and Macro
+// trunks, while amplifying crisp province-specific landforms (mesas, hogbacks, karst, domes, spurs)
+// on slopes and uplands to match `afar.odin`'s `far_relief` seamlessly across tile boundaries.
 @(private="file")
 tile_micro_relief :: proc(wx, wz: f64, lake_level: f32) -> f32 {
 	h, slope, area_km2, sed := tile_macro_smooth(wx, wz)
 	if h <= 2 || (lake_level > NO_LAKE*0.5 && h < lake_level + 4) do return 0
-	mask := smoothstep(2, 24, h)*smoothstep(0.015, 0.085, slope)*(1 - smoothstep(2.0, 12.0, area_km2))*(1 - smoothstep(6, 22, sed))
-	if mask <= 0 do return 0
+	// Bimodal plain mask: alluvial plains, piedmont fans, deltas, playas, and sediment-filled valley floors stay smooth.
+	flat_plain := smoothstep(4.5, 16.0, sed)*smoothstep(0.028, 0.009, slope)
+	valley_sed := smoothstep(6.0, 22.0, sed)
+	mask := smoothstep(2, 22, h)*(1 - 0.94*flat_plain)*(1 - 0.85*valley_sed)*(1 - smoothstep(2.0, 12.0, area_km2))
+	if mask <= 0.01 do return 0
+
 	at := known_point(wx, wz)
+	prov := continent_province_km(at.x, at.y)
 	st := continent_strike_km(at.x, at.y)
 	along := wx*f64(st.x) + wz*f64(st.y)
 	across := wz*f64(st.x) - wx*f64(st.y)
-	// Strike-aligned spurs and sub-512 m ridges (wavelengths 220..560 m, zero low-freq drift).
-	n1 := fbm(along*0.65, across*1.35, 420, 64, 3, world_seed + 4601)
-	n2 := fbm(wx, wz, 260, 64, 2, world_seed + 4602)
-	amp := min(6 + 26*slope, 22)
-	return mask*amp*(0.65*n1 + 0.35*n2)
+
+	val, amp: f32
+	#partial switch prov {
+	case .Fold_Belt:
+		// Strike-aligned hogback & cuesta ribs (moderated ridge weight avoids damming steep valleys).
+		n1 := fbm(along*0.48, across*1.55, 420, 64, 3, world_seed + 4601)
+		n2 := fbm(wx, wz, 220, 64, 2, world_seed + 4602)
+		r1 := (1 - abs(n1))*2 - 1
+		val = 0.65*math.lerp(n1, r1, 0.35*smoothstep(0.08, 0.35, slope)) + 0.35*n2
+		amp = min(4.0 + 26.0*slope, 18.0)*smoothstep(0.012, 0.065, slope)
+	case .Sedimentary_Basin, .Flood_Basalt:
+		// Stepped plateau mesas, cuesta benches & incised canyon rims.
+		n1 := fbm(wx, wz, 420, 64, 2, world_seed + 4603)
+		n2 := fbm(wx, wz, 200, 64, 2, world_seed + 4602)
+		tier := n1 - 0.32*math.sin(2*math.PI*n1*2.5)/2.5
+		val = 0.72*tier + 0.28*n2
+		amp = min(3.5 + 28.0*slope, 20.0)*smoothstep(0.012, 0.060, slope)
+	case .Limestone_Karst:
+		// Cockpit-karst humps & shallow doline pits.
+		n1 := fbm(wx, wz, 340, 64, 2, world_seed + 4604)
+		n2 := fbm(wx, wz, 180, 64, 2, world_seed + 4602)
+		pit := -0.45*smoothstep(-0.18, -0.62, n1)
+		val = 0.65*n1 + 0.35*n2 + pit
+		amp = min(3.5 + 26.0*slope, 19.0)*smoothstep(0.010, 0.055, slope)
+	case .Granite_Batholith, .Volcanic_Arc:
+		// Exfoliation domes, radial barrancos & rocky alpine spurs.
+		n1 := fbm(along*0.75, across*1.25, 380, 64, 3, world_seed + 4601)
+		n2 := fbm(wx, wz, 220, 64, 2, world_seed + 4602)
+		r2 := (1 - abs(n2))*2 - 1
+		val = 0.60*n1 + 0.40*math.lerp(n2, r2, 0.45*smoothstep(0.10, 0.40, slope))
+		amp = min(4.5 + 28.0*slope, 19.0)*smoothstep(0.012, 0.065, slope)
+	case .Craton_Shield:
+		// Glaciated roche-moutonnée knobby bedrock swells.
+		n1 := fbm(along*0.60, across*1.30, 360, 64, 2, world_seed + 4605)
+		n2 := fbm(wx, wz, 190, 64, 2, world_seed + 4602)
+		val = 0.65*n1 + 0.35*n2
+		amp = min(3.5 + 26.0*slope, 18.0)*smoothstep(0.010, 0.055, slope)
+	case: // .Coastal_Plain
+		n1 := fbm(wx, wz, 420, 64, 2, world_seed + 4606)
+		n2 := fbm(wx, wz, 220, 64, 2, world_seed + 4602)
+		val = 0.68*n1 + 0.32*n2
+		amp = min(2.0 + 18.0*slope, 12.0)*smoothstep(0.014, 0.070, slope)
+	}
+	return mask*amp*val
 }
 
 // Allocate an empty continental Grid with world-space lattice, jitter, soft, rock base & bodies, and lake floor.
@@ -495,26 +541,36 @@ tile_compute_inflows :: proc(g: ^Grid) {
 		min_d := min(d_w, d_e, d_n, d_s)
 		best_c := -1
 		best_z := f32(1e9)
-		best_inward := false
 
-		// Scan a ±512 m window along that rim edge (depth 0..2 cells inward).
+		// Scan a ±512 m window along that rim edge (up to ~160 m inward so flat floodplains past the
+		// Priority-Flood rim watershed still inject into cells draining strictly into the tile interior).
+		band := clamp(int(math.ceil(160.0/g.d)), 2, max(n/12, 2))
+		need := clamp(int(math.ceil(256.0/g.d)), 3, max(n/6, 3))
+		edge := 0
 		y_lo, y_hi, x_lo, x_hi: int
 		switch {
-		case min_d == d_w: x_lo, x_hi, y_lo, y_hi = 0, min(2, n - 1), max(rz - search_r, 0), min(rz + search_r, n - 1)
-		case min_d == d_e: x_lo, x_hi, y_lo, y_hi = max(n - 3, 0), n - 1, max(rz - search_r, 0), min(rz + search_r, n - 1)
-		case min_d == d_n: x_lo, x_hi, y_lo, y_hi = max(rx - search_r, 0), min(rx + search_r, n - 1), 0, min(2, n - 1)
-		case:              x_lo, x_hi, y_lo, y_hi = max(rx - search_r, 0), min(rx + search_r, n - 1), max(n - 3, 0), n - 1
+		case min_d == d_w: edge = 0; x_lo, x_hi, y_lo, y_hi = 0, band, max(rz - search_r, 0), min(rz + search_r, n - 1)
+		case min_d == d_e: edge = 1; x_lo, x_hi, y_lo, y_hi = n - 1 - band, n - 1, max(rz - search_r, 0), min(rz + search_r, n - 1)
+		case min_d == d_n: edge = 2; x_lo, x_hi, y_lo, y_hi = max(rx - search_r, 0), min(rx + search_r, n - 1), 0, band
+		case:              edge = 3; x_lo, x_hi, y_lo, y_hi = max(rx - search_r, 0), min(rx + search_r, n - 1), n - 1 - band, n - 1
 		}
+		best_tier := 0
 		for sy in y_lo..=y_hi do for sx in x_lo..=x_hi {
 			c := sy*n + sx
 			if g.sea[c] do continue
-			// Prefer a cell that routes strictly inward (g.next[c] >= 0 and stays inside at least 2 hops).
-			inward := false
-			if r1 := g.next[c]; r1 >= 0 {
-				if r2 := g.next[r1]; r2 >= 0 do inward = true
+			// Tier 2: drains strictly inward past `need` cells from this entry rim (never U-turning out the rim!).
+			// Tier 1: stays inside at least 2 hops. Tier 0: fallback.
+			tier := 0
+			cur := g.next[c]
+			if cur >= 0 && g.next[cur] >= 0 do tier = 1
+			for steps := 0; cur >= 0 && steps < need*3 + 16; steps += 1 {
+				cx, cy := int(cur)%n, int(cur)/n
+				d_edge := cx if edge == 0 else (n - 1 - cx) if edge == 1 else cy if edge == 2 else (n - 1 - cy)
+				if d_edge >= need { tier = 2; break }
+				cur = g.next[cur]
 			}
-			if (inward && !best_inward) || (inward == best_inward && g.z[c] < best_z) {
-				best_c, best_z, best_inward = c, g.z[c], inward
+			if tier > best_tier || (tier == best_tier && g.z[c] < best_z) {
+				best_c, best_z, best_tier = c, g.z[c], tier
 			}
 		}
 		if best_c < 0 do continue
@@ -572,20 +628,25 @@ tile_carve_belts :: proc(g: ^Grid) {
 	delete(land.belt); delete(land.belt_rise)
 	land.belt, land.belt_rise = nil, nil
 
-	Belt_Node :: struct { c: int, half, stage, depth, rise: f32 }
+	Belt_Node :: struct { c: int, half, stage, depth, rise: f32, braided: bool }
 	nodes := make([dynamic]Belt_Node, context.temp_allocator)
 	for ci in g.order {
 		c := int(ci)
 		if g.sea[c] || land.lake[c] > 0 || g.area[c] < CHANNEL_AREA do continue
-		half := river_half(land.flow[c])
+		q := land.flow[c]
+		half := river_half(q)
 		if half < BELT_HALF do continue
 		stage := g.fill[c] - FREEBOARD
 		if stage <= SEA_SURFACE do continue
 		r := g.next[c]
 		grade := land.slope[c] if r < 0 else max(g.fill[c] - g.fill[r], 0)/span(g, c, int(r))
-		wet := max(2*land.flow[c] - land.hydro[c].low, 0)
+		wet := max(2*q - land.hydro[c].low, 0)
 		flood := min(1.95, 2.3*math.sqrt(wet))*smoothstep(0.075, 0.012, grade)
-		append(&nodes, Belt_Node{c = c, half = half, stage = stage, depth = river_depth(half), rise = section_rise(stage, flood)})
+		// Leopold-Wolman (1957) braiding threshold: steep sediment-laden rivers spread into braided gravel bars.
+		braid_thresh := 0.0125*math.pow(max(q, 1.0), -0.44)
+		braided := grade > braid_thresh*0.70
+		eff_half := half*1.25 if braided else half
+		append(&nodes, Belt_Node{c = c, half = eff_half, stage = stage, depth = river_depth(half), rise = section_rise(stage, flood), braided = braided})
 	}
 	if len(nodes) == 0 do return
 
@@ -597,7 +658,7 @@ tile_carve_belts :: proc(g: ^Grid) {
 
 	for nd in nodes {
 		cx, cz := nd.c%n, nd.c/n
-		outer := nd.half*1.4 + 16
+		outer := nd.half*1.45 + 16
 		rad := int(math.ceil(outer/g.d))
 		y0, y1 := max(cz - rad, 0), min(cz + rad, n - 1)
 		x0, x1 := max(cx - rad, 0), min(cx + rad, n - 1)
@@ -607,14 +668,16 @@ tile_carve_belts :: proc(g: ^Grid) {
 			dist := math.hypot(f32(x - cx), f32(y - cz))*g.d
 			if dist >= outer do continue
 			wx, wz := tile_cell_world(g, k)
-			bar_n := fbm(wx, wz, f64(max(nd.half*2.5, 96)), LAND_CELL, 2, world_seed + 215)
+			bar_wl := f64(max(nd.half*1.6, 64)) if nd.braided else f64(max(nd.half*2.5, 96))
+			bar_n := fbm(wx, wz, bar_wl, LAND_CELL, 2, world_seed + 215)
 			target_z: f32
 			if dist < nd.half {
 				u := dist/nd.half
 				bed := nd.stage - nd.depth*(1 - 0.65*u*u)
-				// Emergent gravel bars on inside bends and mid-channel shoals.
-				bar := smoothstep(0.22, 0.72, bar_n)*smoothstep(0.18, 0.78, u)
-				target_z = bed + (nd.stage + 0.35 - bed)*bar
+				// Emergent gravel bars: multi-thread mid-channel braided islands on steep rivers,
+				// inside-bend point bars on meandering lowland rivers.
+				bar := smoothstep(0.05, 0.58, bar_n)*smoothstep(0.08, 0.62, u) if nd.braided else smoothstep(0.22, 0.72, bar_n)*smoothstep(0.18, 0.78, u)
+				target_z = bed + (nd.stage + (0.48 if nd.braided else 0.35) - bed)*bar
 			} else {
 				t := smoothstep(nd.half, outer, dist)
 				target_z = math.lerp(nd.stage - 0.3, nd.stage + FREEBOARD + 1.5, t)

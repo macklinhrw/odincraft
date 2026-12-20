@@ -352,6 +352,7 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns) {
 		}
 	}
 	sp := SPECIES[t.kind]
+	leaf := species_leaf(t.kind, t.x, t.z)
 	hs := hash_seed()
 	thx, thz := hash_block(t.x, t.z)
 	h := hash(thx, thz, hs + 150)
@@ -403,8 +404,8 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns) {
 				ray := [3]f32{math.cos(az), 0, math.sin(az)}*(r - 0.55)*(0.7 + 0.3*draw(&h))
 				arch := middle + 0.45*ray + {0, H - 0.5, 0}
 				tip := middle + ray + {0, max(clear + 0.25, H - 1 - 1.4*draw(&h)), 0}
-				line(blocks, layers, o, end, arch, sp.leaf, false, false)
-				line(blocks, layers, o, arch, tip, sp.leaf, false, false)
+				line(blocks, layers, o, end, arch, leaf, false, false)
+				line(blocks, layers, o, arch, tip, leaf, false, false)
 			}
 			continue
 		}
@@ -488,7 +489,7 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns) {
 		for d in ([5][3]i32{{0, 1, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}}) {
 			q := at + d
 			if q.x < 0 || q.x >= P || q.z < 0 || q.z >= P || f32(q.y + o.y - c.top[q.z*P + q.x]) < clear do continue
-			put(blocks, layers, q, sp.leaf, false)
+			put(blocks, layers, q, leaf, false)
 		}
 	}
 	if t.form == .Dead do return
@@ -508,7 +509,7 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns) {
 			u := (p.x - mid.x)*t.wind.x + (p.z - mid.y)*t.wind.y   // metres downwind of the middle, times how exposed
 			if p.y > foot.y + H - sp.wind*H*max(-u/r, 0) do continue
 			if k := (z - o.z)*P + x - o.x; z >= o.z && z < o.z + P && x >= o.x && x < o.x + P && f32(y - c.top[k]) < clear do continue   // over a walker's head on the ground beneath as well
-			put(blocks, layers, {x, y, z} - o, sp.leaf, false)
+			put(blocks, layers, {x, y, z} - o, leaf, false)
 		}
 	}
 }

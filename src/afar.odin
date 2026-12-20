@@ -5,9 +5,12 @@ import "core:math/linalg"
 import "core:sync"
 
 // Distant 3D continental terrain, biomes, province geology, major rivers, lakes and cloud caps
-// (Milestone 2). Everything outside a formed island's region reads the 1,048 km formed `Continent_World`
-// through smooth Steffen interpolation plus band-limited world-space micro-relief (ADR 0001).
-// All query procedures here are pure read-only and thread-safe once `continent_form()` has run.
+// (Milestone 2 + Realism Overhaul R2). Everything outside a formed island's region reads the
+// 1,048 km formed `Continent_World` through smooth Steffen interpolation plus bimodal province-
+// driven band-limited micro-relief (ADR 0001), exact 4-neighbor local slope/aspect/curvature,
+// continuous `continent_biome_eval` with fractal ecotone transitions, incised terraced river
+// valleys with Leopold-Wolman braided gravel bars & wetland deltas, and 4 wave-exposure coast
+// regimes. All query procedures here are pure read-only and thread-safe once `continent_form()` runs.
 
 // Centre of `continent_world` (known-world km {0, 0}) in game-world metres.
 continent_centre_world :: #force_inline proc() -> [2]f64 {
@@ -41,6 +44,8 @@ Far_River_Seg :: struct {
 	ya, yb: f32,      // monotonic water surface elevation at a and b (metres)
 	ha, hb: f32,      // ribbon half-width at a and b (metres)
 	da, db: f32,      // channel depth at a and b (metres)
+	fa, fb: f32,      // mean annual discharge at a and b (m³/s)
+	sa, sb: f32,      // local channel grade (rise/run) for braided vs meandering planform
 	reach:  i32,      // reach id, so continent_ribbon_build joins consecutive segments cleanly
 }
 
@@ -100,7 +105,7 @@ far_rivers_init :: proc() {
 		}
 	}
 
-	Node :: struct { p: [2]f32, y, half, depth: f32 }
+	Node :: struct { p: [2]f32, y, half, depth, flow, grade: f32 }
 	raw := make([dynamic]Node, 0, 256)
 	smooth := make([dynamic]Node, 0, 1024)
 	tmp := make([dynamic]Node, 0, 1024)
@@ -127,8 +132,9 @@ far_rivers_init :: proc() {
 			}
 			if best_l >= 0 {
 				lp := cell_pos(best_l%n, best_l/n, cell, half_side)
-				rw0 := continent_river_width(max(w.flow[start], FAR_RIVER_MIN_FLOW))
-				append(&raw, Node{lp, w.lake[best_l], max(0.50*rw0, 22.0), clamp(3.5 + 0.05*rw0, 4.0, 9.0)})
+				q0 := max(w.flow[start], FAR_RIVER_MIN_FLOW)
+				rw0 := continent_river_width(q0)
+				append(&raw, Node{lp, w.lake[best_l], max(0.50*rw0, 22.0), clamp(3.5 + 0.05*rw0, 4.0, 9.0), q0, 0.002})
 			}
 		}
 
@@ -137,26 +143,35 @@ far_rivers_init :: proc() {
 		for cur >= 0 && steps < 4096 {
 			c := int(cur)
 			p := cell_pos(c%n, c/n, cell, half_side)
-			rw := continent_river_width(max(w.flow[c], FAR_RIVER_MIN_FLOW))
+			q := max(w.flow[c], FAR_RIVER_MIN_FLOW)
+			rw := continent_river_width(q)
 			half := max(0.50*rw, 22.0)
 			depth := clamp(3.5 + 0.05*rw, 4.0, 9.0)
 			y := max(w.h[c], SEA_SURFACE)
 			if w.lake[c] > NO_LAKE*0.5 && w.lake[c] > w.h[c] do y = w.lake[c]
-			append(&raw, Node{p, y, half, depth})
 
 			r := w.next[c]
+			grade := w.slope[c]
+			if r >= 0 {
+				rp := cell_pos(int(r)%n, int(r)/n, cell, half_side)
+				ey := SEA_SURFACE if w.h[r] <= 0 else w.lake[r] if w.lake[r] > NO_LAKE*0.5 else max(w.h[r], SEA_SURFACE)
+				grade = max(y - ey, 0)/max(linalg.length(rp - p), cell)
+			}
+			append(&raw, Node{p, y, half, depth, q, grade})
+
 			if r < 0 do break
 			rc := int(r)
 			if !is_riv[rc] {
 				ep := cell_pos(rc%n, rc/n, cell, half_side)
 				ey := SEA_SURFACE if w.h[rc] <= 0 else w.lake[rc] if w.lake[rc] > NO_LAKE*0.5 else max(w.h[rc], SEA_SURFACE)
-				append(&raw, Node{ep, min(y, ey), half*1.05, depth})
+				append(&raw, Node{ep, min(y, ey), half*1.05, depth, q, grade})
 				break
 			}
 			if in_deg[rc] >= 2 {
 				ep := cell_pos(rc%n, rc/n, cell, half_side)
-				ew := max(0.50*continent_river_width(max(w.flow[rc], FAR_RIVER_MIN_FLOW)), 22.0)
-				append(&raw, Node{ep, min(y, max(w.h[rc], SEA_SURFACE)), ew, depth})
+				eq := max(w.flow[rc], FAR_RIVER_MIN_FLOW)
+				ew := max(0.50*continent_river_width(eq), 22.0)
+				append(&raw, Node{ep, min(y, max(w.h[rc], SEA_SURFACE)), ew, depth, eq, grade})
 				break
 			}
 			cur = r
@@ -173,7 +188,14 @@ far_rivers_init :: proc() {
 			for i in 0..<len(smooth) - 1 {
 				a, b := smooth[i], smooth[i + 1]
 				for t in ([2]f32{0.25, 0.75}) {
-					append(&tmp, Node{math.lerp(a.p, b.p, t), math.lerp(a.y, b.y, t), math.lerp(a.half, b.half, t), math.lerp(a.depth, b.depth, t)})
+					append(&tmp, Node{
+						math.lerp(a.p, b.p, t),
+						math.lerp(a.y, b.y, t),
+						math.lerp(a.half, b.half, t),
+						math.lerp(a.depth, b.depth, t),
+						math.lerp(a.flow, b.flow, t),
+						math.lerp(a.grade, b.grade, t),
+					})
 				}
 			}
 			append(&tmp, smooth[len(smooth) - 1])
@@ -201,18 +223,20 @@ far_rivers_init :: proc() {
 		reach_id += 1
 		for i in 0..<len(smooth) - 1 {
 			a, b := smooth[i], smooth[i + 1]
-			append(&fr.segs, Far_River_Seg{a.p, b.p, a.y, b.y, a.half, b.half, a.depth, b.depth, reach_id})
+			seg_len := max(linalg.length(b.p - a.p), 10.0)
+			local_g := max((a.y - b.y)/seg_len, 0.5*(a.grade + b.grade))
+			append(&fr.segs, Far_River_Seg{a.p, b.p, a.y, b.y, a.half, b.half, a.depth, b.depth, a.flow, b.flow, local_g, local_g, reach_id})
 		}
 	}
 
-	// Build compact CSR 512x512 spatial index over all segments (padded for bank transitions).
+	// Build compact CSR 512x512 spatial index over all segments (padded for terraced valley walls & deltas).
 	B := FAR_RIVER_N*FAR_RIVER_N
 	fr.head = make([]i32, B)
 	fr.count = make([]i32, B)
 	bstep := f32(CONTINENT_SIDE)/f32(FAR_RIVER_N)
 
 	seg_bounds :: #force_inline proc(s: Far_River_Seg, half_side, bstep: f32) -> (x0, y0, x1, y1: int) {
-		pad := max(s.ha, s.hb)*2.5 + 320.0
+		pad := max(s.ha, s.hb)*5.5 + 380.0
 		x0 = clamp(int(math.floor((min(s.a.x, s.b.x) - pad + half_side)/bstep)), 0, FAR_RIVER_N - 1)
 		x1 = clamp(int(math.floor((max(s.a.x, s.b.x) + pad + half_side)/bstep)), 0, FAR_RIVER_N - 1)
 		y0 = clamp(int(math.floor((min(s.a.y, s.b.y) - pad + half_side)/bstep)), 0, FAR_RIVER_N - 1)
@@ -246,10 +270,11 @@ far_rivers_init :: proc() {
 }
 
 // Query the nearest smoothed continental river segment to known-world km (e, s).
-// Returns distance (m), ribbon half-width (m), monotonic water surface y (m), depth (m), and found.
-// O(1) instant return on the ~97% of buckets containing no major river.
+// Returns distance (m), ribbon half-width (m), monotonic water surface y (m), depth (m),
+// discharge (m³/s), local channel grade (rise/run), and found.
+// O(1) instant return on the ~96% of buckets containing no major river.
 @(private="file")
-river_near_km :: proc(e, s: f32) -> (dist_m, half_m, river_y, depth_m: f32, found: bool) {
+river_near_km :: proc(e, s: f32) -> (dist_m, half_m, river_y, depth_m, flow_m3s, grade: f32, found: bool) {
 	if sync.atomic_load_explicit(&far_rivers.ready_tag, .Acquire) != far_rivers_tag() do far_rivers_init()
 	fr := &far_rivers
 	if len(fr.count) == 0 do return
@@ -279,6 +304,8 @@ river_near_km :: proc(e, s: f32) -> (dist_m, half_m, river_y, depth_m: f32, foun
 			half_m = math.lerp(seg.ha, seg.hb, t)
 			river_y = math.lerp(seg.ya, seg.yb, t)
 			depth_m = math.lerp(seg.da, seg.db, t)
+			flow_m3s = math.lerp(seg.fa, seg.fb, t)
+			grade = math.lerp(seg.sa, seg.sb, t)
 			found = true
 		}
 	}
@@ -312,32 +339,140 @@ lake_level_near :: #force_inline proc(e, s: f32) -> (level: f32, found: bool) {
 	return
 }
 
-// Band-limited world-space micro-relief below the 512 m macro cell size, fading smoothly to 0
+// Bimodal province-driven micro-relief below the 512 m macro cell size, fading smoothly to 0
 // by `cell >= 512` so distant terrain matches the average of nearer terrain (ADR 0001).
+// Alluvial plains, piedmont fans, deltas and flat playas stay razor-flat (~0 m), while slopes
+// and uplands show distinct mesas/cuestas, strike-aligned hogbacks, karst dolines, domes or crags.
 @(private="file")
-far_relief :: proc(wx, wz, cell: f64, h, slope: f32, prov: Province_Kind) -> f32 {
+far_relief :: proc(wx, wz, cell: f64, h, slope, sed: f32, prov: Province_Kind, st: [2]f32) -> f32 {
 	if h <= 0 || cell >= f64(CONTINENT_CELL) do return 0
-	b1 := band(380, cell)
-	b2 := band(140, cell)
-	b3 := band(48, cell)
+	b1 := band(420, cell)
+	b2 := band(160, cell)
+	b3 := band(56, cell)
 	if b1 <= 0 && b2 <= 0 && b3 <= 0 do return 0
-	shore := smoothstep(0, 22, h)
-	rough := f32(1.35) if (prov == .Fold_Belt || prov == .Granite_Batholith || prov == .Volcanic_Arc || prov == .Craton_Shield) else f32(1.0)
-	amp := (1.8 + 26.0*clamp(slope, 0, 0.75))*rough*shore
+
+	shore := smoothstep(0, 16, h)
+	// Strictly flat on alluvial floodplains, deltas, piedmont fans, and playa basins.
+	flat_plain := smoothstep(4.5, 16.0, sed)*smoothstep(0.026, 0.008, slope)
+	plain_keep := 1.0 - 0.94*flat_plain
+	if plain_keep <= 0.02 do return 0
+
+	along := wx*f64(st.x) + wz*f64(st.y)
+	across := wz*f64(st.x) - wx*f64(st.y)
+
+	amp: f32
 	n := f32(0)
-	if b1 > 0 {
-		v := fbm(wx, wz, 380, cell, 2, world_seed + 6101)
-		n += 0.58*b1*v
-	}
-	if b2 > 0 {
-		v := fbm(wx, wz, 140, cell, 2, world_seed + 6102)
-		r := (1 - abs(v))*2 - 1   // crisp spur-and-gully ridgelines on slopes
-		n += 0.28*b2*math.lerp(v, r, smoothstep(0.15, 0.50, slope))
-	}
-	if b3 > 0 {
-		n += 0.14*b3*fbm(wx, wz, 48, cell, 2, world_seed + 6103)
+	#partial switch prov {
+	case .Fold_Belt:
+		// Sharp strike-aligned hogback & cuesta ribs on ridges and flanks.
+		amp = (3.5 + 46.0*clamp(slope, 0, 0.78))*shore*plain_keep*smoothstep(0.010, 0.055, slope)
+		if b1 > 0 {
+			v := fbm(along*0.48, across*1.60, 420, cell, 2, world_seed + 6101)
+			r := (1 - abs(v))*2 - 1
+			n += 0.56*b1*math.lerp(v, r, smoothstep(0.08, 0.36, slope))
+		}
+		if b2 > 0 {
+			v := fbm(along*0.65, across*1.35, 160, cell, 2, world_seed + 6102)
+			r := (1 - abs(v))*2 - 1
+			n += 0.30*b2*math.lerp(v, r, smoothstep(0.12, 0.45, slope))
+		}
+		if b3 > 0 do n += 0.14*b3*fbm(wx, wz, 56, cell, 2, world_seed + 6103)
+
+	case .Sedimentary_Basin, .Flood_Basalt:
+		// Stepped plateau benches, mesas, cuestas and sharp canyon rims.
+		amp = (3.0 + 36.0*clamp(slope, 0, 0.72))*shore*plain_keep*smoothstep(0.010, 0.052, slope)
+		if b1 > 0 {
+			v := fbm(wx, wz, 420, cell, 2, world_seed + 6104)
+			tier := v - 0.34*math.sin(2*math.PI*v*2.5)/2.5
+			n += 0.62*b1*tier
+		}
+		if b2 > 0 {
+			v := fbm(wx, wz, 160, cell, 2, world_seed + 6105)
+			n += 0.26*b2*v
+		}
+		if b3 > 0 do n += 0.12*b3*fbm(wx, wz, 56, cell, 2, world_seed + 6103)
+
+	case .Limestone_Karst:
+		// Conical cockpit-karst hills and recessed sinkhole dolines.
+		amp = (3.0 + 34.0*clamp(slope, 0, 0.72))*shore*plain_keep*smoothstep(0.008, 0.048, slope)
+		if b1 > 0 {
+			v := fbm(wx, wz, 380, cell, 2, world_seed + 6106)
+			pit := -0.42*smoothstep(-0.18, -0.62, v)
+			n += 0.58*b1*(v + pit)
+		}
+		if b2 > 0 do n += 0.28*b2*fbm(wx, wz, 160, cell, 2, world_seed + 6102)
+		if b3 > 0 do n += 0.14*b3*fbm(wx, wz, 56, cell, 2, world_seed + 6103)
+
+	case .Granite_Batholith, .Volcanic_Arc:
+		// Bold exfoliation domes, volcanic barrancos and rugged alpine spurs.
+		amp = (4.0 + 48.0*clamp(slope, 0, 0.80))*shore*plain_keep*smoothstep(0.010, 0.055, slope)
+		if b1 > 0 {
+			v := fbm(wx, wz, 400, cell, 2, world_seed + 6101)
+			n += 0.54*b1*v
+		}
+		if b2 > 0 {
+			v := fbm(wx, wz, 160, cell, 2, world_seed + 6102)
+			r := (1 - abs(v))*2 - 1
+			n += 0.32*b2*math.lerp(v, r, smoothstep(0.10, 0.42, slope))
+		}
+		if b3 > 0 do n += 0.14*b3*fbm(wx, wz, 56, cell, 2, world_seed + 6103)
+
+	case .Craton_Shield:
+		// Glaciated knobby roche-moutonnée bedrock swells along structural grain.
+		amp = (3.0 + 32.0*clamp(slope, 0, 0.70))*shore*plain_keep*smoothstep(0.008, 0.050, slope)
+		if b1 > 0 do n += 0.58*b1*fbm(along*0.60, across*1.35, 380, cell, 2, world_seed + 6107)
+		if b2 > 0 do n += 0.28*b2*fbm(wx, wz, 160, cell, 2, world_seed + 6102)
+		if b3 > 0 do n += 0.14*b3*fbm(wx, wz, 56, cell, 2, world_seed + 6103)
+
+	case: // .Coastal_Plain
+		// Flat near marshes/deltas/fans; gentle interfluves & coastal dune ridges on dry uplands.
+		amp = (1.6 + 18.0*clamp(slope, 0, 0.45))*shore*plain_keep*smoothstep(0.012, 0.060, slope)
+		if b1 > 0 do n += 0.62*b1*fbm(wx, wz, 420, cell, 2, world_seed + 6108)
+		if b2 > 0 do n += 0.26*b2*fbm(wx, wz, 160, cell, 2, world_seed + 6102)
+		if b3 > 0 do n += 0.12*b3*fbm(wx, wz, 56, cell, 2, world_seed + 6103)
 	}
 	return amp*n
+}
+
+// Compute incised terraced river valley profile parameters for a river reach.
+// Lowland rivers carve a broad flat alluvial terrace framed by sweeping valley bluffs;
+// steep mountain rivers cut tighter incised canyon gorges.
+@(private="file")
+river_valley_profile :: #force_inline proc(rhalf, rgrade: f32, cell: f64) -> (eff_half, terrace_outer, valley_outer: f32) {
+	eff_half = max(rhalf, f32(cell)*0.38)
+	gorge := smoothstep(0.005, 0.025, rgrade)
+	terrace_mult := math.lerp(f32(2.35), f32(1.30), gorge)
+	terrace_pad := math.lerp(f32(55.0), f32(20.0), gorge)
+	terrace_outer = eff_half*terrace_mult + max(terrace_pad, f32(cell)*0.65)
+	valley_outer = terrace_outer + max(eff_half*2.6, 165.0)
+	return
+}
+
+// Apply smooth incised terraced river valley carving to terrain height `h`:
+// lowers the active channel strictly under `ry - rdepth`, levels an alluvial floodplain terrace
+// (only cutting down, never building artificial levees above surrounding ground), and rises up
+// sweeping valley bluffs into undisturbed upland relief.
+@(private="file")
+river_valley_carve :: #force_inline proc(h, rdist, eff_half, terrace_outer, valley_outer, ry, rdepth: f32) -> f32 {
+	if rdist >= valley_outer do return h
+	bed := min(h, ry - rdepth)
+	// Gentle terraced alluvial bench just above river stage (strictly <= undisturbed ground).
+	bench_target := ry + 1.2 + 1.6*smoothstep(eff_half, terrace_outer, rdist)
+	bench := min(h, bench_target)
+	if rdist < terrace_outer {
+		return math.lerp(bed, bench, smoothstep(eff_half*0.92, terrace_outer, rdist))
+	}
+	return math.lerp(bench, h, smoothstep(terrace_outer, valley_outer, rdist))
+}
+
+// Domain-warped province lookup breaking 512 m macro cell stairsteps into organic geological contacts.
+@(private="file")
+far_province :: #force_inline proc(wx, wz: f64, at: [2]f32, cell: f64, fallback: Province_Kind) -> Province_Kind {
+	wl := max(cell*3.0, 2_600.0)
+	pw_x := fbm(wx, wz, wl, max(cell, 96.0), 2, world_seed + 6191)*0.68
+	pw_z := fbm(wx, wz, wl, max(cell, 96.0), 2, world_seed + 6192)*0.68
+	p := continent_province_km(at.x + pw_x, at.y + pw_z)
+	return fallback if p == .Ocean_Floor else p
 }
 
 // Smooth continental ground height at game-world metres (wx, wz) for a given cell size.
@@ -354,18 +489,19 @@ far_ground :: proc(wx, wz, cell: f64) -> f32 {
 	iy := clamp(int((at.y + half_km)/step_km), 0, w.n - 1)
 	mc := iy*w.n + ix
 	ll, near_lake := lake_level_near(at.x, at.y)
-	rdist, rhalf, ry, rdepth, near_riv := river_near_km(at.x, at.y)
-	eff_half := max(rhalf, f32(cell)*0.38)
-	bank_outer := eff_half*2.0 + max(85.0, f32(cell)*0.75)
+	rdist, rhalf, ry, rdepth, _, rgrade, near_riv := river_near_km(at.x, at.y)
+	eff_half, terrace_outer, valley_outer := river_valley_profile(rhalf, rgrade, cell)
 	if !near_lake || h > ll + 4.0 {
 		if h > 0 && cell < f64(CONTINENT_CELL) {
 			sl := continent_bilerp(w.slope, at.x, at.y)
-			riv_damp := smoothstep(eff_half*0.8, bank_outer, rdist) if near_riv else f32(1)
-			h += far_relief(wx, wz, cell, h, sl, w.province[mc])*riv_damp
+			sed := continent_bilerp(w.sediment, at.x, at.y)
+			prov := far_province(wx, wz, at, cell, w.province[mc])
+			st := continent_strike_km(at.x, at.y) if (prov == .Fold_Belt || prov == .Craton_Shield) else [2]f32{1, 0}
+			riv_damp := smoothstep(eff_half*0.85, terrace_outer, rdist) if near_riv else f32(1)
+			h += far_relief(wx, wz, cell, h, sl, sed, prov, st)*riv_damp
 		}
-		if near_riv && rdist < bank_outer && !(near_lake && h < ll) {
-			bed := min(h, ry - rdepth)
-			h = math.lerp(bed, h, smoothstep(eff_half*0.95, bank_outer, rdist))
+		if near_riv && rdist < valley_outer && !(near_lake && h < ll) {
+			h = river_valley_carve(h, rdist, eff_half, terrace_outer, valley_outer, ry, rdepth)
 		}
 	} else if h < ll {
 		h = min(h, ll - 1.5)
@@ -378,56 +514,74 @@ far_ground :: proc(wx, wz, cell: f64) -> f32 {
 	return h
 }
 
-// Choose biome-matched canopy species and crown height (metres) for a continental column at
-// cell >= 8 m. Near by (8..32 m) individual crowns and gaps show; from afar (>= 64 m) coherent
-// multi-kilometre ecological forest stands vary smoothly by noise, elevation and moisture
-// instead of per-cell confetti (ADR 0001).
+// Choose biome-matched true-color canopy species and crown height (metres) for a continental column
+// at cell >= 8 m. Driven by `ev.canopy` plus riparian gallery corridors and 2-octave clumped groves
+// so savannas, steppes and alpine timberlines cluster organically instead of scattering confetti.
 @(private="file")
-far_canopy :: proc(wx, wz, cell: f64, biome: Biome_Kind, rain, temp, slope: f32, stand_n, species_n: f32, r: u32) -> (leaf: Mat, height: i32, has: bool) {
+far_canopy :: proc(
+	wx, wz, cell: f64,
+	biome: Biome_Kind,
+	canopy_target, riparian, temp, slope: f32,
+	stand_n, grove_n, species_n: f32,
+	r: u32,
+) -> (leaf: Mat, height: i32, has: bool) {
 	u := f32(r & 0xFFFF)/65536.0
 	sp_fine := f32((r >> 16) & 0xFF)/256.0
 	ht := f32((r >> 24) & 0xFF)/256.0
-	steep_fade := 1.0 - smoothstep(0.38, 0.54, slope)
+	steep_fade := 1.0 - smoothstep(0.42, 0.62, slope)
 	if steep_fade <= 0.05 do return .Air, 0, false
 
-	// Blend smoothly across LOD levels (8 -> 64 m) from fine individual-crown grain to coherent
-	// multi-km ecological stands, keeping subtle edge feathering so stand edges read organically
-	// and adjacent LOD rings match seamlessly with zero visible ring line.
+	// Blend smoothly across LOD levels (8 -> 64 m) from fine individual crowns to coherent multi-km
+	// ecological groves, keeping organic feathered edges and zero LOD ring seams.
 	fine_w := clamp(1.0 - (f32(math.log2(cell)) - 3.0)/3.0, 0, 1)
 	sp := clamp(0.5 + 0.44*species_n + (sp_fine - 0.5)*(0.26 + 0.44*fine_w), 0, 0.999)
-	cover_test := 0.5 + 0.42*stand_n + (u - 0.5)*(0.22 + 0.60*fine_w)
+	clump := 0.58*stand_n + 0.42*grove_n
+	cover_test := 0.5 + 0.46*clump + (u - 0.5)*(0.22 + 0.56*fine_w)
 
-	cover := f32(0)
+	cover := canopy_target*steep_fade
 	h_lo, h_hi := f32(10), f32(18)
+
+	// Riparian gallery woods snaking through dry steppes, savannas and arid interiors.
+	if riparian > 0.35 && (biome == .Arid_Desert || biome == .Badlands_Red_Desert || biome == .Sage_Shrubland || biome == .Dry_Woodland_Steppe || biome == .Temperate_Grassland || biome == .Savanna_Woodland) {
+		cover = max(cover, (0.28 + 0.52*riparian)*steep_fade)
+		h_lo, h_hi = 10, 19
+		leaf = .Deep_Canopy if sp < 0.44 else .Alder_Leaves if sp < 0.78 else .Olive_Leaves
+		if cover_test >= cover do return .Air, 0, false
+		avg_h := math.lerp(h_lo, h_hi, math.lerp(0.5, ht, fine_w))
+		return leaf, i32(math.round(avg_h)), true
+	}
+
+	if cover <= 0.02 do return .Air, 0, false
+
 	#partial switch biome {
 	case .Subalpine_Boreal:
-		cover = 0.74*steep_fade*smoothstep(0.5, 4.0, temp + 2.0)
-		h_lo, h_hi = 9, 15
-		leaf = .Pine_Needles if sp < 0.62 else .Camellia_Leaves if sp < 0.84 else .Birch_Leaves
+		cover *= smoothstep(-2.0, 2.5, temp)
+		h_lo, h_hi = 9, 16
+		leaf = .Conifer_Needles if sp < 0.66 else .Pine_Needles if sp < 0.86 else .Birch_Leaves
 	case .Cool_Temperate:
-		cover = 0.82*steep_fade
-		h_lo, h_hi = 12, 20
-		leaf = .Pine_Needles if sp < 0.28 else .Alder_Leaves if sp < 0.56 else .Shii_Leaves if sp < 0.80 else .Birch_Leaves
+		h_lo, h_hi = 12, 21
+		leaf = .Conifer_Needles if sp < 0.32 else .Deep_Canopy if sp < 0.60 else .Birch_Leaves if sp < 0.84 else .Alder_Leaves
 	case .Temperate_Rainforest:
-		cover = 0.92*steep_fade
-		h_lo, h_hi = 16, 26
-		leaf = .Leaves if sp < 0.38 else .Camellia_Leaves if sp < 0.64 else .Pine_Needles if sp < 0.84 else .Alder_Leaves
+		h_lo, h_hi = 16, 27
+		leaf = .Deep_Canopy if sp < 0.44 else .Conifer_Needles if sp < 0.74 else .Camellia_Leaves if sp < 0.90 else .Alder_Leaves
 	case .Warm_Temperate:
-		cover = 0.86*steep_fade
 		h_lo, h_hi = 13, 22
-		leaf = .Leaves if sp < 0.34 else .Shii_Leaves if sp < 0.64 else .Hisakaki_Leaves if sp < 0.82 else .Pine_Needles
+		leaf = .Deep_Canopy if sp < 0.38 else .Shii_Leaves if sp < 0.70 else .Olive_Leaves if sp < 0.88 else .Pine_Needles
 	case .Subtropical_Forest:
-		cover = 0.88*steep_fade
 		h_lo, h_hi = 14, 24
-		leaf = .Leaves if sp < 0.42 else .Shii_Leaves if sp < 0.74 else .Scrub_Leaves if sp < 0.90 else .Camellia_Leaves
-	case .Dry_Woodland_Steppe:
-		cover = (0.12 + 0.28*smoothstep(450, 1050, rain))*steep_fade
-		h_lo, h_hi = 6, 12
-		leaf = .Pine_Needles if sp < 0.50 else .Scrub_Leaves if sp < 0.82 else .Hisakaki_Leaves
-	case .Wetland_Alluvial:
-		cover = 0.42*steep_fade
-		h_lo, h_hi = 10, 18
-		leaf = .Alder_Leaves if sp < 0.56 else .Leaves if sp < 0.84 else .Birch_Leaves
+		leaf = .Deep_Canopy if sp < 0.46 else .Shii_Leaves if sp < 0.76 else .Camellia_Leaves if sp < 0.90 else .Scrub_Leaves
+	case .Savanna_Woodland:
+		h_lo, h_hi = 7, 13
+		leaf = .Olive_Leaves if sp < 0.56 else .Pine_Needles if sp < 0.82 else .Scrub_Leaves
+	case .Dry_Woodland_Steppe, .Temperate_Grassland:
+		h_lo, h_hi = 6, 11
+		leaf = .Olive_Leaves if sp < 0.46 else .Pine_Needles if sp < 0.80 else .Sage_Scrub
+	case .Sage_Shrubland:
+		h_lo, h_hi = 3, 6
+		leaf = .Sage_Scrub if sp < 0.68 else .Olive_Leaves
+	case .Wetland_Alluvial, .Delta_Marsh:
+		h_lo, h_hi = 9, 17
+		leaf = .Alder_Leaves if sp < 0.52 else .Deep_Canopy if sp < 0.82 else .Birch_Leaves
 	case:
 		return .Air, 0, false
 	}
@@ -464,15 +618,14 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 	lake_level := ll if near_lake else NO_LAKE
 
 	// Smooth curved river corridor query from the exact same Chaikin segments drawn by continent_ribbon_build.
-	rdist, rhalf, ry, rdepth, near_riv := river_near_km(at.x, at.y)
-	eff_half := max(rhalf, f32(cell)*0.38)
-	bank_outer := eff_half*2.0 + max(85.0, f32(cell)*0.75)
+	rdist, rhalf, ry, rdepth, rflow, rgrade, near_riv := river_near_km(at.x, at.y)
+	eff_half, terrace_outer, valley_outer := river_valley_profile(rhalf, rgrade, cell)
 
 	// At coarse LOD levels (cell >= 1024 m) covering multiple 512 m macro cells, check covered
 	// subcells so continental lakes stay open under their GPU lake sheets.
+	n := w.n
+	step_km := f32(CONTINENT_SIDE/1000.0)/f32(n)
 	if cell >= f64(CONTINENT_CELL*2) {
-		n := w.n
-		step_km := f32(CONTINENT_SIDE/1000.0)/f32(n)
 		half_cell_km := f32(cell/2000.0)
 		x0 := clamp(int((at.x - half_cell_km + half_km)/step_km), 0, n - 1)
 		x1 := clamp(int((at.x + half_cell_km + half_km)/step_km), 0, n - 1)
@@ -499,25 +652,58 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 		}
 	}
 
-	// Smooth curved lake shoreline: inside the 3x3 macro lake neighborhood, `h < lake_level`
-	// uses the smooth Steffen elevation to cut natural curved coves and headlands.
+	// Compute smooth bilinear macro slope & curvature (eliminates all 512 m cell-grid checkerboard seams!).
+	d_km := step_km*0.85
+	h_c := continent_bilerp(w.h, at.x, at.y)
+	h_l := continent_bilerp(w.h, at.x - d_km, at.y)
+	h_r := continent_bilerp(w.h, at.x + d_km, at.y)
+	h_u := continent_bilerp(w.h, at.x, at.y - d_km)
+	h_d := continent_bilerp(w.h, at.x, at.y + d_km)
+	mgx := (h_r - h_l)/(2*d_km*1000.0)
+	mgz := (h_d - h_u)/(2*d_km*1000.0)
+	curv_macro := clamp((0.25*(h_l + h_r + h_u + h_d) - h_c)/75.0, -1, 1)
+
+	// Domain-warped province breaks 512 m stairsteps into organic geological contact lines.
+	prov := far_province(wx, wz, at, cell, s.province)
+
+	// Smooth curved lake shoreline + bimodal province-driven sub-512 m relief + 4-neighbor exact gradient.
 	is_lake := lake_level > NO_LAKE*0.5 && h < lake_level
+	gx, gz := mgx, mgz
+	curv := curv_macro
 	if !is_lake && h > 0 && cell < f64(CONTINENT_CELL) {
-		river_damp := smoothstep(eff_half*0.8, bank_outer, rdist) if near_riv else f32(1)
+		river_damp := smoothstep(eff_half*0.85, terrace_outer, rdist) if near_riv else f32(1)
 		lake_damp := smoothstep(0, 12, h - lake_level) if lake_level > NO_LAKE*0.5 else f32(1)
-		h += far_relief(wx, wz, cell, h, s.slope, s.province)*river_damp*lake_damp
+		damp := river_damp*lake_damp
+		st := continent_strike_km(at.x, at.y) if (prov == .Fold_Belt || prov == .Craton_Shield) else [2]f32{1, 0}
+		fr_c := far_relief(wx, wz, cell, h, s.slope, s.sediment, prov, st)*damp
+		h += fr_c
+		// 4-neighbor local derivative at spacing max(cell, 28 m) aligns rock/snow/aspect 100% with rendered 3D geometry.
+		dstep := max(cell, 28.0)
+		fr_x0 := far_relief(wx - dstep, wz, cell, h, s.slope, s.sediment, prov, st)*damp
+		fr_x1 := far_relief(wx + dstep, wz, cell, h, s.slope, s.sediment, prov, st)*damp
+		fr_z0 := far_relief(wx, wz - dstep, cell, h, s.slope, s.sediment, prov, st)*damp
+		fr_z1 := far_relief(wx, wz + dstep, cell, h, s.slope, s.sediment, prov, st)*damp
+		gx += (fr_x1 - fr_x0)/f32(2*dstep)
+		gz += (fr_z1 - fr_z0)/f32(2*dstep)
+		curv_micro := clamp((0.25*(fr_x0 + fr_x1 + fr_z0 + fr_z1) - fr_c)/max(f32(dstep)*0.22, 6.0), -1, 1)
+		curv = clamp(curv_macro + 0.72*curv_micro, -1, 1)
 	}
 
-	// Smooth continuous curved river trough: lowers riverbed strictly below the GPU river ribbon
-	// and slopes smoothly up the riverbanks into undisturbed valley terrain with zero 512 m pits.
+	// Smooth continuous incised terraced river valley: lowers riverbed strictly below the GPU river
+	// ribbon, carves an alluvial terrace, and slopes up valley bluffs into upland terrain.
 	in_channel := false
 	clear_trees := false
-	if !is_lake && near_riv && rdist < bank_outer {
-		bed := min(h, ry - rdepth)
-		t := smoothstep(eff_half*0.95, bank_outer, rdist)
-		h = math.lerp(bed, h, t)
+	if !is_lake && near_riv && rdist < valley_outer {
+		h_before := h
+		h = river_valley_carve(h, rdist, eff_half, terrace_outer, valley_outer, ry, rdepth)
+		// Add valley-bluff steepness contribution so river canyon walls expose real bedrock strata!
+		if rdist >= eff_half && rdist < valley_outer && h_before > h + 0.5 {
+			bluff_slope := (h_before - h)/max(valley_outer - eff_half, 40.0)*2.4
+			gx += bluff_slope*0.7
+			gz += bluff_slope*0.7
+		}
 		in_channel = rdist < rhalf*1.02
-		clear_trees = rdist < max(rhalf*1.18 + 22.0, f32(cell)*0.55)
+		clear_trees = rdist < max(rhalf*1.16 + 20.0, f32(cell)*0.52)
 	}
 
 	// Smooth offshore apron around formed island squares.
@@ -532,7 +718,7 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 		c.water[k] = SEA_SURFACE
 		c.top[k] = min(i32(math.round(h)), SEA_LEVEL - 1)
 		c.ground[k] = c.top[k]
-		m := Mat.Black_Sand if s.province == .Volcanic_Arc || s.province == .Flood_Basalt else Mat.Sand
+		m := Mat.Black_Sand if prov == .Volcanic_Arc || prov == .Flood_Basalt else Mat.Sand
 		c.mat[k], c.floor[k] = m, m
 		c.under[k] = {body = m, roof = 1e9}
 		return h
@@ -550,73 +736,182 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 		return bed
 	}
 
-	// 3. Continental land: province rock, seasonal/alpine snowline, scree, biome floor & coherent stands.
+	// 3. Continental land: province rock, true local slope/aspect/curvature, continuous biome eval.
 	rock: Mat
 	if cell >= 256 {
-		// Fast O(1) world-rocks table lookup using precomputed macro province for coarse horizon cells.
-		si := world_rocks.story_index[s.province]
+		si := world_rocks.story_index[prov]
 		lvl := rock_level(cell)
 		idx := clamp(int(h - 0.5 - STACK_LO), 0, STACK_LEN - 1)
-		rock = Mat.Granite if s.province == .Granite_Batholith else world_rocks.tables[si][lvl][idx]
+		rock = Mat.Granite if prov == .Granite_Batholith else world_rocks.tables[si][lvl][idx]
 	} else {
 		rock = rock_at_world(wx, wz, f64(h) - 0.5, cell)
 	}
 	c.under[k] = {body = rock, roof = 1e9}
 	scree := MATERIALS[rock].loose if MATERIALS[rock].loose != .Air else rock
+	gravel := FORMS[rock].gravel if FORMS[rock].gravel != .Air else Mat.Gravel
 
-	// Coherent multi-kilometre stand and landscape variation (always evaluated at cell-clamped octaves).
+	local_steep := math.hypot(gx, gz)
+	lat, _ := climate_latitude_km(at.x, at.y)
+	temp_here := continent_sea_mean(lat) - LAPSE*max(h, 0)
+	eq_sign := f32(-1) if lat >= 0 else f32(1)
+	aspect_sun := clamp((gz*eq_sign)/max(local_steep, 0.04), -1, 1)
+
+	// Smooth curved riparian influence from Chaikin segments + bilinear flow (eliminates 512 m river squares).
+	rip_outer := max(terrace_outer*1.55, rhalf*4.2 + 210.0)
+	riv_corridor := smoothstep(rip_outer, eff_half*0.85, rdist) if near_riv else f32(0)
+	smooth_flow := continent_bilerp(w.flow, at.x, at.y)
+	eff_flow := max(smooth_flow*0.55, rflow*riv_corridor)
+	eff_sed := max(s.sediment, 14.0*smoothstep(terrace_outer*1.2, eff_half, rdist)) if near_riv else s.sediment
+
+	ev := continent_biome_eval(
+		h, local_steep, aspect_sun, curv, lake_level, eff_flow, eff_sed,
+		temp_here, s.swing, s.rain, s.inland, lat, s.wave_exp, s.glacial,
+		prov, wx, wz, cell,
+	)
+
+	// Band-limited multi-scale landscape & grove variation + fractal ecotone dithering (ZERO geometric ovals!).
 	var_n := fbm(wx, wz, 14_000, cell, 2, world_seed + 6120)
 	stand_n := fbm(wx, wz, 6_500, cell, 3, world_seed + 6122)
+	grove_n := fbm(wx, wz, 1_100, cell, 2, world_seed + 6124)
 	species_n := fbm(wx, wz, 4_200, cell, 3, world_seed + 6123)
-	fine_n := fbm(wx, wz, 1_800, cell, 2, world_seed + 6121)
-	steep := s.slope + 0.06*max(fine_n, 0)*smoothstep(0.15, 0.55, s.slope)
+	eco_n := 0.55*fbm(wx, wz, max(cell*10.0, 2_200.0), cell, 2, world_seed + 6135) +
+		0.45*fbm(wx, wz, max(cell*3.5, 220.0), cell, 2, world_seed + 6136)
+	active_biome := ev.secondary if (ev.blend > 0.02 && (0.5 + 0.5*eco_n) < ev.blend) else ev.primary
 
-	// Physically grounded alpine snowline: exposes dark craggy rock ridges/arêtes cutting through
-	// high snowfields so peaks show sculptural 3D alpine structure.
-	snow_temp := s.temp - 0.12*max(s.swing - 10, 0) + 1.0*var_n
-	snow_here := s.biome == .Glacier_Snow || snow_temp < 1.3
-	snow_ridge := steep > 0.21 || (steep > 0.14 && fine_n > 0.15)
+	// Leopold-Wolman braided gravel corridor on steep sediment-laden continental rivers.
+	braid_thresh := 0.0125*math.pow(max(rflow, 1.0), -0.44)
+	is_braided := near_riv && rgrade > braid_thresh*0.65 && h > 2.5
+	braid_bar := is_braided && rdist < rhalf*2.4 + 34.0 && h < ry + 2.6 && (0.5 + 0.5*grove_n) > 0.36
+	if braid_bar do clear_trees = true
+
+	// Sheltered river-mouth wetland delta zone.
+	in_delta := near_riv && rdist < rhalf*4.5 + 145.0 && h < 4.8 && s.inland < 3.5 && s.wave_exp < 0.48
+	// Near-coast band for the 4 physical wave-exposure coastal regimes.
+	near_coast := h < 14.0 && s.inland < 1.8
+
+	// Steepness thresholds (aligned to true 3D local slope + aridity/elevation).
+	rock_cliff := local_steep > 0.62 || (local_steep > 0.44 && h > 950) || (local_steep > 0.38 && ev.aridity < 0.32)
+	scree_slope := local_steep > 0.35 && (temp_here < 7.5 || ev.aridity < 0.60 || h > 750)
+	snow_here := active_biome == .Glacier_Snow || active_biome == .Glacier_Ice || ev.snow_frac > 0.48
+	snow_crest := local_steep > 0.52 || (local_steep > 0.34 && curv < -0.14)
+	glacier_here := (active_biome == .Glacier_Ice || (s.glacial > 0.30 && temp_here < 1.0 && curv > 0.06)) && local_steep < 0.44
+
+	// Dryland riparian corridor: lush gallery woods and green/reed banks snaking through ochre steppe/desert.
+	rip_strip := smoothstep(rip_outer, eff_half*0.85, rdist)*smoothstep(4.5, 22.0, rflow)*smoothstep(0.18, 0.03, local_steep) if near_riv else f32(0)
+	dry_riparian := (rip_strip + 0.25*grove_n > 0.28 || (ev.riparian > 0.32 && near_riv && rdist < rip_outer)) &&
+		(active_biome == .Arid_Desert || active_biome == .Badlands_Red_Desert || active_biome == .Sage_Shrubland || active_biome == .Dry_Woodland_Steppe || active_biome == .Temperate_Grassland || active_biome == .Savanna_Woodland)
 
 	m: Mat
 	allow_trees := false
 	switch {
 	case in_channel:
-		m = .Silt if s.slope < 0.015 else FORMS[rock].gravel if FORMS[rock].gravel != .Air else .Gravel
-	case snow_here && !snow_ridge:
+		m = gravel if (is_braided || rgrade > 0.008) else .Mudflat if (h < 3.0 && s.inland < 3.0) else .Silt
+
+	case braid_bar:
+		m = gravel if grove_n > -0.15 else .Sand
+
+	// High alpine glaciers & permanent snowfields with dark craggy arêtes cutting through!
+	case snow_here && snow_crest:
+		m = rock if local_steep > 0.40 else scree
+	case snow_here && glacier_here:
+		m = .Glacier_Ice if (curv > 0.02 || grove_n > -0.18 || active_biome == .Glacier_Ice) else .Snow
+	case snow_here:
 		m = .Snow
-	case snow_here && snow_ridge:
-		m = rock if steep > 0.19 else scree
-	case steep > 0.36 || (steep > 0.27 && h > 1100):
-		m = rock
-	case steep > 0.25 && (s.temp < 7.5 || s.rain < 950 || h > 850):
-		m = scree
-	case s.biome == .Alpine_Tundra:
-		m = .Snow if (snow_temp < 2.0 && steep < 0.18 && fine_n > 0.25) else rock if steep > 0.22 else scree if (steep > 0.13 || stand_n < 0.05) else .Susuki if fine_n > -0.10 else .Dune
-	case s.biome == .Coast_Beach || (h < 5.5 && s.inland < 1.0 && steep < 0.12):
-		sand := Mat.Black_Sand if s.province == .Volcanic_Arc || s.province == .Flood_Basalt else Mat.Sand
-		m = sand if h < 2.6 else .Dune
-	case s.biome == .Arid_Desert:
-		m = .Red_Sandstone_Scree if (s.province == .Sedimentary_Basin && var_n > 0.1) else scree if steep > 0.20 else .Sand if stand_n > 0.25 else .Dune if stand_n > -0.25 else scree
-	case s.biome == .Dry_Woodland_Steppe:
-		m = scree if steep > 0.24 else .Dune if (stand_n > -0.15 && s.rain < 880) else .Susuki if fine_n > -0.20 else .Dune
+
+	// 4 Wave-Exposure-Driven Coast Regimes (eliminates the uniform pale sand outline!)
+	case near_coast && s.glacial > 0.30 && local_steep > 0.14:
+		// Regime 4: Glaciated dark rocky fjord walls plunging straight into deep water.
+		m = rock if local_steep > 0.24 else .Lichen_Rock if temp_here < 7.0 else scree
+	case near_coast && ((s.wave_exp > 0.55 && local_steep > 0.12) || (local_steep > 0.26 && h < 12.0)):
+		// Regime 1: Exposed rocky headlands & wave-cut sea cliffs (zero sand ribbon).
+		m = rock if local_steep > 0.20 else scree if h > 2.2 else .Shingle
+	case in_delta || active_biome == .Tidal_Mudflat || active_biome == .Delta_Marsh || (near_coast && s.wave_exp < 0.25 && local_steep < 0.08 && h < 4.2):
+		// Regime 2: Wave-sheltered estuaries, tidal mudflats & river-mouth bronze reed deltas.
+		if h < 1.8 {
+			m = .Mudflat
+		} else {
+			m = .Marsh_Reeds if grove_n > -0.30 else .Mudflat
+			allow_trees = h > 2.4 && ev.canopy > 0.04
+		}
+	case active_biome == .Coast_Beach || (near_coast && s.wave_exp >= 0.25 && s.wave_exp <= 0.58 && local_steep < 0.09 && h < 4.5 && s.inland < 0.80 && ev.aridity < 1.35):
+		// Regime 3: Moderate-wave depositional beaches & warm golden dune belts.
+		sand := Mat.Black_Sand if prov == .Volcanic_Arc || prov == .Flood_Basalt else Mat.Sand
+		m = sand if h < 2.2 else .Dune
+
+	// True 3D exposed bedrock cliffs, escarpments, mesa walls & scree aprons.
+	case rock_cliff:
+		m = .Red_Sandstone if (ev.aridity < 0.28 && prov == .Sedimentary_Basin) else rock
+	case scree_slope:
+		m = .Lichen_Rock if (temp_here < 6.5 && (prov == .Granite_Batholith || prov == .Craton_Shield || s.glacial > 0.25)) else scree
+
+	// Riparian oasis corridor cutting visibly across drylands.
+	case dry_riparian:
+		m = .Marsh_Reeds if (rdist < rhalf*1.65 + 18.0 && grove_n < 0.10) else .Grass if stand_n > -0.35 else .Susuki
 		allow_trees = true
-	case s.biome == .Wetland_Alluvial:
-		m = .Grass if stand_n > -0.25 else .Susuki
+
+	// Ecological biomes mapped to all 13 calibrated Earth materials.
+	case active_biome == .Alpine_Tundra:
+		m = .Snow if (ev.snow_frac > 0.24 && curv > 0.14 && aspect_sun < 0.05) else
+			.Lichen_Rock if (curv < -0.10 || local_steep > 0.22 || stand_n < -0.20) else
+			.Tundra_Heath
+
+	case active_biome == .Badlands_Red_Desert:
+		m = .Alkali_Flat if (curv > 0.24 && s.sediment > 4 && local_steep < 0.03) else
+			.Red_Sandstone_Scree if (local_steep > 0.18 || curv < -0.18) else
+			.Red_Earth if grove_n > -0.28 else
+			.Steppe_Earth
+
+	case active_biome == .Arid_Desert:
+		m = .Alkali_Flat if (s.slope < 0.012 && s.sediment > 6 && stand_n < -0.05) else
+			.Sand if stand_n > 0.18 else
+			.Red_Earth if (prov == .Sedimentary_Basin && var_n > 0.15) else
+			.Steppe_Earth if grove_n > -0.25 else
+			scree
+
+	case active_biome == .Sage_Shrubland:
+		m = .Steppe_Earth if (curv < -0.14 || stand_n < -0.28) else
+			.Dry_Grass if grove_n > 0.26 else
+			.Sage_Scrub
 		allow_trees = true
-	case s.biome == .Subalpine_Boreal:
-		m = scree if steep > 0.26 else .Susuki if stand_n > 0.15 else .Grass if stand_n > -0.20 else .Litter
+
+	case active_biome == .Dry_Woodland_Steppe:
+		m = .Steppe_Earth if (curv < -0.18 && ev.aridity < 0.32) else
+			.Sage_Scrub if stand_n < -0.22 else
+			.Dry_Grass
 		allow_trees = true
-	case s.biome == .Cool_Temperate:
-		m = .Grass if stand_n > 0.05 else .Susuki if stand_n > -0.25 else .Litter
+
+	case active_biome == .Temperate_Grassland:
+		m = .Susuki if (curv > 0.14 || grove_n > 0.30) else
+			.Steppe_Earth if (stand_n < -0.40 && ev.aridity < 0.52) else
+			.Dry_Grass
 		allow_trees = true
-	case s.biome == .Temperate_Rainforest:
-		m = .Grass if stand_n > -0.20 else .Litter
+
+	case active_biome == .Savanna_Woodland:
+		m = .Sage_Scrub if (aspect_sun > 0.35 && stand_n < -0.10) else
+			.Susuki if (curv > 0.15 || aspect_sun < -0.35) else
+			.Dry_Grass
 		allow_trees = true
-	case s.biome == .Subtropical_Forest:
-		m = .Grass if stand_n > -0.20 else .Litter
+
+	case active_biome == .Wetland_Alluvial:
+		m = .Marsh_Reeds if (curv > 0.08 || stand_n < -0.12) else .Grass if grove_n > -0.20 else .Susuki
 		allow_trees = true
+
+	case active_biome == .Subalpine_Boreal:
+		m = .Lichen_Rock if (curv < -0.18 && local_steep > 0.18) else
+			.Tundra_Heath if (stand_n > 0.10 || temp_here < 3.5) else
+			.Litter
+		allow_trees = true
+
+	case active_biome == .Cool_Temperate:
+		m = .Susuki if (aspect_sun > 0.38 && stand_n > 0.25) else .Grass if stand_n > 0.18 else .Litter
+		allow_trees = true
+
+	case active_biome == .Temperate_Rainforest || active_biome == .Subtropical_Forest:
+		m = .Litter if stand_n < 0.25 else .Grass
+		allow_trees = true
+
 	case: // .Warm_Temperate
-		m = .Grass if stand_n > -0.15 else .Susuki if stand_n > -0.35 else .Litter
+		m = .Dry_Grass if (aspect_sun > 0.45 && ev.aridity < 0.95) else .Litter if stand_n < 0.15 else .Grass if stand_n < 0.45 else .Susuki
 		allow_trees = true
 	}
 
@@ -627,13 +922,14 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 	c.mat[k] = m
 	c.floor[k] = m
 
-	// Biome-matched forest canopy for far column levels (s >= 8 m), suppressed only along the smooth curved river corridor.
+	// Biome-matched true-color canopy for far column levels (s >= 8 m), suppressed only on active
+	// river channels & braided gravel bars.
 	if allow_trees && !clear_trees && cell >= 8 {
 		r := hash(i32(math.floor(wx/cell)), i32(math.floor(wz/cell)), world_seed + 6160 + u32(level))
-		if leaf, canopy_h, ok := far_canopy(wx, wz, cell, s.biome, s.rain, s.temp, steep, stand_n, species_n, r); ok {
-			// Smooth canopy thickness transition across LOD levels prevents any ring step.
+		rip_boost := ev.riparian if !dry_riparian else max(ev.riparian, 0.72)
+		if leaf, canopy_h, ok := far_canopy(wx, wz, cell, active_biome, ev.canopy, rip_boost, temp_here, local_steep, stand_n, grove_n, species_n, r); ok {
 			fine_w := clamp(1.0 - (f32(math.log2(cell)) - 3.0)/3.0, 0, 1)
-			lift := i32(math.round(math.lerp(f32(10), f32(canopy_h), fine_w)))
+			lift := i32(math.round(math.lerp(f32(9), f32(canopy_h), fine_w)))
 			c.top[k] = top + lift
 			c.mat[k] = leaf
 		}
@@ -719,7 +1015,6 @@ continent_ribbon_build :: proc() -> [dynamic][4]f32 {
 		rid := segs[i].reach
 		j := i + 1
 		for j < len(segs) && segs[j].reach == rid do j += 1
-		// Reach spans segments i..<j (j - i + 1 vertices).
 		m := j - i + 1
 		for k in 0..<m {
 			p := segs[i + k].a if k < m - 1 else segs[j - 1].b

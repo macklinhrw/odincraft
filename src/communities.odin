@@ -24,6 +24,7 @@ Soil :: struct {
 SOILS := [?]Soil{
 	{"abandoned bed", "fine sediment covers the gravel of an earlier bend", .Silt, .Silt, .Gravel, 0, {{.Former, 0.25, ANY, 0}}, {0.12, 0.21, 0.42}},
 	{"peat", "waterlogged ground preserves roots and litter between floods", .Peat, .Peat, .Peat, 0, {{.Peat_Depth, 0.4, ANY, 0}}, {0.37, 0.18, 0.09}},
+	{"estuarine mudflat", "sheltered continental tidewater drops dark silt over flat bays and deltas", .Mudflat, .Silt, .Sand, 0, {{.Continental, 0.5, ANY, 0}, {.Salinity, 0.12, ANY, 0}, {.Wave_Exposure, -ANY, 0.35, 0}, {.Slope, -ANY, 0.04, 0}}, {0.26, 0.24, 0.20}},
 	{"tidal silt", "salt water reaches this sheltered flat and leaves mud as it ebbs", .Silt, .Silt, .Sand, 0, {{.Salinity, 0.12, ANY, 0}, {.Slope, -ANY, 0.05, 0}}, {0.21, 0.61, 0.66}},
 	{"overbank silt", "floods spread fine sediment above a bed of coarser grains", .Silt, .Silt, .Gravel, 0, {{.Alluvium, 0.035, ANY, 0}, {.Flood, 0, ANY, 0}}, {0.66, 0.55, 0.30}},
 	{"river silt", "floods lay silt over the gravel of old bars", .Silt, .Silt, .Gravel, 0, {{.Cold, -ANY, 2.5, 0}, {.Slope, -ANY, 0.15, 0}}, {0.35, 0.35, 0.40}},
@@ -34,6 +35,10 @@ SOILS := [?]Soil{
 	// belt has yellow-brown and brown forest soils, and red clay there is a relic of warmer times (Britannica,
 	// "Japan: Soils"; Matsui 1964). Kira's subtropical line, a warmth of 180, stands for it.
 	{"red soil", "long rain in a subtropical warmth leaches old dry ground to a red clay", .Loam, .Red_Clay, .Red_Clay, 0, {{.Humped, 3, ANY, 0}, {.Wetness, -ANY, 0.3, 0}, {.Warmth, 180, ANY, 0}}, {0.85, 0.40, 0.22}},
+	{"alkali playa crust", "evaporation concentrates pale salts and fine silt on flat arid basin floors", .Alkali_Flat, .Silt, .Sand, 0, {{.Continental, 0.5, ANY, 0}, {.Aridity, -ANY, 0.20, 0}, {.Slope, -ANY, 0.02, 0}}, {0.84, 0.80, 0.70}},
+	{"red desert earth", "iron-rich sand and clay weather into terracotta soil under an arid sky", .Red_Earth, .Red_Clay, .Red_Clay, 0.12, {{.Continental, 0.5, ANY, 0}, {.Aridity, -ANY, 0.24, 0}}, {0.72, 0.36, 0.22}},
+	{"steppe loam", "dry grass roots bind pale windblown loess and stony steppe earth", .Steppe_Earth, .Dirt, .Dirt, 0.10, {{.Continental, 0.5, ANY, 0}, {.Aridity, -ANY, 0.68, 0}}, {0.66, 0.56, 0.36}},
+	{"alpine tundra turf", "cold slows decay, leaving dark peaty heath over frost-shattered stone", .Tundra_Heath, .Peat, .Dirt, 0.25, {{.Continental, 0.5, ANY, 0}, {.Warmth, -ANY, 28, 0}}, {0.42, 0.36, 0.26}},
 	{"brown forest soil", "fallen leaves rot into loam over the weathered rock", .Loam, .Dirt, .Dirt, 0, {}, {0.42, 0.34, 0.26}},
 }
 
@@ -96,7 +101,11 @@ SPECIES := [Tree_Kind]Species{
 // how thickly trees stand (the share of 6 m squares with one), how many of those squares have a
 // bush under the trees as well, the species in their shares, what covers the ground between
 // them, and its colour on the map.
-Community_Kind :: enum u8 { Valley, Slope, Ridge, Windy, Coast, Fresh, Alder, Young, Marsh, Swamp, Fen, Bog, Tidal }
+Community_Kind :: enum u8 {
+	Valley, Slope, Ridge, Windy, Coast, Fresh, Alder, Young, Marsh, Swamp, Fen, Bog, Tidal,
+	// Continental mainland communities (gated by .Continental so offshore islands stay bit-identical)
+	Alpine_Snow, Glacier, Tundra, Boreal, Badlands, Desert, Sage, Steppe, Savanna, Delta_Marsh,
+}
 Community :: struct {
 	name, why:       string,
 	weight, patch:   f32,          // its weight in the race, and the size of its patches, metres
@@ -148,8 +157,45 @@ COMMUNITIES := [Community_Kind]Community{
 	.Tidal = {"tidal marsh", "high tide reaches this low flat along a path from the open sea", 50, 90,
 		{{{.Salinity, 0.12, ANY, 0.04}, {.Slope, -ANY, 0.05, 0.02}, {.Surf, -ANY, 0.3, 0.1}}},
 		0, 0, #partial Shares{.Scrub = 1}, .Susuki, {0.24, 0.74, 0.79}},
+	// Continental mainland communities: driven by UNEP Aridity (P/PET), Kira warmth, slope aspect (.Sunlight),
+	// glacial scour, and coastal wave shelter so 1 m walkable tiles match the 3D continental look seamlessly.
+	.Glacier = {"alpine glacier", "compacted blue-grey ice fills high cold glacial cirques and troughs", 260, 120,
+		{{{.Continental, 0.5, ANY, 0}, {.Glacial, 0.34, ANY, 0.08}, {.Temperature, -ANY, 0.2, 0.8}, {.Slope, -ANY, 0.38, 0.08}}},
+		0, 0, #partial Shares{.Scrub = 1}, .Glacier_Ice, {0.72, 0.86, 0.96}},
+	.Alpine_Snow = {"permanent snowfield", "year-round snow holds on high cold peaks and shaded alpine hollows", 220, 120,
+		{{{.Continental, 0.5, ANY, 0}, {.Warmth, -ANY, 10, 3}},
+		 {{.Continental, 0.5, ANY, 0}, {.Temperature, -ANY, -2.0, 0.8}},
+		 {{.Continental, 0.5, ANY, 0}, {.Temperature, -ANY, -0.5, 0.8}, {.Sunlight, -ANY, 0.92, 0.06}}},
+		0, 0, #partial Shares{.Scrub = 1}, .Snow, {0.94, 0.96, 0.99}},
+	.Tundra = {"alpine tundra", "above the treeline only rusty heather, lichen and low cushions survive", 95, 160,
+		{{{.Continental, 0.5, ANY, 0}, {.Warmth, -ANY, 24, 4}}},
+		0.03, 0, #partial Shares{.Scrub = 0.7, .Fir = 0.3}, .Tundra_Heath, {0.58, 0.50, 0.38}},
+	.Boreal = {"boreal conifer wood", "dark spruce and fir spires hold cool highlands and northern flanks", 34, 240,
+		{{{.Continental, 0.5, ANY, 0}, {.Warmth, 22, 52, 6}, {.Aridity, 0.52, ANY, 0.12}}},
+		0.70, 0.06, #partial Shares{.Fir = 0.64, .Pine = 0.22, .Birch = 0.14}, .Tundra_Heath, {0.16, 0.30, 0.24}},
+	.Badlands = {"red-rock badlands", "arid rain shadow strips slopes to terracotta earth and bare rock", 95, 180,
+		{{{.Continental, 0.5, ANY, 0}, {.Aridity, -ANY, 0.19, 0.04}, {.Slope, 0.045, ANY, 0.02}, {.Wetness, -ANY, 0.55, 0.12}}},
+		0.01, 0, #partial Shares{.Scrub = 1}, .Red_Earth, {0.72, 0.40, 0.26}},
+	.Desert = {"arid desert", "scarce rain leaves dusty steppe earth, sand and sparse desert scrub", 85, 220,
+		{{{.Continental, 0.5, ANY, 0}, {.Aridity, -ANY, 0.19, 0.04}, {.Wetness, -ANY, 0.52, 0.12}}},
+		0.01, 0, #partial Shares{.Scrub = 1}, .Steppe_Earth, {0.84, 0.72, 0.48}},
+	.Sage = {"sage shrubland", "silvery sagebrush and dry scrub hold semi-arid interiors and hot sun slopes", 60, 190,
+		{{{.Continental, 0.5, ANY, 0}, {.Aridity, -ANY, 0.34, 0.06}, {.Wetness, -ANY, 0.58, 0.12}},
+		 {{.Continental, 0.5, ANY, 0}, {.Aridity, -ANY, 0.46, 0.08}, {.Sunlight, 1.03, ANY, 0.05}, {.Wetness, -ANY, 0.48, 0.10}}},
+		0.10, 0, #partial Shares{.Scrub = 0.72, .Pine = 0.28}, .Sage_Scrub, {0.56, 0.54, 0.38}},
+	.Steppe = {"dry steppe grassland", "golden-ochre tussock grass sweeps across dry rain-shadow plains and valleys", 48, 260,
+		{{{.Continental, 0.5, ANY, 0}, {.Aridity, -ANY, 0.62, 0.10}, {.Wetness, -ANY, 0.58, 0.12}},
+		 {{.Continental, 0.5, ANY, 0}, {.Aridity, -ANY, 0.76, 0.10}, {.Slope, -ANY, 0.05, 0.02}, {.Wetness, -ANY, 0.48, 0.10}}},
+		0.06, 0, #partial Shares{.Pine = 0.50, .Scrub = 0.50}, .Dry_Grass, {0.76, 0.66, 0.34}},
+	.Savanna = {"savanna woodland", "open olive and pine groves scatter over warm golden grass on dry slopes", 34, 240,
+		{{{.Continental, 0.5, ANY, 0}, {.Aridity, 0.36, 0.80, 0.10}, {.Warmth, 85, ANY, 12}, {.Wetness, -ANY, 0.62, 0.12}},
+		 {{.Continental, 0.5, ANY, 0}, {.Aridity, -ANY, 0.92, 0.10}, {.Sunlight, 1.04, ANY, 0.05}, {.Wetness, -ANY, 0.52, 0.10}}},
+		0.28, 0.03, #partial Shares{.Hisakaki = 0.46, .Pine = 0.32, .Scrub = 0.22}, .Dry_Grass, {0.62, 0.60, 0.30}},
+	.Delta_Marsh = {"delta reed marsh", "sheltered river mouths and low coastal flats carry bronze reedbeds over silt", 65, 110,
+		{{{.Continental, 0.5, ANY, 0}, {.Inland, -ANY, 2200, 400}, {.Wave_Exposure, -ANY, 0.46, 0.10}, {.Slope, -ANY, 0.03, 0.01}, {.Saturation, 0.38, ANY, 0.12}}},
+		0.12, 0, #partial Shares{.Alder = 0.82, .Scrub = 0.18}, .Marsh_Reeds, {0.46, 0.52, 0.30}},
 }
-WETLANDS :: bit_set[Community_Kind]{.Marsh, .Swamp, .Fen, .Bog, .Tidal}
+WETLANDS :: bit_set[Community_Kind]{.Marsh, .Swamp, .Fen, .Bog, .Tidal, .Delta_Marsh}
 
 Shares :: [Tree_Kind]f32
 Mix :: struct {
@@ -206,18 +252,63 @@ wood_at :: proc(k: Community_Kind, c: int) -> Mix {
 	return local_mix[k]
 }
 
+// Biome-matched canopy leaf material for 1 m tree growth: offshore islands keep SPECIES[kind].leaf
+// untouched, while continental trees use true-color dark boreal conifers, deep broadleaf canopies,
+// and dusty olive leaves in dry savanna/steppe/sage biomes.
+species_leaf :: proc(kind: Tree_Kind, x, z: i32) -> Mat {
+	if region == nil || !region.on_continent do return SPECIES[kind].leaf
+	#partial switch kind {
+	case .Fir:  return .Conifer_Needles
+	case .Tabu: return .Deep_Canopy
+	case .Hisakaki, .Scrub:
+		if len(land.community) > 0 {
+			c := land_cell(f64(x) + 0.5, f64(z) + 0.5)
+			if land.community[c] != 255 {
+				k := Community_Kind(land.community[c])
+				if k == .Savanna || k == .Steppe || k == .Sage || k == .Desert || k == .Badlands do return .Olive_Leaves
+			}
+		}
+	}
+	return SPECIES[kind].leaf
+}
+
 flora_at :: proc(p: ^Point, k: Community_Kind, draw: f32) -> u8 {
 	for f, i in FLORAS do if k in f.within && host(f.host, p) > draw do return u8(i)
 	return 0
 }
 
 // World-space plant community race for continental tiles (zero tile-border seams).
+// Suppresses humid-island upland winners on arid/alpine mainland cells while preserving riparian
+// valley gallery woods right along rivers and wet hollows even across steppe and desert interiors.
 race_world :: proc(p: ^Point) -> (first, second: Community_Kind, score: [Community_Kind]f32) {
 	wx, wz := p.x + f64(region.origin.x), p.z + f64(region.origin.y)
+	ai := FIELDS[.Aridity].at(p)
+	wi := FIELDS[.Warmth].at(p)
+	wet := FIELDS[.Wetness].at(p)
+	cold := FIELDS[.Cold].at(p)
+	// Riparian gallery corridor boost: riverbanks and wet hollows sustain green woods inside drylands.
+	riparian := max(smoothstep(5.0, 0.5, cold)*smoothstep(0.25, 0.03, FIELDS[.Slope].at(p)), smoothstep(0.45, 0.78, wet))
+	dry_suppress := smoothstep(0.42, 0.78, ai + 0.45*riparian)
+	cold_suppress := smoothstep(18, 32, wi)
+
 	best := [2]f32{-1, -1}
 	for row, k in COMMUNITIES {
 		score[k] = 1 if len(row.hosts) == 0 else 0
 		for h in row.hosts do score[k] = max(score[k], host(h, p))
+		// Keep default humid-island woodland rows from winning over dry steppe/desert or alpine snow/tundra.
+		#partial switch k {
+		case .Slope, .Ridge, .Young, .Alder, .Fresh:
+			score[k] *= dry_suppress*cold_suppress
+		case .Valley:
+			// Valley gallery forest survives in drylands right beside rivers/hollows, fades on arid uplands.
+			score[k] *= max(dry_suppress, 0.85*riparian)*cold_suppress
+		case .Windy:
+			score[k] *= smoothstep(0.32, 0.65, ai)*cold_suppress
+		case .Coast:
+			// Only sandy moderate-wave coasts get coast strand; sheltered mudflats/deltas and wave cliffs yield.
+			we := FIELDS[.Wave_Exposure].at(p)
+			score[k] *= smoothstep(0.20, 0.34, we)*(1 - smoothstep(0.55, 0.72, we))*cold_suppress
+		}
 		u := clamp(0.5 + fbm(wx, wz, f64(row.patch), LAND_CELL, 2, world_seed + fnv.fnv32a(transmute([]u8)row.name)), 0.001, 1)
 		key := math.pow(u, 1/(row.weight*score[k])) if score[k] > 0 else 0
 		if key > best[0] do first, second, best = k, first, {key, best[0]}

@@ -27,7 +27,7 @@ Ground_Plant :: struct {
 	host:      []Window,
 }
 SOIL_COVERS :: bit_set[Trait]{.Grass, .Litter, .Susuki, .Dune}
-FORESTS :: bit_set[Community_Kind]{.Valley, .Slope, .Ridge, .Young}
+FORESTS :: bit_set[Community_Kind]{.Valley, .Slope, .Ridge, .Young, .Boreal}
 RUBBLE :: bit_set[Trait]{.Rubble}
 
 GROUND_PLANTS := [Plant_Kind]Ground_Plant{
@@ -35,7 +35,7 @@ GROUND_PLANTS := [Plant_Kind]Ground_Plant{
 		{{.Over_Water, -0.8, 0.4, 0.3}}},
 	.Sedge = {"sedges", "sedges and wild rice fill the wet ground above the reeds", false, {0.9, 1.1}, 0.6, 4, 0.1, SOIL_COVERS, {},
 		{{.Over_Water, 0.3, 1.4, 0.4}}},
-	.Susuki = {"susuki", "tall susuki grass stands where wind, salt or a slide keep the wood open", true, {0.65, 0.8}, 0.5, 9, 0, SOIL_COVERS, {.Windy, .Fresh, .Alder},
+	.Susuki = {"susuki", "tall susuki grass stands where wind, salt or a slide keep the wood open", true, {0.65, 0.8}, 0.5, 9, 0, SOIL_COVERS, {.Windy, .Fresh, .Alder, .Steppe, .Savanna, .Delta_Marsh},
 		{{.Canopy, -ANY, 0.5, 0.25}}},
 	.Bamboo = {"dwarf bamboo", "dwarf bamboo spreads in dense patches through windy grass and cool woods", false, {1, 1.3}, 0.45, 18, 0, SOIL_COVERS, {.Windy} + FORESTS, {}},
 	.Bracken = {"bracken", "bracken takes the light of open grass and of gaps in the wood", true, {0.6, 0.8}, 0.3, 12, 0, SOIL_COVERS, FORESTS + {.Windy, .Alder},
@@ -47,14 +47,14 @@ GROUND_PLANTS := [Plant_Kind]Ground_Plant{
 	.Ardisia = {"manryō", "manryō, a knee-high shrub that holds red berries through the winter, in deep shade", false, {0.7, 0.9}, 0.05, 6, 0, {.Litter, .Grass}, FORESTS,
 		{{.Warmth, 85, ANY, 6}, {.Canopy, 0.6, ANY, 0.3}}},
 	.Forest_Grass = {"forest grass", "mondo grass, sedges and grasses on the moist floor of valley woods", false, {0.6, 0.8}, 0.3, 6, 0, {.Grass}, {.Valley}, {}},
-	.Grass = {"grass", "short grasses and chigaya between the susuki", false, {0.7, 0.9}, 0.35, 5, 0, SOIL_COVERS, {.Windy, .Fresh, .Alder}, {}},
+	.Grass = {"grass", "short grasses and chigaya between the susuki", false, {0.7, 0.9}, 0.35, 5, 0, SOIL_COVERS, {.Windy, .Fresh, .Alder, .Savanna}, {}},
 	.Knotweed = {"itadori", "itadori, a knotweed, is first onto the rubble and raw ground a slide laid bare, with the susuki", false, {0.9, 1.2}, 0.25, 8, 0, SOIL_COVERS + RUBBLE, {},
 		{{.Disturbed, -ANY, 150, 150}}},
 	.Dead_Stems = {"dead stems", "last year's stems of itadori stand dead among the new shoots", false, {0.8, 1}, 0.08, 6, 0, SOIL_COVERS + RUBBLE, {}, {{.Disturbed, -ANY, 60, 60}}},
 	.Dune_Sedge = {"kōbōmugi", "kōbōmugi, a sedge whose runners bind the sand, grows nearest the sea, above the line the waves reach", false, {0.6, 0.8}, 0.4, 6, 0, {.Sand, .Dune}, {},
 		{{.Beach, -ANY, -0.3, 0.3}, {.Inland, -ANY, 60, 30}}},
-	.Vitex = {"hamagō", "hamagō, a low shrub that creeps over the dunes behind the sedge", false, {0.8, 1}, 0.15, 8, 0, {.Dune}, {.Coast}, {{.Inland, 20, ANY, 20}}},
-	.Flower = {"nigana", "nigana and other yellow daisies flower in open grass in spring", false, {0.8, 1}, 0.03, 4, 0, {.Susuki, .Dune, .Grass}, {.Windy, .Coast, .Fresh}, {}},
+	.Vitex = {"hamagō", "hamagō, a low shrub that creeps over the dunes behind the sedge", false, {0.8, 1}, 0.15, 8, 0, {.Dune}, {.Coast, .Sage}, {{.Inland, 20, ANY, 20}}},
+	.Flower = {"nigana", "nigana and other yellow daisies flower in open grass in spring", false, {0.8, 1}, 0.03, 4, 0, {.Susuki, .Dune, .Grass}, {.Windy, .Coast, .Fresh, .Steppe, .Savanna}, {}},
 }
 
 // Within the wood, as distinct from the same plants in open grass.
@@ -69,6 +69,7 @@ WOOD_FLOOR := #partial [Plant_Kind][]Window{
 // alder woods and to the fresher parts of a tidal flat.
 WET_FLOOR := #partial [Community_Kind][Plant_Kind][]Window{
 	.Marsh = #partial [Plant_Kind][]Window{.Reed = {{.Saturation, 0.7, ANY, 0.16}}, .Sedge = {{.Saturation, 0.46, ANY, 0.12}}},
+	.Delta_Marsh = #partial [Plant_Kind][]Window{.Reed = {{.Saturation, 0.45, ANY, 0.16}}, .Sedge = {{.Saturation, 0.35, ANY, 0.14}}},
 	.Swamp = #partial [Plant_Kind][]Window{.Reed = {{.Saturation, 0.65, ANY, 0.18}, {.Canopy, -ANY, 0.25, 0.25}}, .Sedge = {{.Saturation, 0.46, ANY, 0.18}, {.Canopy, -ANY, 0.5, 0.28}}},
 	.Fen   = #partial [Plant_Kind][]Window{.Reed = {{.Saturation, 0.93, ANY, 0.15}}, .Sedge = {{.Seep, 0.22, ANY, 0.08}}},
 	.Bog   = #partial [Plant_Kind][]Window{.Reed = {{.Seep, 0.22, ANY, 0.08}}, .Sedge = {{.Peat_Depth, 0.6, ANY, 0.35}}},
