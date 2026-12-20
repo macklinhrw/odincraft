@@ -71,19 +71,19 @@ Spot :: struct {
 
 Drop :: struct { lip, dir: [2]f32, top, foot, half, speed: f32 }   // where the water leaves the lip, which way and how fast, and the levels it falls between
 
-River_Entry :: struct {
+River_Seg_Fast :: struct {
 	min_x, max_x, min_z, max_z: f32,   // segment AABB padded by max(half_a, half_b) + 1e-3
 	ax, az, abx, abz, ab2, mh:  f32,   // inline segment geometry to avoid random Segment reads on rejects
-	id:                         i32,
 	flags:                      u32,   // bit 0: moved, bit 1: drop > FALL_MIN
 }
 
 Rivers :: struct {
 	stream:       []bool,   // a traced channel passes through this land cell
 	segments:     [dynamic]Segment,
-	buckets:      [][dynamic]i32,   // `side` to a side of the region
+	buckets:      [][dynamic]i32,   // `side` to a side of the region (fallback for unit tests)
 	fast_off:     []i32,
-	fast_entries: []River_Entry,
+	fast_ids:     []i32,            // 4 B per bucket reference (12x smaller than duplicating geometry per bucket)
+	fast_segs:    []River_Seg_Fast, // 44 B once per segment
 	side:         int,
 	ribbon:       [dynamic][4]f32,   // the water surface as one triangle strip: x, y, z relative to the region's middle, and -1 to 1 across the channel or 2 + depth in a lake
 	rise:         [dynamic]f32,      // same order as the ribbon, ending before the lakes
@@ -140,10 +140,17 @@ stream_flow :: proc(c: int) -> f32 {
 // no route. Never cut a dry saddle on the strength of a sea flag.
 sea_routes :: proc(g: ^Grid) -> (cost: []f32, next: []i32) #no_bounds_check {
 	n := g.n
-	dm := fast_div_make(n)
 	cost = make([]f32, n*n)   // unseen 0, deep 1, shoals >1
 	next = make([]i32, n*n)
-	deep := make([dynamic]i32, 0, n*n, context.temp_allocator)
+	sea_routes_into(g, cost, next)
+	return
+}
+
+@(private="file")
+sea_routes_into :: proc(g: ^Grid, cost: []f32, next: []i32) #no_bounds_check {
+	n := g.n
+	dm := fast_div_make(n)
+	deep := make([dynamic]i32, 0, min(n*n, max(n*n/2, 4096)), context.temp_allocator)
 	heap_clear(&g.heap)
 	TOE :: -2.5   // favour water below the foot of the beach
 	sea := raw_data(g.sea)
@@ -208,40 +215,71 @@ sea_routes :: proc(g: ^Grid) -> (cost: []f32, next: []i32) #no_bounds_check {
 }
 
 rivers_index_build :: proc() #no_bounds_check {
-	nb := len(rivers.buckets)
+	side := rivers.side
+	nb := side*side
+	segs := rivers.segments[:]
+	n_segs := len(segs)
 	rivers.fast_off = make([]i32, nb + 1)
-	total := 0
-	for b, i in rivers.buckets {
-		rivers.fast_off[i] = i32(total)
-		total += len(b)
+	rivers.fast_segs = make([]River_Seg_Fast, n_segs)
+	fsegs := raw_data(rivers.fast_segs)
+	offs := raw_data(rivers.fast_off)
+	rim := f32(region.size/2)
+	// Pass 1: build per-segment compact geometry once and count bucket references.
+	for i in 0..<n_segs {
+		s := &segs[i]
+		mh := max(s.half_a, s.half_b)
+		pad := mh + 1e-3
+		ab := s.b - s.a
+		flags := u32(1 if s.moved else 0) | u32(2 if s.drop > FALL_MIN else 0)
+		sx0, sx1 := min(s.a.x, s.b.x), max(s.a.x, s.b.x)
+		sz0, sz1 := min(s.a.y, s.b.y), max(s.a.y, s.b.y)
+		fsegs[i] = {
+			min_x = sx0 - pad, max_x = sx1 + pad,
+			min_z = sz0 - pad, max_z = sz1 + pad,
+			ax = s.a.x, az = s.a.y,
+			abx = ab.x, abz = ab.y, ab2 = ab.x*ab.x + ab.y*ab.y,
+			mh = mh, flags = flags,
+		}
+		bx0 := max(int(sx0 - RIVER_REACH + rim)/BUCKET, 0)
+		bx1 := min(int(sx1 + RIVER_REACH + rim)/BUCKET, side - 1)
+		bz0 := max(int(sz0 - RIVER_REACH + rim)/BUCKET, 0)
+		bz1 := min(int(sz1 + RIVER_REACH + rim)/BUCKET, side - 1)
+		for bz in bz0..=bz1 {
+			row := bz*side
+			for bx in bx0..=bx1 do offs[row + bx + 1] += 1
+		}
 	}
-	rivers.fast_off[nb] = i32(total)
-	rivers.fast_entries = make([]River_Entry, total)
-	segs := raw_data(rivers.segments)
-	entries := raw_data(rivers.fast_entries)
-	pos := 0
-	for b in rivers.buckets {
-		for id in b {
-			s := &segs[id]
-			mh := max(s.half_a, s.half_b)
-			pad := mh + 1e-3
-			ab := s.b - s.a
-			flags := u32(1 if s.moved else 0) | u32(2 if s.drop > FALL_MIN else 0)
-			entries[pos] = {
-				min_x = min(s.a.x, s.b.x) - pad,
-				max_x = max(s.a.x, s.b.x) + pad,
-				min_z = min(s.a.y, s.b.y) - pad,
-				max_z = max(s.a.y, s.b.y) + pad,
-				ax    = s.a.x,
-				az    = s.a.y,
-				abx   = ab.x,
-				abz   = ab.y,
-				ab2   = ab.x*ab.x + ab.y*ab.y,
-				mh    = mh,
-				id    = id,
-				flags = flags,
+	total := i32(0)
+	for i in 0..<nb {
+		c := offs[i + 1]
+		offs[i + 1] = total + c
+		total += c
+	}
+	rivers.fast_ids = make([]i32, int(total))
+	if total > 0 {
+		wpos := make([]i32, nb, context.temp_allocator)
+		copy(wpos, rivers.fast_off[:nb])
+		wptr := raw_data(wpos)
+		ids := raw_data(rivers.fast_ids)
+		// Pass 2: scatter segment ids into CSR buckets in exact ascending id order.
+		for i in 0..<n_segs {
+			s := &segs[i]
+			sx0, sx1 := min(s.a.x, s.b.x), max(s.a.x, s.b.x)
+			sz0, sz1 := min(s.a.y, s.b.y), max(s.a.y, s.b.y)
+			bx0 := max(int(sx0 - RIVER_REACH + rim)/BUCKET, 0)
+			bx1 := min(int(sx1 + RIVER_REACH + rim)/BUCKET, side - 1)
+			bz0 := max(int(sz0 - RIVER_REACH + rim)/BUCKET, 0)
+			bz1 := min(int(sz1 + RIVER_REACH + rim)/BUCKET, side - 1)
+			id := i32(i)
+			for bz in bz0..=bz1 {
+				row := bz*side
+				for bx in bx0..=bx1 {
+					bidx := row + bx
+					p := wptr[bidx]
+					wptr[bidx] = p + 1
+					ids[p] = id
+				}
 			}
-			pos += 1
 		}
 	}
 }
@@ -250,7 +288,6 @@ rivers_trace :: proc() {
 	g := land.grid
 	n := g.n
 	rivers.side = int(region.size)/BUCKET
-	rivers.buckets = make([][dynamic]i32, rivers.side*rivers.side)
 	point :: proc(g: ^Grid, c: i32) -> River_Point {
 		p := [2]f32{f32(int(c)%g.n) + 0.5, f32(int(c)/g.n) + 0.5} + g.jitter[c]
 		q := p*g.d - f32(region.size/2)
@@ -265,13 +302,16 @@ rivers_trace :: proc() {
 	// A stream runs where enough land drains, unless its water sinks into a crater floor
 	// before it gathers: there the ground stays dry. It ends at a lake, and a new one leaves
 	// from the lake's outlet.
-	stream, feeders := make([]bool, n*n), make([]u8, n*n)
+	stream := rivers.stream if len(rivers.stream) == n*n else sparse_make(bool, n*n)
 	rivers.stream = stream
-	defer delete(feeders)
+	feeders := sparse_make(u8, n*n)
+	defer sparse_free(feeders)
 	for c in g.order {
 		r := g.next[c]
-		stream[c] = g.area[c] >= HEAD_AREA && land.flow[c] > 0 && land.lake[c] == 0 && (r == -1 || (r >= 0 && (stream[r] || land.lake[r] > 0)))
-		if stream[c] && r >= 0 do feeders[r] += 1
+		if g.area[c] >= HEAD_AREA && land.flow[c] > 0 && land.lake[c] == 0 && (r == -1 || (r >= 0 && (stream[r] || land.lake[r] > 0))) {
+			stream[c] = true
+			if r >= 0 do feeders[r] += 1
+		}
 	}
 	// Springs (foundations/water.md, D6). Rain soaks down through a bed that passes water until
 	// it meets one that does not, and comes out along the contact. Where the contact crosses a
@@ -294,9 +334,11 @@ rivers_trace :: proc() {
 		}
 	}
 	fmt.printfln("springs: %d, where a bed that passes water lies on one that holds it, in a hollow on a valley side", springs)
-	cost, out := sea_routes(g)
+	cost := sparse_make(f32, n*n)
+	out := sparse_make(i32, n*n)
+	sea_routes_into(g, cost, out)
 	floodplains(g, cost)
-	defer { delete(cost); delete(out) }   // reach_build clears the temporary allocator
+	defer { sparse_free(cost); sparse_free(out) }   // reach_build clears the temporary allocator
 	closed := 0
 	points: [dynamic]River_Point
 	defer delete(points)
@@ -348,6 +390,12 @@ rivers_trace :: proc() {
 	rivers_index_build()
 	lakes_draw()
 	mouths_make()
+	shrink_dyn(&rivers.segments)
+	shrink_dyn(&rivers.ribbon)
+	shrink_dyn(&rivers.rise)
+	shrink_dyn(&rivers.spots)
+	shrink_dyn(&rivers.falls)
+	shrink_dyn(&rivers.drops)
 	if closed > 0 do fmt.printfln("  %d mouths enter enclosed water with no sea route on the land grid", closed)
 	heights, tallest := [4]int{}, -1
 	for f, i in region.features do if f.kind == .Fall {
@@ -536,20 +584,12 @@ reach_build :: proc(traced: []River_Point, id: u32) {
 			bank := a.p + [2]f32{-flow[i].y, flow[i].x}*(half[i]*1.3 + 5)
 			append(&rivers.spots, Spot{{bank.x, from[i], bank.y}, math.atan2(flow[i].x, -flow[i].y), a.flow})
 		}
-		index := i32(len(rivers.segments))
 		drop := to[i] - from[i + 1] if i + 1 < last else 0
 		pool := to[i - 1] - from[i] if i > 0 else 0
 		pool = max(plunge(pool, a.flow, half[i]) - river_depth(half[i]), 0) if pool > FALL_MIN else 0
 		old_a, old_b := former[i].p, former[i + 1].p
 		moved := max(linalg.length(old_a - a.p), linalg.length(old_b - b.p)) > 1
 		append(&rivers.segments, Segment{a.p, b.p, from[i], to[i], half[i] + 0.5*pool, half[i + 1], max(stones[i], half[i] + 0.5*pool), stones[i + 1], bend[i], bend[i + 1], drop, pool, gorge[i], old_a, old_b, moved, rise[i], rise[i + 1]})
-		lo := linalg.min(a.p, b.p) - RIVER_REACH + f32(region.size/2)
-		hi := linalg.max(a.p, b.p) + RIVER_REACH + f32(region.size/2)
-		for bz in max(int(lo.y)/BUCKET, 0)..=min(int(hi.y)/BUCKET, rivers.side - 1) {
-			for bx in max(int(lo.x)/BUCKET, 0)..=min(int(hi.x)/BUCKET, rivers.side - 1) {
-				append(&rivers.buckets[bz*rivers.side + bx], index)
-			}
-		}
 	}
 	free_all(context.temp_allocator)
 }
@@ -595,7 +635,7 @@ falls_make :: proc(pts: []River_Point, along, slope, half, from, to: []f32, flow
 		for m, j in lips {
 			if pts[m].area < FALL_AREA do continue
 			next := lips[j + 1] if j + 1 < len(lips) else end
-			cliff := from[next] < 0.5 && land.grid.face[land_cell(f64(pts[m].p.x), f64(pts[m].p.y))] > 1.3   // it falls from the lowest strong bed over a cliff the waves undercut
+			cliff := from[next] < 0.5 && len(land.grid.face_land) > 0 && land.grid.face_land[land_idx(land_cell(f64(pts[m].p.x), f64(pts[m].p.y)))] > 1.3   // it falls from the lowest strong bed over a cliff the waves undercut
 			_, n := bed(pts[m], from[m])
 			if _, below := bed(pts[next], from[next]); below == n && !cliff do continue   // it runs down the bed, as on a lava flow's back, and never falls past it
 			// It wears back only the weak rock under its own bed, so it falls no further than the top
@@ -741,12 +781,14 @@ river_near :: proc(x, z: f32) -> (r: River_Near, ok: bool) #no_bounds_check {
 	segs := raw_data(rivers.segments)
 	if len(rivers.fast_off) > bidx + 1 {
 		lo, hi := int(rivers.fast_off[bidx]), int(rivers.fast_off[bidx + 1])
-		entries := raw_data(rivers.fast_entries)
+		ids := raw_data(rivers.fast_ids)
+		fsegs := raw_data(rivers.fast_segs)
 		for ei in lo..<hi {
-			e := entries[ei]
+			id := ids[ei]
+			e := fsegs[id]
 			flags := e.flags
 			if flags & 1 != 0 {
-				s := &segs[e.id]
+				s := &segs[id]
 				rm := max(f32(1.3), e.mh)
 				if x >= min(s.old_a.x, s.old_b.x) - rm && x <= max(s.old_a.x, s.old_b.x) + rm &&
 				   z >= min(s.old_a.y, s.old_b.y) - rm && z <= max(s.old_a.y, s.old_b.y) + rm {
@@ -766,7 +808,7 @@ river_near :: proc(x, z: f32) -> (r: River_Near, ok: bool) #no_bounds_check {
 			d2 := dx*dx + dz*dz
 			lim := margin + e.mh
 			if lim <= 0 || d2 > lim*lim do continue
-			s := &segs[e.id]
+			s := &segs[id]
 			d := math.sqrt(d2)
 			half := math.lerp(s.half_a, s.half_b, t)
 			distance := d - half
@@ -774,7 +816,7 @@ river_near :: proc(x, z: f32) -> (r: River_Near, ok: bool) #no_bounds_check {
 			// the lip. Keep the last upstream section ahead of it in the
 			// search, only behind the plane the falling sheet leaves from.
 			if flags & 2 != 0 && d < half + 0.71 && t > 0 {
-				dir := linalg.normalize0(segs[e.id + 1].b - s.a)
+				dir := linalg.normalize0(segs[id + 1].b - s.a)
 				if along := linalg.dot(p - s.b, dir); along <= 0 && along > -max(1.6, half) do distance -= RIVER_REACH
 			}
 			if distance < nearest {
@@ -945,8 +987,10 @@ mouths_make :: proc() {
 		m := int(mouth[c])
 		if run[c] <= MOUTH_RUN && g.area[c] >= g.area[m]/2 && run[c] >= far[m] do far[m], top[m] = run[c], g.z[c]
 	}
-	delete(land.mouth)
-	land.mouth = make([]u16, n*n)
+	sparse_free(land.mouth)
+	if len(land.mouth) != n*n {
+		land.mouth = sparse_make(u16, n*n)
+	}
 	near := make([]f32, n*n, context.temp_allocator)
 	kinds, largest: [3]int   // how many of each grade of load, and the largest of each
 	largest = -1
@@ -959,7 +1003,7 @@ mouths_make :: proc() {
 		reach := FAN[0] + FAN[1]*math.sqrt(g.area[c]/1e6)
 		at := [2]f64{(f64(cx) + 0.5)*d64 - half, (f64(cy) + 0.5)*d64 - half}
 		append(&region.features, Feature{kind = .Mouth, at = at, reach = reach, size = land.flow[c], cause = -1,
-			measured = {{"km² draining to it", g.area[c]/1e6}, {"its fall in a metre over its last 300 m", grade}, {"how open its shore is to the swell", land.swell[c]}}})
+			measured = {{"km² draining to it", g.area[c]/1e6}, {"its fall in a metre over its last 300 m", grade}, {"how open its shore is to the swell", land.swell[land_idx_xy(cx, cy)]}}})
 		k := 0 if grade > BLOCKS_GRADE else 1 if grade > SAND_GRADE else 2
 		kinds[k] += 1
 		if largest[k] < 0 || g.area[c] > region.features[largest[k]].measured[0].value*1e6 do largest[k] = len(region.features) - 1
@@ -990,7 +1034,7 @@ mouth_rock :: proc(f: Feature) -> (m: Mat) {
 	c := land_cell(f.at.x, f.at.y)
 	if len(land.pebble) > 0 && land.pebble[c] != .Air do return land.pebble[c]
 	for d := f32(0.5); d < 40; d += 4 {
-		if k := rock_in(land.grid.z[c] - d, grid_under(land.grid, c), ROCK_SIM); d == 0.5 || MATERIALS[k].strength > MATERIALS[m].strength do m = k
+		if k := rock_in(land.grid.z[c] - d, cell_under(land.grid, c), ROCK_SIM); d == 0.5 || MATERIALS[k].strength > MATERIALS[m].strength do m = k
 	}
 	return
 }

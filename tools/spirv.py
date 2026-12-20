@@ -12,6 +12,7 @@ TYPES = {
     "float4x4": "mat4", "short4": "ivec4", "ushort4": "uvec4", "ushort2": "uvec2",
     "texture2d<float>": "sampler2D", "depth2d_array<float>": "sampler2DArrayShadow",
     "texture2d_array<float>": "sampler2DArray", "dfdx": "dFdx", "dfdy": "dFdy",
+    "rsqrt": "inversesqrt",
     "in": "stageIn", "patch": "mossPatch", "packed": "bits",
 }
 for metal, glsl in [("float", "vec"), ("int", "ivec"), ("uint", "uvec")]:
@@ -25,7 +26,8 @@ def translate(s):
     s = s.replace("constant ", "const ").replace("static ", "")
     s = re.sub(r" \[\[.*?\]\]", "", s)
     # SDL binds a combined sampler per texture. Both cloud inputs use g.linear.
-    s = re.sub(r"(\w+)\.sample\(\w+, uv, (.*?), gradient2d\((.*?)\)\)", r"textureGrad(\1, vec3(uv, \2), \3)", s)
+    s = re.sub(r"(\w+)\.sample\(\w+, ([^,]+), ([^,]+), gradient2d\(([^)]+)\)\)", r"textureGrad(\1, vec3(\2, \3), \4)", s)
+    s = re.sub(r"(\w+)\.sample\(\w+, ([^,]+), ([^,]+), level\(([^)]+)\)\)", r"textureLod(\1, vec3(\2, \3), \4)", s)
     s = re.sub(r"(\w+)\.sample\(\w+, ", r"texture(\1, ", s)
     s = re.sub(r"(\w+)\.sample_compare\(\w+, (.*)\);", r"texture(\1, vec4(\2));", s)
     s = re.sub(r", (?:sampler )?(?:\w+_)?smp\b", "", s)

@@ -443,7 +443,7 @@ trees_in :: proc(x0, z0, x1, z1: i32, out: ^[dynamic]Tree, near := false, col: ^
 	}
 
 	no_trails := true
-	if len(trails.segments) > 0 && len(trails.buckets) > 0 {
+	if len(trails.segments) > 0 && len(trails.fast_off) > 0 {
 		rim := region.size/2
 		if rx1 >= -rim && rz1 >= -rim {
 			tbx0 := clamp(int(max(rx0 + rim, 0))/BUCKET, 0, rivers.side - 1)
@@ -451,10 +451,13 @@ trees_in :: proc(x0, z0, x1, z1: i32, out: ^[dynamic]Tree, near := false, col: ^
 			tbz0 := clamp(int(max(rz0 + rim, 0))/BUCKET, 0, rivers.side - 1)
 			tbz1 := clamp(int(max(rz1 + rim, 0))/BUCKET, 0, rivers.side - 1)
 			fx0, fz0, fx1, fz1 := f32(rx0) - 2.6, f32(rz0) - 2.6, f32(rx1) + 2.6, f32(rz1) + 2.6
+			entries := raw_data(trails.fast_entries)
+			offs := raw_data(trails.fast_off)
 			check_trails: for bz in tbz0..=tbz1 do for bx in tbx0..=tbx1 {
-				for id in trails.buckets[bz*rivers.side + bx] {
-					s := trails.segments[id]
-					if fx1 >= min(s.a.x, s.b.x) && fx0 <= max(s.a.x, s.b.x) && fz1 >= min(s.a.y, s.b.y) && fz0 <= max(s.a.y, s.b.y) {
+				bidx := bz*rivers.side + bx
+				for ei in offs[bidx]..<offs[bidx + 1] {
+					e := entries[ei]
+					if fx1 >= e.min_x && fx0 <= e.max_x && fz1 >= e.min_z && fz0 <= e.max_z {
 						no_trails = false
 						break check_trails
 					}

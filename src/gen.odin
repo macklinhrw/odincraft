@@ -870,15 +870,24 @@ gen_init :: proc(f: ^Formed) {
 	region.story = story
 	rock_init(read)
 	land_form()
+	free_all(context.temp_allocator)
 	rivers_trace()
+	free_all(context.temp_allocator)
 	plants_init()
+	free_all(context.temp_allocator)
 	climate_say()
 	hollows_make()
+	free_all(context.temp_allocator)
 	arrivals_say()
 	trails_make()
+	free_all(context.temp_allocator)
 	places_make()
+	free_all(context.temp_allocator)
 	creatures_make()
+	free_all(context.temp_allocator)
+	grid_free_gen_transient(f.land.grid)
 	f.seconds = time.duration_seconds(time.since(started))
+	if !alone do heap_trim()
 	sync.atomic_store_explicit(&f.ready, true, .Release)
 }
 
@@ -1268,7 +1277,7 @@ chunk_rivers_begin :: proc(x0, z0, x1, z1, cell: f64, max_h: f32, min_reach: f32
 		cell      = cell,
 		min_reach = min_reach,
 	}
-	if len(rivers.buckets) == 0 || len(rivers.segments) == 0 || (cell > COARSE && min_reach <= 0) do return
+	if (len(rivers.fast_off) == 0 && len(rivers.buckets) == 0) || len(rivers.segments) == 0 || (cell > COARSE && min_reach <= 0) do return
 
 	rim := f32(region.size/2)
 	fx0, fz0, fx1, fz1 := f32(x0), f32(z0), f32(x1), f32(z1)
@@ -1313,20 +1322,21 @@ chunk_rivers_begin :: proc(x0, z0, x1, z1, cell: f64, max_h: f32, min_reach: f32
 	}
 
 	if use_fast {
-		entries := raw_data(rivers.fast_entries)
+		ids := raw_data(rivers.fast_ids)
+		fsegs := raw_data(rivers.fast_segs)
 		offs := raw_data(rivers.fast_off)
 		for bz in bz0..=bz1 do for bx in bx0..=bx1 {
 			bidx := bz*rivers.side + bx
 			lo, hi := int(offs[bidx]), int(offs[bidx + 1])
 			for ei in lo..<hi {
-				e := entries[ei]
-				id := e.id
+				id := ids[ei]
 				if num_buckets > 1 {
 					w := uint(id) >> 5
 					bit := u32(1) << (uint(id) & 31)
 					if seen[w] & bit != 0 do continue
 					seen[w] |= bit
 				}
+				e := fsegs[id]
 				s := &segs[id]
 				sx0, sx1 := min(s.a.x, s.b.x), max(s.a.x, s.b.x)
 				sz0, sz1 := min(s.a.y, s.b.y), max(s.a.y, s.b.y)
@@ -1436,11 +1446,13 @@ chunk_rivers_begin :: proc(x0, z0, x1, z1, cell: f64, max_h: f32, min_reach: f32
 		if use_fast {
 			bidx := bz0*rivers.side + bx0
 			lo, hi := int(rivers.fast_off[bidx]), int(rivers.fast_off[bidx + 1])
-			entries := raw_data(rivers.fast_entries)
+			ids := raw_data(rivers.fast_ids)
+			fsegs := raw_data(rivers.fast_segs)
 			for ei in lo..<hi {
-				e := entries[ei]
+				id := ids[ei]
+				e := fsegs[id]
 				pad := near_reach + e.mh + 0.1
-				s := &segs[e.id]
+				s := &segs[id]
 				sx0, sx1 := min(s.a.x, s.b.x), max(s.a.x, s.b.x)
 				sz0, sz1 := min(s.a.y, s.b.y), max(s.a.y, s.b.y)
 				if fx1 >= sx0 - pad && fx0 <= sx1 + pad && fz1 >= sz0 - pad && fz0 <= sz1 + pad {
@@ -1448,7 +1460,7 @@ chunk_rivers_begin :: proc(x0, z0, x1, z1, cell: f64, max_h: f32, min_reach: f32
 						min_x = sx0, max_x = sx1, min_z = sz0, max_z = sz1,
 						ax = e.ax, az = e.az, abx = e.abx, abz = e.abz, ab2 = e.ab2,
 						ab_len = math.sqrt(e.ab2), half_a = s.half_a, half_b = s.half_b, mh = e.mh,
-						id = e.id, flags = e.flags,
+						id = id, flags = e.flags,
 					})
 				}
 			}
@@ -2493,15 +2505,17 @@ gen_columns :: proc(level, cx, cz: i32, c: ^Columns, flood: f32 = 0) {
 		}
 
 		no_trails := true
-		if s <= 2 && len(trails.segments) > 0 && len(trails.buckets) > 0 {
+		if s <= 2 && len(trails.segments) > 0 && len(trails.fast_off) > 0 {
 			rim := region.size/2
 			if x_max >= -rim && z_max >= -rim {
 				tbx0 := clamp(int(max(x_min + rim, 0))/BUCKET, 0, rivers.side - 1)
 				tbx1 := clamp(int(max(x_max + rim, 0))/BUCKET, 0, rivers.side - 1)
 				tbz0 := clamp(int(max(z_min + rim, 0))/BUCKET, 0, rivers.side - 1)
 				tbz1 := clamp(int(max(z_max + rim, 0))/BUCKET, 0, rivers.side - 1)
+				offs := raw_data(trails.fast_off)
 				check_trails: for bz in tbz0..=tbz1 do for bx in tbx0..=tbx1 {
-					if len(trails.buckets[bz*rivers.side + bx]) > 0 {
+					bidx := bz*rivers.side + bx
+					if offs[bidx + 1] > offs[bidx] {
 						no_trails = false
 						break check_trails
 					}

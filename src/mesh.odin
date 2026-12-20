@@ -52,26 +52,37 @@ quad :: proc(x, y, z, a, b: i32, face: int, m: Mat, corners: [4]u16, slope: [2]u
 	return {i16(x), i16(y), i16(z), i16(a), u16(b), ao, u16(face) | u16(flip) << 3, slope, m, {}}
 }
 
-// A chunk's quads are stored by part first, and within each part by the way they face (+X to -Z).
-// Parts are the quarters of a far chunk, or at the nearest level the solid faces, the crowns'
-// outer faces and the faces within them. Grouping by part first keeps all six facings of a part
-// contiguous (so a leafy crown draws in a single command) while still letting face culling drop
-// back-facing sides before shading.
-// Single-pass scatter from temporary `src` into an exact-sized heap slice grouped by part then facing.
-by_face_out :: proc(src: []Quad, parts: [4][2]u32) -> (dst: []Quad, ranges: [4][6][2]u32) #no_bounds_check {
+// Storage slot order for the six facings: +X, +Z, +Y, -X, -Z, -Y (cyclic compass with +Y in the
+// middle and -Y last). Three of the four horizontal view/sun quadrants select contiguous slots,
+// collapsing most visible chunks into a single indirect draw command.
+FACE_SLOT :: [6]u8{0, 3, 2, 5, 1, 4}
+
+// Single-pass scatter from temporary `src` into an exact-sized heap slice.
+// Level 0 (`face_major = false`) stores part-major [part][slot] so lacy outer+inner leaves stay
+// contiguous; levels 1..8 (`face_major = true`) store slot-major [slot][quarter] so all quarters
+// of a visible facing merge into a single indirect draw.
+by_face_out :: proc(src: []Quad, parts: [4][2]u32, face_major := false) -> (dst: []Quad, ranges: [4][6][2]u32) #no_bounds_check {
 	if len(src) == 0 do return
+	fslot := FACE_SLOT
+	for p in 0..<4 do for q in src[parts[p][0]:][:parts[p][1]] do ranges[p][fslot[q.info & 7]][1] += 1
 	at := u32(0)
-	for p in 0..<4 do for q in src[parts[p][0]:][:parts[p][1]] do ranges[p][q.info & 7][1] += 1
-	for p in 0..<4 do for f in 0..<6 {
-		ranges[p][f][0] = at
-		at += ranges[p][f][1]
+	if face_major {
+		for s in 0..<6 do for p in 0..<4 {
+			ranges[p][s][0] = at
+			at += ranges[p][s][1]
+		}
+	} else {
+		for p in 0..<4 do for s in 0..<6 {
+			ranges[p][s][0] = at
+			at += ranges[p][s][1]
+		}
 	}
 	dst = make([]Quad, len(src))
 	next := ranges
 	for p in 0..<4 do for q in src[parts[p][0]:][:parts[p][1]] {
-		f := q.info & 7
-		dst[next[p][f][0]] = q
-		next[p][f][0] += 1
+		s := fslot[q.info & 7]
+		dst[next[p][s][0]] = q
+		next[p][s][0] += 1
 	}
 	return
 }
@@ -755,7 +766,7 @@ mesh_columns :: proc(c: ^Columns, s, y_base: i32, out: ^[dynamic]Quad, ranges: ^
 	}
 
 	// Active wall-quad indices from the previous column/row so runs merge across all 16 cells.
-	Wall_List :: struct { idx: [16]int, n: int }
+	Wall_List :: struct { idx: [32]int, n: int }
 	wall_list_add :: #force_inline proc(l: ^Wall_List, id: int) {
 		if l.n < len(l.idx) { l.idx[l.n] = id; l.n += 1 }
 	}
@@ -829,8 +840,12 @@ mesh_columns :: proc(c: ^Columns, s, y_base: i32, out: ^[dynamic]Quad, ranges: ^
 				}
 
 				ground := c.ground[k]
-				canopy := u16(min(t - ground, 63)) << CANOPY   // none on a column with no canopy
-				tq := quad(i*s, t - y_base, j*s, s, s, 2, m, corners(c, k, t, inv_s, false), slope)
+				deep_dark := t <= i32(SEA_LEVEL) - DARK - 2
+				canopy := u16(0) if deep_dark else u16(min(t - ground, 63)) << CANOPY   // none on a column with no canopy
+				tm := Mat.Sand if deep_dark else m
+				tslope := [2]u8{} if deep_dark else slope
+				tao := OPEN if deep_dark else corners(c, k, t, inv_s, false)
+				tq := quad(i*s, t - y_base, j*s, s, s, 2, tm, tao, tslope)
 				tq.info |= canopy
 				if canopy != 0 do tq.floor = c.floor[k]
 				tops[cell_idx] = tq
@@ -845,23 +860,31 @@ mesh_columns :: proc(c: ^Columns, s, y_base: i32, out: ^[dynamic]Quad, ranges: ^
 					bottom := n
 					edge := (side.x == 1 && i == x0 + HALF - 1) || (side.x == -1 && i == x0) ||
 					        (side.y == 1 && j == z0 + HALF - 1) || (side.y == -1 && j == z0)
-					if edge do bottom = min(c.ground[nk], ground) - 2*s
+					if edge && !(t <= SEA_BED && c.top[nk] <= SEA_BED) do bottom = min(c.ground[nk], ground) - 2*s
 					if bottom >= t do continue
 					bare := ground - c.ground[nk] > s + s/4 || MATERIALS[m].strength > 0
+					// Underground quarter-edge skirts only guard LOD seams and never need bed-by-bed slicing.
+					skirt_top := min(c.ground[nk], ground) - max(s/2, 2)
 					for at := bottom; at < t; {
-						wall_of, drop := m, t - at
-						if bare && at < ground {
-							wall_of, drop = rock_in(f32(at) + 0.5, c.under[k], level), 1
-							for at + drop < ground && rock_in(f32(at + drop) + 0.5, c.under[k], level) == wall_of do drop += 1
+						wall_of, drop := tm, t - at
+						if !deep_dark && bare && at < ground {
+							if edge && at < skirt_top {
+								stop := min(skirt_top, t)
+								wall_of = rock_in(f32(stop) - 0.5, c.under[k], level)
+								drop = stop - at
+							} else {
+								wall_of, drop = rock_in(f32(at) + 0.5, c.under[k], level), 1
+								for at + drop < ground && rock_in(f32(at + drop) + 0.5, c.under[k], level) == wall_of do drop += 1
+							}
 						}
 						mouth := c.hollow[k]
 						if mouth[1] > mouth[0] && at < mouth[1] do drop = min(drop, mouth[0] - at if at < mouth[0] else mouth[1] - at)
 						wq: Quad
 						switch side.z {
-						case 0: wq = quad((i + 1)*s, at - y_base, j*s, drop, s, 0, wall_of, OPEN, slope)
-						case 1: wq = quad(i*s, at - y_base, j*s, s, drop, 1, wall_of, OPEN, slope)
-						case 4: wq = quad(i*s, at - y_base, (j + 1)*s, s, drop, 4, wall_of, OPEN, slope)
-						case 5: wq = quad(i*s, at - y_base, j*s, drop, s, 5, wall_of, OPEN, slope)
+						case 0: wq = quad((i + 1)*s, at - y_base, j*s, drop, s, 0, wall_of, OPEN, tslope)
+						case 1: wq = quad(i*s, at - y_base, j*s, s, drop, 1, wall_of, OPEN, tslope)
+						case 4: wq = quad(i*s, at - y_base, (j + 1)*s, s, drop, 4, wall_of, OPEN, tslope)
+						case 5: wq = quad(i*s, at - y_base, j*s, drop, s, 5, wall_of, OPEN, tslope)
 						}
 						if canopy != 0 && at + drop == t do wq.info, wq.floor = wq.info | canopy, c.floor[k]
 						if mouth[1] > mouth[0] && at >= mouth[0] && at < mouth[1] do wq.info |= 11 << 4

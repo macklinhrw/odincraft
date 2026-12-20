@@ -80,13 +80,11 @@ step :: #force_inline proc(g: ^Grid, a: int, o: [2]int) -> f32 #no_bounds_check 
 }
 
 // Precompute exact edge lengths for all 8 OFFSETS directions from g.jitter once per grid.
-grid_steps_init :: proc(g: ^Grid, skip_deep: []bool = nil, skip_deep_ok := false, vx0 := 0, vy0 := 0, vx1 := -1, vy1 := -1) {
+grid_steps_init :: proc(g: ^Grid, skip_deep: []bool = nil, skip_deep_ok := false, skip_z: f32 = -150, vx0 := 0, vy0 := 0, vx1 := -1, vy1 := -1) {
 	n := g.n
-	g.steps = make([][8]f32, n*n)
-	g.next_len = make([]f32, n*n)
-	g.next_decay = make([]f32, n*n)
-	Steps_Ctx :: struct { g: ^Grid, skip_deep: []bool, skip_deep_ok: bool, vx0, vy0, vx1, vy1: int }
-	sctx := Steps_Ctx{g, skip_deep, skip_deep_ok, vx0, vy0, vx1, vy1}
+	if len(g.steps) != n*n do g.steps = sparse_make([8]f32, n*n)
+	Steps_Ctx :: struct { g: ^Grid, skip_deep: []bool, skip_deep_ok: bool, skip_z: f32, vx0, vy0, vx1, vy1: int }
+	sctx := Steps_Ctx{g, skip_deep, skip_deep_ok, skip_z, vx0, vy0, vx1, vy1}
 	shared(n, rows(n), &sctx, proc(sc: ^Steps_Ctx, lo, hi: int) {
 		g := sc.g
 		n, d := g.n, g.d
@@ -95,10 +93,15 @@ grid_steps_init :: proc(g: ^Grid, skip_deep: []bool = nil, skip_deep_ok := false
 		z_raw := raw_data(g.z)
 		fc_raw := raw_data(sc.skip_deep)
 		skip_ok := sc.skip_deep_ok && fc_raw != nil
+		skip_z := sc.skip_z
+		any_z_skip := sc.skip_deep_ok && skip_z > -150
 		m := n >> 1
 		ahead := [8]int{1, -1, n, -n, n + 1, -n + 1, n - 1, -n - 1}
 		offsets := OFFSETS
 		vx0, vy0, vx1, vy1 := sc.vx0, sc.vy0, sc.vx1, sc.vy1
+		ox := F8{1, -1, 0, 0, 1, 1, -1, -1}
+		oz := F8{0, 0, 1, -1, 1, -1, 1, -1}
+		dv := F8(d)
 		#no_bounds_check for y in lo..<hi {
 			row := y*n
 			interior_y := y > 0 && y < n - 1
@@ -106,17 +109,15 @@ grid_steps_init :: proc(g: ^Grid, skip_deep: []bool = nil, skip_deep_ok := false
 			in_vy := y >= vy0 && y <= vy1
 			for x in 0..<n {
 				c := row + x
-				if skip_ok && !(in_vy && x >= vx0 && x <= vx1) && fc_raw[cy_row + (x >> 1)] && z_raw[c] <= -150 do continue
+				if skip_ok && !(in_vy && x >= vx0 && x <= vx1) && z_raw[c] <= skip_z && (any_z_skip || fc_raw[cy_row + (x >> 1)]) do continue
 				ja := jit[c]
 				dst := &st[c]
 				if interior_y && x > 0 && x < n - 1 {
-					ox := F8{1, -1, 0, 0, 1, 1, -1, -1}
-					oz := F8{0, 0, 1, -1, 1, -1, 1, -1}
 					j0, j1, j2, j3 := jit[c + 1], jit[c - 1], jit[c + n], jit[c - n]
 					j4, j5, j6, j7 := jit[c + n + 1], jit[c - n + 1], jit[c + n - 1], jit[c - n - 1]
 					dx := ox + F8{j0.x, j1.x, j2.x, j3.x, j4.x, j5.x, j6.x, j7.x} - F8(ja.x)
 					dz := oz + F8{j0.y, j1.y, j2.y, j3.y, j4.y, j5.y, j6.y, j7.y} - F8(ja.y)
-					intrinsics.unaligned_store((^F8)(&dst[0]), F8(d)*simd.sqrt(dx*dx + dz*dz))
+					intrinsics.unaligned_store((^F8)(&dst[0]), dv*simd.sqrt(dx*dx + dz*dz))
 				} else {
 					for o, k in offsets {
 						nx, ny := x + o.x, y + o.y
@@ -157,6 +158,7 @@ grid_expand_land :: #force_inline proc(g: ^Grid, x, y: int) #no_bounds_check {
 	if y < g.sy0 do g.sy0 = y
 	if y > g.sy1 do g.sy1 = y
 	g.sea_dirty = true
+	if y < g.sea_dirty_y do g.sea_dirty_y = y
 }
 
 grid_expand_shallow :: #force_inline proc(g: ^Grid, x, y: int) #no_bounds_check {
@@ -166,6 +168,7 @@ grid_expand_shallow :: #force_inline proc(g: ^Grid, x, y: int) #no_bounds_check 
 	if y < g.sy0 do g.sy0 = y
 	if y > g.sy1 do g.sy1 = y
 	g.sea_dirty = true
+	if y < g.sea_dirty_y do g.sea_dirty_y = y
 }
 
 grid_update_spans :: proc(g: ^Grid) #no_bounds_check {
@@ -242,6 +245,8 @@ grid_update_spans :: proc(g: ^Grid) #no_bounds_check {
 	g.spans_valid = true
 	g.seen_halo = false
 	g.sea_dirty = true
+	g.sea_dirty_y = 0
+	g.shore_seeds_valid = false
 }
 
 // Whether a cell off the grid's edge has the sea beside it.
@@ -324,40 +329,65 @@ heap_pop :: #force_inline proc(heap: ^Heap) -> Heap_Item #no_bounds_check {
 SINK :: -2   // in `next`: the water sinks into the ground here
 REV_DIR :: [8]u8{1, 0, 3, 2, 7, 6, 5, 4}
 
+@(private="file") SHORE_TAG :: i32(-0x8000_0000)
+
 // SoA (hk: [^]u32, hc: [^]i32) exact binary heap Priority Flood.
-// Splitting keys (4 B) from cell indices (4 B) halves the heap key working set so hk fits in
-// 32 KB L1D even at peak frontier (5500 items = 22 KB), and takes hc loads off the sift-down
-// critical path. Preserves exact binary-heap tie-breaking item-for-item.
+// Splitting keys (4 B) from cell indices (4 B) keeps hk inside 32 KB L1D even at peak frontier
+// (5500 items = 22 KB), and takes hc loads off the sift-down critical path. Bit 31 of hc tags
+// initial shore seeds so shore_buf is emitted in exact g.order order with exact oi.
+// Preserves exact binary-heap tie-breaking item-for-item.
 @(private="file")
 route_flood_soa :: #force_no_inline proc "contextless" (
-	hk:        [^]u32,
-	hc:        [^]i32,
-	hn_in:     int,
-	pdir:      [^]u8,
-	z_raw:     [^]f32,
-	fill_raw:  [^]f32,
-	order_raw: [^]i32,
-	steps_raw: [^][8]f32,
-	n:         int,
-	trace:     f32,
-	max_trace: f32,
-) -> (order_len: int) #no_bounds_check {
+	hk:         [^]u32,
+	hc:         [^]i32,
+	hn_in:      int,
+	max_hn:     int,
+	order_in:   int,
+	shore_in:   int,
+	pdir:       [^]u8,
+	z_raw:      [^]f32,
+	fill_raw:   [^]f32,
+	order_raw:  [^]i32,
+	shore_raw:  [^]Shore_Entry,
+	steps_raw:  [^][8]f32,
+	n:          int,
+	trace:      f32,
+	max_trace:  f32,
+) -> (order_len: int, shore_len: int, hn_out: int) #no_bounds_check {
 	HIGHEST_K :: u32(0x7F7FFFFF)
 	opp_p1 := [8]u8{2, 1, 4, 3, 8, 7, 6, 5}
 	ahead := [8]int{1, -1, n, -n, n + 1, -n + 1, n - 1, -n - 1}
 	hn := hn_in
+	order_len = order_in
+	shore_len = shore_in
 	hk[0] = 0
 	for hn > 0 {
+		if hn + 8 >= max_hn do break
 		ih_u := hk[1]
-		c := int(hc[1])
+		raw_c := hc[1]
+		c := int(raw_c & 0x7FFF_FFFF)
 		r_up := intrinsics.unaligned_load((^u32)(&pdir[c - n - 1]))
 		r_md := intrinsics.unaligned_load((^u32)(&pdir[c - 1]))
 		r_dn := intrinsics.unaligned_load((^u32)(&pdir[c + n - 1]))
+		z_up := ~((r_up + 0x7F7F7F7F) | r_up) & 0x00808080
+		z_md := ~((r_md + 0x7F7F7F7F) | r_md) & 0x00800080
+		z_dn := ~((r_dn + 0x7F7F7F7F) | r_dn) & 0x00808080
+		has_open := (z_up | z_md | z_dn) != 0
+		if has_open {
+			intrinsics.prefetch_read_data(&z_raw[c - n], 3)
+			intrinsics.prefetch_read_data(&z_raw[c], 3)
+			intrinsics.prefetch_read_data(&z_raw[c + n], 3)
+		}
 		last_k := hk[hn]
 		last_c := hc[hn]
 		hk[hn] = HIGHEST_K
 		hn -= 1
 		if hn > 0 {
+			// Prefetch next root candidate's pdir rows while executing the pop sift-down.
+			nc := int((hc[3] if hk[3] < hk[2] else hc[2]) & 0x7FFF_FFFF)
+			intrinsics.prefetch_read_data(&pdir[nc - n], 3)
+			intrinsics.prefetch_read_data(&pdir[nc], 3)
+			intrinsics.prefetch_read_data(&pdir[nc + n], 3)
 			i := uint(1)
 			un := uint(hn)
 			for (i << 2) + 2 <= un {
@@ -373,7 +403,8 @@ route_flood_soa :: #force_no_inline proc "contextless" (
 				rL := v1 < v0
 				rR := v3 < v2
 				ch := cL + uint(r0)
-				ni := (ch << 1) + (uint(rR) if r0 else uint(rL))
+				off := (uint(rR) + 2) if r0 else uint(rL)
+				ni := g0 + off
 				hk[i] = vR if r0 else vL
 				mL := v1 if rL else v0
 				mR := v3 if rR else v2
@@ -403,11 +434,12 @@ route_flood_soa :: #force_no_inline proc "contextless" (
 			hc[i] = last_c
 		}
 		order_raw[order_len] = i32(c)
+		if raw_c < 0 {
+			shore_raw[shore_len] = {i32(c), i32(order_len)}
+			shore_len += 1
+		}
 		order_len += 1
-		z_up := ~((r_up + 0x7F7F7F7F) | r_up) & 0x00808080
-		z_md := ~((r_md + 0x7F7F7F7F) | r_md) & 0x00800080
-		z_dn := ~((r_dn + 0x7F7F7F7F) | r_dn) & 0x00808080
-		if (z_up | z_md | z_dn) == 0 do continue
+		if !has_open do continue
 		open := ((((z_up << 1) | z_dn) * 0x00800820) | (z_md * 0x00040002)) >> 24
 		ih := transmute(f32)ih_u
 		thresh := ih + max_trace
@@ -425,19 +457,51 @@ route_flood_soa :: #force_no_inline proc "contextless" (
 			hn += 1
 			ib := transmute(u32)fh
 			pi := uint(hn)
-			for {
-				parent := pi >> 1
-				pk := hk[parent]
-				if pk <= ib do break
-				hk[pi] = pk
-				hc[pi] = hc[parent]
-				pi = parent
+			parent := pi >> 1
+			pk := hk[parent]
+			if pk > ib {
+				for {
+					hk[pi] = pk
+					hc[pi] = hc[parent]
+					pi = parent
+					parent = pi >> 1
+					pk = hk[parent]
+					if pk <= ib do break
+				}
 			}
 			hk[pi] = ib
 			hc[pi] = i32(nb)
 		}
 	}
+	hn_out = hn
 	return
+}
+
+@(private="file")
+bheap_ensure :: proc(g: ^Grid, want_cap, max_cap, live_hn: int) -> (hk: [^]u32, hc: [^]i32) #no_bounds_check {
+	if g.bheap_cap >= want_cap {
+		hk = transmute([^]u32)raw_data(g.bheap)
+		hc = transmute([^]i32)(&hk[g.bheap_cap + 320])
+		return
+	}
+	new_cap := min(max(want_cap, g.bheap_cap*2, 16384), max_cap)
+	new_stride := new_cap + 320
+	new_u64 := (new_stride + new_cap + 32) / 2
+	new_buf := sparse_make(u64, new_u64)
+	new_hk := transmute([^]u32)raw_data(new_buf)
+	new_hc := transmute([^]i32)(&new_hk[new_stride])
+	if live_hn > 0 && g.bheap != nil {
+		old_hk := transmute([^]u32)raw_data(g.bheap)
+		old_hc := transmute([^]i32)(&old_hk[g.bheap_cap + 320])
+		mem.copy(&new_hk[1], &old_hk[1], live_hn*size_of(u32))
+		mem.copy(&new_hc[1], &old_hc[1], live_hn*size_of(i32))
+	}
+	for idx := live_hn + 1; idx < new_cap + 16; idx += 1 do new_hk[idx] = 0x7F7FFFFF
+	new_hk[0] = 0
+	sparse_free(g.bheap)
+	g.bheap = new_buf
+	g.bheap_cap = new_cap
+	return new_hk, new_hc
 }
 
 route :: proc(g: ^Grid, trace: f32 = 0.001) #no_bounds_check {
@@ -492,41 +556,150 @@ route_impl :: proc(g: ^Grid, trace: f32, do_erode: bool, dt: f32) #no_bounds_che
 			}
 		}
 	}
-	// The flood starts from the land beside the sea or the grid's edge, row by row. Away from the edge
-	// eight cells are read at once, a byte each in one word, so open sea and the land away from the
-	// shore are passed eight at a time.
+	offsets := OFFSETS
+	rev_dir := REV_DIR
+	ahead := [8]int{1, -1, n, -n, n + 1, -n + 1, n - 1, -n - 1}
+	order_raw := raw_data(g.order)
+	order_len := 0
+	z_raw := raw_data(g.z)
+	fill_raw := raw_data(g.fill)
+	next_raw := raw_data(g.next)
+	steps_raw := raw_data(g.steps)
+	// Maximum possible edge length is < 2.8*d (|jitter| <= 0.45 -> sqrt(1.9^2 + 1.9^2) = 2.687).
+	// On ~97% of hillside cells z[nb] >= item.h + max_trace, so we skip reading g.steps completely!
+	max_trace := trace*(2.8*g.d)
 	clear(&g.shore_buf)
-	seed_cell :: #force_inline proc(g: ^Grid, pdir: [^]u8, c: int) #no_bounds_check {
-		fh := max(g.z[c], 0.05)
-		g.fill[c] = fh
-		pdir[c] = 9
-		heap_push(&g.heap, {fh, i32(c)})
-		append(&g.shore_buf, i32(c))
-	}
+	clear(&g.sinks)
 	eight :: #force_inline proc(sea: []bool, c: int) -> u64 #no_bounds_check { return intrinsics.unaligned_load((^u64)(&sea[c])) }
-	if g.spans_valid {
-		if g.ly0 <= g.ly1 {
-			llo, lhi := raw_data(g.land_lo), raw_data(g.land_hi)
-			for y in g.ly0..=g.ly1 {
-				x0, x1 := int(llo[y]), int(lhi[y])
-				if x0 > x1 do continue
-				row := y*n
-				interior_y := y > 0 && y < n - 1
-				for x := x0; x <= x1; {
-					c := row + x
-					if interior_y && x > 0 && x + 8 <= x1 + 1 && x + 9 <= n {
-						shore := ~eight(g.sea, c) & 0x0101010101010101 & (eight(g.sea, c - n - 1) | eight(g.sea, c - n) | eight(g.sea, c - n + 1) | eight(g.sea, c - 1) |
-							eight(g.sea, c + 1) | eight(g.sea, c + n - 1) | eight(g.sea, c + n) | eight(g.sea, c + n + 1))
-						for ; shore != 0; shore &= shore - 1 do seed_cell(g, pdir, c + int(intrinsics.count_trailing_zeros(shore)) >> 3)
-						x += 8
-						continue
-					}
-					if !sea_raw[c] && (x == 0 || y == 0 || x == n - 1 || y == n - 1 || beside_sea(g.sea, c, n)) do seed_cell(g, pdir, c)
-					x += 1
+
+	if no_border_land && g.block != nil && steps_raw != nil {
+		// Direct SoA seeding into hk/hc: eliminates g.heap copy AND reuses g.shore_seeds when g.sea is unchanged.
+		max_cap := n*n + 32
+		init_cap := min(max(16384, 8*n), max_cap)
+		hk, hc := bheap_ensure(g, init_cap, max_cap, 0)
+		hk[0] = 0
+		hn := 0
+		seed_soa :: #force_inline proc(
+			g: ^Grid, hk: ^[^]u32, hc: ^[^]i32, hn: ^int, max_cap: int,
+			pdir: [^]u8, z_raw, fill_raw: [^]f32, c: int, tag: i32,
+		) #no_bounds_check {
+			fh := max(z_raw[c], 0.05) if tag != 0 else z_raw[c]
+			fill_raw[c] = fh
+			pdir[c] = 9
+			n_now := hn^ + 1
+			if n_now + 8 >= g.bheap_cap {
+				hk^, hc^ = bheap_ensure(g, g.bheap_cap*2, max_cap, hn^)
+			}
+			hn^ = n_now
+			ib := transmute(u32)fh
+			pi := uint(n_now)
+			parent := pi >> 1
+			hkp, hcp := hk^, hc^
+			pk := hkp[parent]
+			if pk > ib {
+				for {
+					hkp[pi] = pk
+					hcp[pi] = hcp[parent]
+					pi = parent
+					parent = pi >> 1
+					pk = hkp[parent]
+					if pk <= ib do break
 				}
 			}
+			hkp[pi] = ib
+			hcp[pi] = i32(c) | tag
 		}
+		if g.shore_seeds_valid {
+			for ci in g.shore_seeds do seed_soa(g, &hk, &hc, &hn, max_cap, pdir, z_raw, fill_raw, int(ci), SHORE_TAG)
+		} else {
+			clear(&g.shore_seeds)
+			if g.spans_valid {
+				if g.ly0 <= g.ly1 {
+					llo, lhi := raw_data(g.land_lo), raw_data(g.land_hi)
+					for y in g.ly0..=g.ly1 {
+						x0, x1 := int(llo[y]), int(lhi[y])
+						if x0 > x1 do continue
+						row := y*n
+						for x := x0; x <= x1; {
+							c := row + x
+							if x + 8 <= x1 + 1 {
+								shore := ~eight(g.sea, c) & 0x0101010101010101 & (eight(g.sea, c - n - 1) | eight(g.sea, c - n) | eight(g.sea, c - n + 1) | eight(g.sea, c - 1) |
+									eight(g.sea, c + 1) | eight(g.sea, c + n - 1) | eight(g.sea, c + n) | eight(g.sea, c + n + 1))
+								for ; shore != 0; shore &= shore - 1 {
+									sc := c + int(intrinsics.count_trailing_zeros(shore)) >> 3
+									append(&g.shore_seeds, i32(sc))
+									seed_soa(g, &hk, &hc, &hn, max_cap, pdir, z_raw, fill_raw, sc, SHORE_TAG)
+								}
+								x += 8
+								continue
+							}
+							if !sea_raw[c] && beside_sea(g.sea, c, n) {
+								append(&g.shore_seeds, i32(c))
+								seed_soa(g, &hk, &hc, &hn, max_cap, pdir, z_raw, fill_raw, c, SHORE_TAG)
+							}
+							x += 1
+						}
+					}
+				}
+			} else {
+				for y in 1..<n - 1 {
+					row := y*n
+					for x := 1; x < n - 1; {
+						c := row + x
+						if x + 9 <= n {
+							shore := ~eight(g.sea, c) & 0x0101010101010101 & (eight(g.sea, c - n - 1) | eight(g.sea, c - n) | eight(g.sea, c - n + 1) | eight(g.sea, c - 1) |
+								eight(g.sea, c + 1) | eight(g.sea, c + n - 1) | eight(g.sea, c + n) | eight(g.sea, c + n + 1))
+							for ; shore != 0; shore &= shore - 1 {
+								sc := c + int(intrinsics.count_trailing_zeros(shore)) >> 3
+								append(&g.shore_seeds, i32(sc))
+								seed_soa(g, &hk, &hc, &hn, max_cap, pdir, z_raw, fill_raw, sc, SHORE_TAG)
+							}
+							x += 8
+							continue
+						}
+						if !sea_raw[c] && beside_sea(g.sea, c, n) {
+							append(&g.shore_seeds, i32(c))
+							seed_soa(g, &hk, &hc, &hn, max_cap, pdir, z_raw, fill_raw, c, SHORE_TAG)
+						}
+						x += 1
+					}
+				}
+			}
+			g.shore_seeds_valid = true
+		}
+		seed_count := len(g.shore_seeds)
+		for v in region.vents do if v.fallen {
+			lowest := -1
+			x0, y0, r := int((v.at.x + region.size/2)/f64(g.d)), int((v.at.y + region.size/2)/f64(g.d)), int(v.crater/g.d)
+			for y in max(y0 - r, 0)..=min(y0 + r, n - 1) do for x in max(x0 - r, 0)..=min(x0 + r, n - 1) {
+				if c := y*n + x; (x - x0)*(x - x0) + (y - y0)*(y - y0) <= r*r && pdir[c] == 0 && (lowest < 0 || z_raw[c] < z_raw[lowest]) do lowest = c
+			}
+			if lowest < 0 do continue
+			seed_soa(g, &hk, &hc, &hn, max_cap, pdir, z_raw, fill_raw, lowest, 0)
+			append(&g.sinks, i32(lowest))
+		}
+		if hn > 0 {
+			if cap(g.shore_buf) < seed_count do reserve(&g.shore_buf, seed_count)
+			shore_raw := raw_data(g.shore_buf)
+			shore_len := 0
+			hk[hn + 1] = 0x7F7FFFFF
+			hk[hn + 2] = 0x7F7FFFFF
+			for hn > 0 {
+				order_len, shore_len, hn = route_flood_soa(hk, hc, hn, g.bheap_cap - 16, order_len, shore_len, pdir, z_raw, fill_raw, order_raw, shore_raw, steps_raw, n, trace, max_trace)
+				if hn > 0 {
+					hk, hc = bheap_ensure(g, g.bheap_cap*2, max_cap, hn)
+				}
+			}
+			(^runtime.Raw_Dynamic_Array)(&g.shore_buf).len = shore_len
+		}
+		g.heap.n = hn
 	} else {
+		seed_cell :: #force_inline proc(g: ^Grid, pdir: [^]u8, c: int) #no_bounds_check {
+			fh := max(g.z[c], 0.05)
+			g.fill[c] = fh
+			pdir[c] = 9
+			heap_push(&g.heap, {fh, i32(c) | SHORE_TAG})
+		}
 		for y in 0..<n {
 			row := y*n
 			for x := 0; x < n; {
@@ -542,61 +715,23 @@ route_impl :: proc(g: ^Grid, trace: f32, do_erode: bool, dt: f32) #no_bounds_che
 				x += 1
 			}
 		}
-	}
-	clear(&g.sinks)
-	for v in region.vents do if v.fallen {
-		lowest := -1
-		x0, y0, r := int((v.at.x + region.size/2)/f64(g.d)), int((v.at.y + region.size/2)/f64(g.d)), int(v.crater/g.d)
-		for y in max(y0 - r, 0)..=min(y0 + r, n - 1) do for x in max(x0 - r, 0)..=min(x0 + r, n - 1) {
-			if c := y*n + x; (x - x0)*(x - x0) + (y - y0)*(y - y0) <= r*r && pdir[c] == 0 && (lowest < 0 || g.z[c] < g.z[lowest]) do lowest = c
-		}
-		if lowest < 0 do continue
-		fh := g.z[lowest]
-		g.fill[lowest] = fh
-		pdir[lowest] = 9
-		heap_push(&g.heap, {fh, i32(lowest)})
-		append(&g.sinks, i32(lowest))
-	}
-	offsets := OFFSETS
-	rev_dir := REV_DIR
-	ahead := [8]int{1, -1, n, -n, n + 1, -n + 1, n - 1, -n - 1}
-	order_raw := raw_data(g.order)
-	order_len := 0
-	z_raw := raw_data(g.z)
-	fill_raw := raw_data(g.fill)
-	next_raw := raw_data(g.next)
-	steps_raw := raw_data(g.steps)
-	// Maximum possible edge length is < 2.8*d (|jitter| <= 0.45 -> sqrt(1.9^2 + 1.9^2) = 2.687).
-	// On ~97% of hillside cells z[nb] >= item.h + max_trace, so we skip reading g.steps completely!
-	max_trace := trace*(2.8*g.d)
-	// Ensure heap capacity once so push inside the flood loop needs zero capacity checks.
-	if len(g.heap.items) < n*n + 4 do heap_grow(&g.heap, n*n + 4)
-	h_raw := raw_data(g.heap.items)
-	hn := g.heap.n
-	u_raw := transmute([^]u64)h_raw
-	u_raw[0] = 0
-	if no_border_land && g.block != nil && steps_raw != nil {
-		if hn > 0 {
-			stride := (n*n + 16) + 320   // offset hc by 20 cache lines from hk to avoid L1 set conflicts
-			need_u64 := (stride + n*n + 32) / 2
-			if len(g.bheap) < need_u64 {
-				delete(g.bheap)
-				g.bheap = make([]u64, need_u64)
-				hk_init := transmute([^]u32)raw_data(g.bheap)
-				for idx in 0..<n*n + 16 do hk_init[idx] = 0x7F7FFFFF
+		for v in region.vents do if v.fallen {
+			lowest := -1
+			x0, y0, r := int((v.at.x + region.size/2)/f64(g.d)), int((v.at.y + region.size/2)/f64(g.d)), int(v.crater/g.d)
+			for y in max(y0 - r, 0)..=min(y0 + r, n - 1) do for x in max(x0 - r, 0)..=min(x0 + r, n - 1) {
+				if c := y*n + x; (x - x0)*(x - x0) + (y - y0)*(y - y0) <= r*r && pdir[c] == 0 && (lowest < 0 || z_raw[c] < z_raw[lowest]) do lowest = c
 			}
-			hk := transmute([^]u32)raw_data(g.bheap)
-			hc := transmute([^]i32)(&hk[stride])
-			for idx in 1..=hn {
-				v := u_raw[idx]
-				hk[idx] = u32(v)
-				hc[idx] = i32(v >> 32)
-			}
-			hk[hn + 1] = 0x7F7FFFFF
-			order_len = route_flood_soa(hk, hc, hn, pdir, z_raw, fill_raw, order_raw, steps_raw, n, trace, max_trace)
-			hn = 0
+			if lowest < 0 do continue
+			fh := z_raw[lowest]
+			fill_raw[lowest] = fh
+			pdir[lowest] = 9
+			heap_push(&g.heap, {fh, i32(lowest)})
+			append(&g.sinks, i32(lowest))
 		}
-	} else {
+		hn := g.heap.n
+		// Ensure heap capacity once so push inside the fallback flood loop needs zero capacity checks.
+		if len(g.heap.items) < n*n + 4 do heap_grow(&g.heap, n*n + 4)
+		h_raw := raw_data(g.heap.items)
 		for hn > 0 {
 			item := h_raw[1]
 			last := h_raw[hn]
@@ -617,8 +752,8 @@ route_impl :: proc(g: ^Grid, trace: f32, do_erode: bool, dt: f32) #no_bounds_che
 				}
 				h_raw[i] = last
 			}
-			c := int(item.c)
-			order_raw[order_len] = item.c
+			c := int(item.c & 0x7FFF_FFFF)
+			order_raw[order_len] = i32(c)
 			order_len += 1
 			x, y := fast_divmod(c, dm)
 			open: u32
@@ -660,8 +795,8 @@ route_impl :: proc(g: ^Grid, trace: f32, do_erode: bool, dt: f32) #no_bounds_che
 				h_raw[pi] = {fh, i32(nb)}
 			}
 		}
+		g.heap.n = hn
 	}
-	g.heap.n = hn
 	(^runtime.Raw_Dynamic_Array)(&g.order).len = order_len
 	// Every cell flooded is land, and each finds its own way down, whatever the order.
 	Steep_Ctx :: struct { g: ^Grid, y0: int }
@@ -683,8 +818,7 @@ route_impl :: proc(g: ^Grid, trace: f32, do_erode: bool, dt: f32) #no_bounds_che
 		fill_raw := raw_data(g.fill)
 		next_raw := raw_data(g.next)
 		steps_raw := raw_data(g.steps)
-		nlen_raw := raw_data(g.next_len)
-		ndecay_raw := raw_data(g.next_decay)
+		ec_raw := raw_data(g.ec)
 		has_block := g.block != nil
 		llo := raw_data(g.land_lo)
 		lhi := raw_data(g.land_hi)
@@ -701,6 +835,149 @@ route_impl :: proc(g: ^Grid, trace: f32, do_erode: bool, dt: f32) #no_bounds_che
 			}
 			row := y*n
 			interior_y := y > 0 && y < n - 1
+			if interior_y && steps_raw != nil && has_block && ec_raw != nil {
+				x_in_lo := max(x_start, 1)
+				x_in_hi := min(x_end, n - 1)
+				if x_start == 0 && !sea_raw[row] {
+					c := row
+					fc, pd := fill_raw[c], pdir[c]
+					steepest: f32
+					best, best_len := i32(-1), d
+					if pd >= 1 && pd <= 8 {
+						bk := int(pd - 1)
+						best = i32(c + ahead[bk])
+						best_len = steps_raw[c][bk]
+						steepest = (fc - fill_raw[best])/best_len
+					} else {
+						steepest = fc/d
+					}
+					steep_guard := steepest*0.999999
+					for o, k in offsets {
+						if o.x < 0 do continue
+						nb := c + ahead[k]
+						sea := sea_raw[nb]
+						diff := fc if sea else fc - fill_raw[nb]
+						if diff <= 0 do continue
+						l := steps_raw[c][k]
+						if diff <= steep_guard*l do continue
+						if s := diff/l; s > steepest {
+							steepest, steep_guard = s, s*0.999999
+							best = -1 if sea else i32(nb)
+							best_len = d if sea else l
+						}
+					}
+					if next_raw[c] != best || best < 0 {
+						next_raw[c] = best
+						ec_raw[c].nlen = best_len
+						ec_raw[c].ndecay = math.exp(-best_len/100) if best >= 0 else 0
+					}
+				}
+				for x := x_in_lo; x < x_in_hi; {
+					c := row + x
+					if x + 8 <= x_in_hi && eight_p(sea_raw, c) == 0x0101010101010101 {
+						x += 8
+						continue
+					}
+					if sea_raw[c] {
+						x += 1
+						continue
+					}
+					fc := fill_raw[c]
+					pd := pdir[c]
+					up4 := intrinsics.unaligned_load((^F4)(&fill_raw[c - n - 1]))
+					md4 := intrinsics.unaligned_load((^F4)(&fill_raw[c - 1]))
+					dn4 := intrinsics.unaligned_load((^F4)(&fill_raw[c + n - 1]))
+					lo4 := simd.shuffle(md4, simd.shuffle(dn4, up4, 1, 5, 0, 0), 2, 0, 4, 5)
+					hi4 := simd.shuffle(dn4, up4, 2, 6, 0, 4)
+					st_lo := intrinsics.unaligned_load((^F4)(&steps_raw[c][0]))
+					st_hi := intrinsics.unaligned_load((^F4)(&steps_raw[c][4]))
+					fc4 := F4(fc)
+					if pd >= 1 && pd <= 8 {
+						bk := uint(pd - 1)
+						s_lo := (fc4 - lo4)/st_lo
+						s_hi := (fc4 - hi4)/st_hi
+						max_s := simd.reduce_max(simd.max(s_lo, s_hi))
+						m_lo := u32(transmute(u8)simd.extract_msbs(simd.lanes_eq(s_lo, F4(max_s))))
+						m_hi := u32(transmute(u8)simd.extract_msbs(simd.lanes_eq(s_hi, F4(max_s))))
+						eq_mask := m_lo | (m_hi << 4)
+						win_k := int(bk) if (eq_mask & (u32(1) << bk)) != 0 else int(intrinsics.count_trailing_zeros(eq_mask))
+						best := i32(c + ahead[win_k])
+						if next_raw[c] != best {
+							best_len := steps_raw[c][win_k]
+							next_raw[c] = best
+							ec_raw[c].nlen = best_len
+							ec_raw[c].ndecay = math.exp(-best_len/100)
+						}
+					} else {
+						best := i32(-1)
+						win_k := -1
+						steepest := fc/d
+						U4 :: #simd[4]u32
+						sea_lo := simd.lanes_ne(U4{u32(sea_raw[c + 1]), u32(sea_raw[c - 1]), u32(sea_raw[c + n]), u32(sea_raw[c - n])}, U4(0))
+						sea_hi := simd.lanes_ne(U4{u32(sea_raw[c + n + 1]), u32(sea_raw[c - n + 1]), u32(sea_raw[c + n - 1]), u32(sea_raw[c - n - 1])}, U4(0))
+						s_lo := (fc4 - simd.select(sea_lo, F4(0), lo4))/st_lo
+						s_hi := (fc4 - simd.select(sea_hi, F4(0), hi4))/st_hi
+						max_s := simd.reduce_max(simd.max(s_lo, s_hi))
+						if max_s > steepest {
+							m_lo := u32(transmute(u8)simd.extract_msbs(simd.lanes_eq(s_lo, F4(max_s))))
+							m_hi := u32(transmute(u8)simd.extract_msbs(simd.lanes_eq(s_hi, F4(max_s))))
+							k := int(intrinsics.count_trailing_zeros(m_lo | (m_hi << 4)))
+							nb := c + ahead[k]
+							if !sea_raw[nb] {
+								best = i32(nb)
+								win_k = k
+							}
+						}
+						if next_raw[c] != best || best < 0 {
+							next_raw[c] = best
+							if win_k >= 0 {
+								best_len := steps_raw[c][win_k]
+								ec_raw[c].nlen = best_len
+								ec_raw[c].ndecay = math.exp(-best_len/100)
+							} else {
+								ec_raw[c].nlen = d
+								ec_raw[c].ndecay = 0
+							}
+						}
+					}
+					x += 1
+				}
+				if x_end == n && !sea_raw[row + n - 1] {
+					c := row + n - 1
+					fc, pd := fill_raw[c], pdir[c]
+					steepest: f32
+					best, best_len := i32(-1), d
+					if pd >= 1 && pd <= 8 {
+						bk := int(pd - 1)
+						best = i32(c + ahead[bk])
+						best_len = steps_raw[c][bk]
+						steepest = (fc - fill_raw[best])/best_len
+					} else {
+						steepest = fc/d
+					}
+					steep_guard := steepest*0.999999
+					for o, k in offsets {
+						if o.x > 0 do continue
+						nb := c + ahead[k]
+						sea := sea_raw[nb]
+						diff := fc if sea else fc - fill_raw[nb]
+						if diff <= 0 do continue
+						l := steps_raw[c][k]
+						if diff <= steep_guard*l do continue
+						if s := diff/l; s > steepest {
+							steepest, steep_guard = s, s*0.999999
+							best = -1 if sea else i32(nb)
+							best_len = d if sea else l
+						}
+					}
+					if next_raw[c] != best || best < 0 {
+						next_raw[c] = best
+						ec_raw[c].nlen = best_len
+						ec_raw[c].ndecay = math.exp(-best_len/100) if best >= 0 else 0
+					}
+				}
+				continue
+			}
 			for x := x_start; x < x_end; {
 				c := row + x
 				if x + 8 <= x_end && eight_p(sea_raw, c) == 0x0101010101010101 {
@@ -716,7 +993,6 @@ route_impl :: proc(g: ^Grid, trace: f32, do_erode: bool, dt: f32) #no_bounds_che
 				best: i32
 				best_len: f32
 				if interior_y && x > 0 && x < n - 1 && steps_raw != nil && has_block {
-					// 3 aligned/unaligned F4 loads cover the entire 3x3 fill neighbourhood (zero scalar inserts!).
 					up4 := intrinsics.unaligned_load((^F4)(&fill_raw[c - n - 1]))
 					md4 := intrinsics.unaligned_load((^F4)(&fill_raw[c - 1]))
 					dn4 := intrinsics.unaligned_load((^F4)(&fill_raw[c + n - 1]))
@@ -726,8 +1002,6 @@ route_impl :: proc(g: ^Grid, trace: f32, do_erode: bool, dt: f32) #no_bounds_che
 					st_hi := intrinsics.unaligned_load((^F4)(&steps_raw[c][4]))
 					fc4 := F4(fc)
 					if pd >= 1 && pd <= 8 {
-						// Interior non-shore cell: all 8 neighbours are guaranteed land.
-						// All 8 slopes are computed in 2 SSE/NEON vector divisions with zero scalar division!
 						bk := uint(pd - 1)
 						s_lo := (fc4 - lo4)/st_lo
 						s_hi := (fc4 - hi4)/st_hi
@@ -791,15 +1065,14 @@ route_impl :: proc(g: ^Grid, trace: f32, do_erode: bool, dt: f32) #no_bounds_che
 						}
 					}
 				}
-				if ndecay_raw != nil {
+				if ec_raw != nil {
 					if next_raw[c] != best || best < 0 {
 						next_raw[c] = best
-						nlen_raw[c] = best_len
-						ndecay_raw[c] = math.exp(-best_len/100) if best >= 0 else 0
+						ec_raw[c].nlen = best_len
+						ec_raw[c].ndecay = math.exp(-best_len/100) if best >= 0 else 0
 					}
 				} else {
 					next_raw[c] = best
-					if nlen_raw != nil do nlen_raw[c] = best_len
 				}
 				x += 1
 			}
@@ -831,7 +1104,16 @@ route_impl :: proc(g: ^Grid, trace: f32, do_erode: bool, dt: f32) #no_bounds_che
 			bcap[k] = cap(g.group_bufs[k])
 		}
 		for oi in 0..<olen {
-			if oi + 16 < olen do intrinsics.prefetch_read_data(&next_raw[order_raw[oi + 16]], 3)
+			if oi + 24 < olen {
+				c24 := order_raw[oi + 24]
+				intrinsics.prefetch_read_data(&next_raw[c24], 3)
+				intrinsics.prefetch_write_data(&basin[c24], 3)
+			}
+			if oi + 12 < olen {
+				if r12 := next_raw[order_raw[oi + 12]]; r12 >= 0 {
+					intrinsics.prefetch_read_data(&basin[r12], 3)
+				}
+			}
 			ci := order_raw[oi]
 			r := next_raw[ci]
 			grp: u8
@@ -896,7 +1178,18 @@ route_impl :: proc(g: ^Grid, trace: f32, do_erode: bool, dt: f32) #no_bounds_che
 				} else {
 					for ci in cells do area_arr[ci] = d2*wear(g, int(ci), z_arr[ci] - 0.5).runs
 				}
-				#reverse for ci in cells {
+				nc := len(cells)
+				cp := raw_data(cells)
+				for idx := nc - 1; idx >= 0; idx -= 1 {
+					if idx >= 16 {
+						c16 := cp[idx - 16]
+						intrinsics.prefetch_read_data(&next_arr[c16], 3)
+						intrinsics.prefetch_read_data(&area_arr[c16], 3)
+					}
+					if idx >= 8 {
+						if r8 := next_arr[cp[idx - 8]]; r8 >= 0 do intrinsics.prefetch_write_data(&area_arr[r8], 3)
+					}
+					ci := cp[idx]
 					if r := next_arr[ci]; r >= 0 do area_arr[r] += area_arr[ci]
 				}
 				if de do erode_slice(g, cells, dt)
@@ -908,7 +1201,16 @@ route_impl :: proc(g: ^Grid, trace: f32, do_erode: bool, dt: f32) #no_bounds_che
 		} else {
 			for ci in g.order do area_raw[ci] = d2*wear(g, int(ci), z_raw[ci] - 0.5).runs
 		}
-		#reverse for c in g.order {
+		for idx := olen - 1; idx >= 0; idx -= 1 {
+			if idx >= 16 {
+				c16 := order_raw[idx - 16]
+				intrinsics.prefetch_read_data(&next_raw[c16], 3)
+				intrinsics.prefetch_read_data(&area_raw[c16], 3)
+			}
+			if idx >= 8 {
+				if r8 := next_raw[order_raw[idx - 8]]; r8 >= 0 do intrinsics.prefetch_write_data(&area_raw[r8], 3)
+			}
+			c := order_raw[idx]
 			if r := next_raw[c]; r >= 0 do area_raw[r] += area_raw[c]
 		}
 		if do_erode do erode_slice(g, g.order[:], dt)
@@ -940,79 +1242,174 @@ erode_slice_fwd :: proc(g: ^Grid, cells: []i32, dt: f32) #no_bounds_check {
 	fill_arr := raw_data(g.fill)
 	next_arr := raw_data(g.next)
 	area_arr := raw_data(g.area)
-	uplift_arr := raw_data(g.uplift)
-	soft_arr := raw_data(g.soft)
-	face_arr := raw_data(g.face)
-	load_arr := raw_data(g.load)
+	ec_arr := raw_data(g.ec)
 	weath_arr := raw_data(g.weathered)
-	nlen_arr := raw_data(g.next_len)
-	ndecay_arr := raw_data(g.next_decay)
-	base_arr := raw_data(g.base)
-	bodies_arr := raw_data(g.bodies)
-	rbits := raw_data(g.roof_bits)
 	elaw := raw_data(g.erode_law)
 	d, lift, left, rise, keep := g.d, g.lift, g.left, g.rise, g.keep
 	d2 := d*d
 	ys := dt*SOIL_GROWS
 	need_load := !keep && region.shape.silt != 0
 	has_cover := rocks.cover != nil
-	has_sinks := len(g.sinks) > 0
-	if !keep && !has_cover && !has_sinks && ndecay_arr != nil && elaw != nil && (bodies_arr == nil || rbits != nil) {
-		has_bodies := bodies_arr != nil
-		for ci in cells {
-			c := int(ci)
-			r := next_arr[c]
-			below, run, fc: f32 = 0, d, face_arr[c]
-			if r >= 0 {
-				ri := int(r)
-				below = z_arr[ri]
-				run = nlen_arr[c]
-				fr := face_arr[ri]
-				if fr == 1 {
-					fc = 1
-					if face_arr[c] != 1 do face_arr[c] = 1
-				} else {
-					fc = 1 + (fr - 1)*ndecay_arr[c]
-					face_arr[c] = fc
+	if !keep && !has_cover && ec_arr != nil && elaw != nil {
+		ncells := len(cells)
+		cells_raw := raw_data(cells)
+		erode_v := F4(ERODE)
+		dt_v := F4(dt)
+		lift_v := F4(lift)
+		left_v := F4(left)
+		rise_v := F4(rise)
+		slo_v := F4(STACK_LO)
+		smax_v := F4(STACK_LEN - 1)
+		zero_v := F4(0)
+		one_v := F4(1)
+		two_v := F4(2)
+		ys_v := F4(ys)
+		c001_v := F4(0.001)
+		c075_v := F4(0.75)
+		c025_v := F4(0.25)
+		d2_v := F4(d2)
+		idx := 0
+		for idx < ncells {
+			if idx + 4 <= ncells {
+				if idx + 12 < ncells {
+					cp := cells_raw[idx + 12]
+					intrinsics.prefetch_read_data(&next_arr[cp], 3)
+					if need_load do intrinsics.prefetch_write_data(&ec_arr[cp], 3)
+					else do intrinsics.prefetch_read_data(&ec_arr[cp], 3)
+					intrinsics.prefetch_write_data(&z_arr[cp], 3)
+					intrinsics.prefetch_read_data(&fill_arr[cp], 3)
+					intrinsics.prefetch_read_data(&area_arr[cp], 3)
+					intrinsics.prefetch_write_data(&weath_arr[cp], 3)
+				}
+				if idx + 8 < ncells {
+					if r8 := next_arr[cells_raw[idx + 8]]; r8 >= 0 {
+						intrinsics.prefetch_read_data(&z_arr[r8], 3)
+						intrinsics.prefetch_read_data(&ec_arr[r8], 3)
+					}
+				}
+				c0, c1, c2, c3 := int(cells_raw[idx]), int(cells_raw[idx + 1]), int(cells_raw[idx + 2]), int(cells_raw[idx + 3])
+				r0, r1, r2, r3 := int(next_arr[c0]), int(next_arr[c1]), int(next_arr[c2]), int(next_arr[c3])
+				ec0, ec1, ec2, ec3 := &ec_arr[c0], &ec_arr[c1], &ec_arr[c2], &ec_arr[c3]
+				if r0 >= 0 && r1 >= 0 && r2 >= 0 && r3 >= 0 &&
+				   r1 != c0 && r2 != c0 && r2 != c1 && r3 != c0 && r3 != c1 && r3 != c2 &&
+				   ec0.base < 1e20 && ec1.base < 1e20 && ec2.base < 1e20 && ec3.base < 1e20 {
+					fr0, fr1, fr2, fr3 := ec_arr[r0].face, ec_arr[r1].face, ec_arr[r2].face, ec_arr[r3].face
+					fc0 := f32(1) if fr0 == 1 else 1 + (fr0 - 1)*ec0.ndecay
+					fc1 := f32(1) if fr1 == 1 else 1 + (fr1 - 1)*ec1.ndecay
+					fc2 := f32(1) if fr2 == 1 else 1 + (fr2 - 1)*ec2.ndecay
+					fc3 := f32(1) if fr3 == 1 else 1 + (fr3 - 1)*ec3.ndecay
+					if ec0.face != fc0 do ec0.face = fc0
+					if ec1.face != fc1 do ec1.face = fc1
+					if ec2.face != fc2 do ec2.face = fc2
+					if ec3.face != fc3 do ec3.face = fc3
+					zc4 := F4{z_arr[c0], z_arr[c1], z_arr[c2], z_arr[c3]}
+					up_rate4 := F4{ec0.uplift, ec1.uplift, ec2.uplift, ec3.uplift}
+					base4 := F4{ec0.base, ec1.base, ec2.base, ec3.base}
+					y4 := zc4 + up_rate4*left_v - rise_v
+					li4 := simd.to_array(cast(#simd[4]i32)simd.clamp(y4 - base4 - slo_v, zero_v, smax_v))
+					l0, l1, l2, l3 := elaw[li4[0]], elaw[li4[1]], elaw[li4[2]], elaw[li4[3]]
+					erodes4 := F4{l0.erodes, l1.erodes, l2.erodes, l3.erodes}
+					limit4 := F4{l0.limit, l1.limit, l2.limit, l3.limit}
+					soft4 := F4{ec0.soft, ec1.soft, ec2.soft, ec3.soft}
+					area4 := F4{area_arr[c0], area_arr[c1], area_arr[c2], area_arr[c3]}
+					run4 := F4{ec0.nlen, ec1.nlen, ec2.nlen, ec3.nlen}
+					below4 := F4{z_arr[r0], z_arr[r1], z_arr[r2], z_arr[r3]}
+					fill4 := F4{fill_arr[c0], fill_arr[c1], fill_arr[c2], fill_arr[c3]}
+					fc4 := F4{fc0, fc1, fc2, fc3}
+					f4 := ((((erode_v*soft4)*erodes4)*simd.sqrt(area4))*dt_v)/run4
+					up4 := (up_rate4*lift_v)*dt_v
+					z4 := ((fill4 + up4) + f4*below4)/(one_v + f4)
+					was4 := zc4 + up4
+					lo_z4 := below4 + c001_v*run4
+					hi_z4 := below4 + (limit4*run4)*fc4
+					new_z4 := simd.min(simd.max(z4, lo_z4), hi_z4)
+					nz := simd.to_array(new_z4)
+					z_arr[c0], z_arr[c1], z_arr[c2], z_arr[c3] = nz[0], nz[1], nz[2], nz[3]
+					cut4 := simd.max(was4 - new_z4, zero_v)
+					if need_load {
+						ld := simd.to_array(cut4*d2_v)
+						ec0.load, ec1.load, ec2.load, ec3.load = ld[0], ld[1], ld[2], ld[3]
+					}
+					weath4 := F4{weath_arr[c0], weath_arr[c1], weath_arr[c2], weath_arr[c3]}
+					grown4 := ys_v*(c075_v + c025_v*erodes4)
+					nw := simd.to_array((two_v*weath4 + grown4)/((two_v + grown4) + cut4))
+					weath_arr[c0], weath_arr[c1], weath_arr[c2], weath_arr[c3] = nw[0], nw[1], nw[2], nw[3]
+					idx += 4
+					continue
 				}
 			}
-			zc := z_arr[c]
-			up_rate := uplift_arr[c]
-			law_erodes, law_limit: f32
-			if !has_bodies || (rbits[c >> 6] & (u64(1) << uint(c & 63))) == 0 {
-				y := zc + up_rate*left - rise
-				idx := int(y - base_arr[c] - STACK_LO)
-				if idx < 0 do idx = 0
-				else if idx >= STACK_LEN do idx = STACK_LEN - 1
-				law := elaw[idx]
-				law_erodes, law_limit = law.erodes, law.limit
-			} else {
-				law := wear(g, c, zc)
-				law_erodes, law_limit = law.erodes, law.limit
+			end_s := min(idx + 4, ncells)
+			for ; idx < end_s; idx += 1 {
+				if idx + 12 < ncells {
+					cp := cells_raw[idx + 12]
+					intrinsics.prefetch_read_data(&ec_arr[cp], 3)
+					intrinsics.prefetch_write_data(&z_arr[cp], 3)
+					intrinsics.prefetch_read_data(&fill_arr[cp], 3)
+					intrinsics.prefetch_read_data(&area_arr[cp], 3)
+				}
+				c := int(cells_raw[idx])
+				r := next_arr[c]
+				ec := &ec_arr[c]
+				below, run, fc: f32 = 0, d, ec.face
+				if r >= 0 {
+					ri := int(r)
+					below = z_arr[ri]
+					run = ec.nlen
+					fr := ec_arr[ri].face
+					if fr == 1 {
+						fc = 1
+						if ec.face != 1 do ec.face = 1
+					} else {
+						fc = 1 + (fr - 1)*ec.ndecay
+						ec.face = fc
+					}
+				} else if r == SINK {
+					z_arr[c] += ec.uplift*lift*dt
+					if need_load do ec.load = 0
+					weath_arr[c] = weathered_share(weath_arr[c], 0, dt, 1)
+					continue
+				}
+				zc := z_arr[c]
+				up_rate := ec.uplift
+				law_erodes, law_limit: f32
+				if ec.base < 1e20 {
+					y := zc + up_rate*left - rise
+					li := int(y - ec.base - STACK_LO)
+					if li < 0 do li = 0
+					else if li >= STACK_LEN do li = STACK_LEN - 1
+					law := elaw[li]
+					law_erodes, law_limit = law.erodes, law.limit
+				} else {
+					law := wear(g, c, zc)
+					law_erodes, law_limit = law.erodes, law.limit
+				}
+				f := ERODE*ec.soft*law_erodes*math.sqrt(area_arr[c])*dt/run
+				up := up_rate*lift*dt
+				z := (fill_arr[c] + up + f*below)/(1 + f)
+				was := zc + up
+				lo_z := below + 0.001*run
+				hi_z := below + law_limit*run*fc
+				new_z := z
+				if new_z < lo_z do new_z = lo_z
+				else if new_z > hi_z do new_z = hi_z
+				z_arr[c] = new_z
+				cut := was - new_z
+				if cut < 0 do cut = 0
+				if need_load do ec.load = cut*d2
+				grown := ys*(0.75 + 0.25*law_erodes)
+				weath_arr[c] = (2*weath_arr[c] + grown)/(2 + grown + cut)
 			}
-			f := ERODE*soft_arr[c]*law_erodes*math.sqrt(area_arr[c])*dt/run
-			up := up_rate*lift*dt
-			z := (fill_arr[c] + up + f*below)/(1 + f)
-			was := zc + up
-			lo_z := below + 0.001*run
-			hi_z := below + law_limit*run*fc
-			new_z := z
-			if new_z < lo_z do new_z = lo_z
-			else if new_z > hi_z do new_z = hi_z
-			z_arr[c] = new_z
-			cut := was - new_z
-			if cut < 0 do cut = 0
-			if need_load do load_arr[c] = cut*d2
-			grown := ys*(0.75 + 0.25*law_erodes)
-			weath_arr[c] = (2*weath_arr[c] + grown)/(2 + grown + cut)
 		}
 	} else {
+		slid_arr := raw_data(land.slid)
+		fast_keep := keep && !has_cover && ec_arr != nil && elaw != nil
 		for ci in cells {
 			c := int(ci)
 			r := next_arr[c]
+			ec := &ec_arr[c]
 			if r == SINK || (keep && fill_arr[c] > z_arr[c] + 0.01) {   // nothing runs on from a sink to cut it, and a lake's floor is still
-				z_arr[c] += uplift_arr[c]*lift*dt
-				if need_load do load_arr[c] = 0
+				z_arr[c] += ec.uplift*lift*dt
+				if need_load do ec.load = 0
 				if !keep do weath_arr[c] = weathered_share(weath_arr[c], 0, dt, 1)
 				continue
 			}
@@ -1020,27 +1417,37 @@ erode_slice_fwd :: proc(g: ^Grid, cells: []i32, dt: f32) #no_bounds_check {
 			if r >= 0 {
 				ri := int(r)
 				below = z_arr[ri]
-				run = nlen_arr[c] if nlen_arr != nil else span(g, c, ri)
-				fr := face_arr[ri]
-				if ndecay_arr != nil {
-					face_arr[c] = 1 + (fr - 1)*ndecay_arr[c]
-				} else if fr != 1 {
-					face_arr[c] = 1 + (fr - 1)*math.exp(-run/100)
+				run = ec.nlen
+				fr := ec_arr[ri].face
+				if fr == 1 {
+					if ec.face != 1 do ec.face = 1
 				} else {
-					face_arr[c] = 1
+					ec.face = 1 + (fr - 1)*ec.ndecay
 				}
 			}
 			zc := z_arr[c]
-			law := wear(g, c, zc)
-			f := ERODE*soft_arr[c]*law.erodes*math.sqrt(area_arr[c])*dt/run
-			up := uplift_arr[c]*lift*dt
+			law_erodes, law_limit: f32
+			if fast_keep && ec.base < 1e20 {
+				y := zc + ec.uplift*left - rise
+				li := int(y - ec.base - STACK_LO)
+				if li < 0 do li = 0
+				else if li >= STACK_LEN do li = STACK_LEN - 1
+				law := elaw[li]
+				law_erodes = landslide.law.erodes if slid_arr[c] > 0.5 else law.erodes
+				law_limit = law.limit
+			} else {
+				law := wear(g, c, zc)
+				law_erodes, law_limit = law.erodes, law.limit
+			}
+			f := ERODE*ec.soft*law_erodes*math.sqrt(area_arr[c])*dt/run
+			up := ec.uplift*lift*dt
 			z := (fill_arr[c] + up + f*below)/(1 + f)
 			was := zc + up
-			new_z := clamp(z, below + 0.001*run, below + law.limit*run*face_arr[c])
+			new_z := clamp(z, below + 0.001*run, below + law_limit*run*ec.face)
 			z_arr[c] = new_z
 			cut := max(was - new_z, 0)
-			if need_load do load_arr[c] = cut*d2
-			if !keep do weath_arr[c] = weathered_share(weath_arr[c], cut, dt, law.erodes)
+			if need_load do ec.load = cut*d2
+			if !keep do weath_arr[c] = weathered_share(weath_arr[c], cut, dt, law_erodes)
 		}
 	}
 }
@@ -1050,9 +1457,20 @@ erode_slice :: proc(g: ^Grid, cells: []i32, dt: f32) #no_bounds_check {
 	erode_slice_fwd(g, cells, dt)
 	if !g.keep && region.shape.silt != 0 {
 		next_arr := raw_data(g.next)
-		load_arr := raw_data(g.load)
-		#reverse for ci in cells {
-			if r := next_arr[ci]; r >= 0 do load_arr[r] += load_arr[ci]
+		ec_arr := raw_data(g.ec)
+		nc := len(cells)
+		cp := raw_data(cells)
+		for idx := nc - 1; idx >= 0; idx -= 1 {
+			if idx >= 16 {
+				c16 := cp[idx - 16]
+				intrinsics.prefetch_read_data(&next_arr[c16], 3)
+				intrinsics.prefetch_read_data(&ec_arr[c16], 3)
+			}
+			if idx >= 8 {
+				if r8 := next_arr[cp[idx - 8]]; r8 >= 0 do intrinsics.prefetch_write_data(&ec_arr[r8], 3)
+			}
+			ci := cp[idx]
+			if r := next_arr[ci]; r >= 0 do ec_arr[r].load += ec_arr[ci].load
 		}
 	}
 }
@@ -1061,7 +1479,8 @@ erode_slice :: proc(g: ^Grid, cells: []i32, dt: f32) #no_bounds_check {
 // the cell below it has ended up. Solving for the new height rather than stepping toward
 // it keeps the result steady however long the step. Weak rock is cut faster and holds a
 // gentler slope. Disjoint coastal drainage basins (built once in route()) are worked in
-// parallel while keeping each basin's cells in exact g.order order.
+// parallel (or one L2-hot basin at a time on background islands) while keeping each basin's
+// cells in exact g.order order.
 ERODE_GROUPS :: 16
 erode :: proc(g: ^Grid, dt: f32) #no_bounds_check {
 	m := len(g.order)
@@ -1147,23 +1566,39 @@ erode :: proc(g: ^Grid, dt: f32) #no_bounds_check {
 }
 
 creep :: proc(g: ^Grid, dt: f32) {
-	Creep :: struct { g: ^Grid, k: f32, y0: int, active_only: bool }
 	rounds := int(math.ceil(CREEP*dt/(0.2*g.d*g.d)))
 	k_val := CREEP*dt/(f32(rounds)*g.d*g.d)
 	use_spans := g.spans_valid && rounds == 1
 	if use_spans {
 		if g.ly0 > g.ly1 do return
+		n := g.n
 		y0 := max(g.ly0, 1)
-		y1 := min(g.ly1, g.n - 2)
+		y1 := min(g.ly1, n - 2)
 		if y0 > y1 do return
-		if len(g.creep_tmp) < g.n*g.n do g.creep_tmp = make([]f32, g.n*g.n)
-		cr := Creep{g, k_val, y0, true}
+		rx0 := max(g.lx0 - 1, 0)
+		rx1 := min(g.lx1 + 1, n - 1)
+		rw := rx1 - rx0 + 1
 		cnt := y1 - y0 + 1
 		part := cnt if cnt < 64 else max(cnt/16, 12)
-		shared(cnt, part, &cr, proc(cr: ^Creep, lo, hi: int) {
+		n_parts := (cnt + part - 1)/part
+		// Save only the 2 halo rows (sy0-1 and sy1+1) per strip so workers update g.z in-place
+		// using 2 L1-hot rolling row buffers, eliminating g.creep_tmp and keeping g.fill sorted!
+		halos := make([]f32, 2*n_parts*rw, context.temp_allocator)
+		z_raw := raw_data(g.z)
+		h_raw := raw_data(halos)
+		#no_bounds_check for p in 0..<n_parts {
+			sy0 := y0 + p*part
+			sy1 := min(sy0 + part, y1 + 1) - 1
+			mem.copy(&h_raw[(2*p)*rw],     &z_raw[(sy0 - 1)*n + rx0], rw*size_of(f32))
+			mem.copy(&h_raw[(2*p + 1)*rw], &z_raw[(sy1 + 1)*n + rx0], rw*size_of(f32))
+		}
+		Creep_Inplace :: struct { g: ^Grid, k: f32, y0, y1, part, rx0, rw: int, halos: []f32 }
+		cr := Creep_Inplace{g, k_val, y0, y1, part, rx0, rw, halos}
+		shared(n_parts, 1, &cr, proc(cr: ^Creep_Inplace, lo, hi: int) {
 			g, n := cr.g, cr.g.n
-			src := raw_data(g.z)
-			dst := raw_data(g.creep_tmp)
+			rx0, rw := cr.rx0, cr.rw
+			z := raw_data(g.z)
+			halos := raw_data(cr.halos)
 			sea := raw_data(g.sea)
 			weath := raw_data(g.weathered)
 			uplift := raw_data(g.uplift)
@@ -1176,118 +1611,133 @@ creep :: proc(g: ^Grid, dt: f32) {
 			has_mantle := region.shape.skew > 0 || base_mantle > 0
 			has_cover := rocks.cover != nil
 			keep := g.keep
+			slid_arr := raw_data(land.slid)
+			slid_creep := F8(landslide.law.creep)
 			left, rise := g.left, g.rise
 			two_d := 2*g.d
 			k := cr.k
-			fast_no_bodies := bodies == nil && !keep && claw != nil
-			fast_bodies := bodies != nil && rbits != nil && !has_cover && !keep && claw != nil
+			fast_no_bodies := bodies == nil && claw != nil
+			fast_bodies := bodies != nil && rbits != nil && !has_cover && claw != nil
 			zero := F8(0)
 			one := F8(1)
 			inv_span := F8(f32(1.2) - f32(0.7))
 			eight_p :: #force_inline proc(s: [^]bool, c: int) -> u64 #no_bounds_check { return intrinsics.unaligned_load((^u64)(&s[c])) }
-			#no_bounds_check for yi in lo..<hi {
-				y := cr.y0 + yi
-				x_start := max(int(llo[y]), 1)
-				x_end := min(int(lhi[y]) + 1, n - 1)
-				if x_start >= x_end do continue
-				row := y*n
-				x := x_start
-				for x + 8 <= x_end {
-					c := row + x
-					s8 := eight_p(sea, c)
-					if s8 == 0x0101010101010101 {
-						intrinsics.unaligned_store((^F8)(&dst[c]), intrinsics.unaligned_load((^F8)(&src[c])))
-						x += 8
-						continue
-					}
-					z_raw_v := intrinsics.unaligned_load((^F8)(&src[c]))
-					oc := simd.max(z_raw_v, zero)
-					ol := simd.max(intrinsics.unaligned_load((^F8)(&src[c - 1])), zero)
-					or_ := simd.max(intrinsics.unaligned_load((^F8)(&src[c + 1])), zero)
-					ou := simd.max(intrinsics.unaligned_load((^F8)(&src[c - n])), zero)
-					od := simd.max(intrinsics.unaligned_load((^F8)(&src[c + n])), zero)
-					rate_a: [8]f32
-					if fast_no_bodies {
-						pos := (oc + intrinsics.unaligned_load((^F8)(&uplift[c]))*F8(left) - F8(rise)) - intrinsics.unaligned_load((^F8)(&base[c])) - F8(STACK_LO)
-						idx_a := simd.to_array(cast(I8)simd.clamp(pos, zero, F8(STACK_LEN - 1)))
-						#unroll for j in 0..<8 do rate_a[j] = claw[idx_a[j]]
-					} else if fast_bodies {
-						pos := (oc + intrinsics.unaligned_load((^F8)(&uplift[c]))*F8(left) - F8(rise)) - intrinsics.unaligned_load((^F8)(&base[c])) - F8(STACK_LO)
-						idx_a := simd.to_array(cast(I8)simd.clamp(pos, zero, F8(STACK_LEN - 1)))
-						w := c >> 6
-						sh := uint(c & 63)
-						rmask := (rbits[w] >> sh) & 0xFF
-						if sh > 56 do rmask |= (rbits[w + 1] << (64 - sh)) & 0xFF
-						if rmask == 0 {
-							#unroll for j in 0..<8 do rate_a[j] = claw[idx_a[j]]
-						} else {
-							oc_a := simd.to_array(oc)
-							#unroll for j in 0..<8 {
-								rate_a[j] = claw[idx_a[j]] if (rmask & (u64(1) << uint(j))) == 0 else wear(g, c + j, oc_a[j]).creep
+			stack_a, stack_b: [2048]f32
+			up, cur: [^]f32
+			heap_buf: []f32
+			if rw <= len(stack_a) {
+				up, cur = &stack_a[0], &stack_b[0]
+			} else {
+				heap_buf = make([]f32, 2*rw)
+				up, cur = &heap_buf[0], &heap_buf[rw]
+			}
+			defer delete(heap_buf)
+			#no_bounds_check for p in lo..<hi {
+				sy0 := cr.y0 + p*cr.part
+				sy1 := min(sy0 + cr.part, cr.y1 + 1) - 1
+				mem.copy(up,  &halos[(2*p)*rw],   rw*size_of(f32))
+				mem.copy(cur, &z[sy0*n + rx0],    rw*size_of(f32))
+				bot_halo := ([^]f32)(&halos[(2*p + 1)*rw])
+				for y := sy0; y <= sy1; y += 1 {
+					dn := bot_halo if y == sy1 else ([^]f32)(&z[(y + 1)*n + rx0])
+					x_start := max(int(llo[y]), 1)
+					x_end := min(int(lhi[y]) + 1, n - 1)
+					if x_start < x_end {
+						row := y*n
+						x := x_start
+						for x + 8 <= x_end {
+							c := row + x
+							s8 := eight_p(sea, c)
+							if s8 == 0x0101010101010101 {
+								x += 8
+								continue
 							}
+							lx := x - rx0
+							z_raw_v := intrinsics.unaligned_load((^F8)(&cur[lx]))
+							oc := simd.max(z_raw_v, zero)
+							ol := simd.max(intrinsics.unaligned_load((^F8)(&cur[lx - 1])), zero)
+							or_ := simd.max(intrinsics.unaligned_load((^F8)(&cur[lx + 1])), zero)
+							ou := simd.max(intrinsics.unaligned_load((^F8)(&up[lx])), zero)
+							od := simd.max(intrinsics.unaligned_load((^F8)(&dn[lx])), zero)
+							rate_a: [8]f32
+							if fast_no_bodies {
+								pos := (oc + intrinsics.unaligned_load((^F8)(&uplift[c]))*F8(left) - F8(rise)) - intrinsics.unaligned_load((^F8)(&base[c])) - F8(STACK_LO)
+								idx_a := simd.to_array(cast(I8)simd.clamp(pos, zero, F8(STACK_LEN - 1)))
+								#unroll for j in 0..<8 do rate_a[j] = claw[idx_a[j]]
+							} else if fast_bodies {
+								pos := (oc + intrinsics.unaligned_load((^F8)(&uplift[c]))*F8(left) - F8(rise)) - intrinsics.unaligned_load((^F8)(&base[c])) - F8(STACK_LO)
+								idx_a := simd.to_array(cast(I8)simd.clamp(pos, zero, F8(STACK_LEN - 1)))
+								w := c >> 6
+								sh := uint(c & 63)
+								rmask := (rbits[w] >> sh) & 0xFF
+								if sh > 56 do rmask |= (rbits[w + 1] << (64 - sh)) & 0xFF
+								if rmask == 0 {
+									#unroll for j in 0..<8 do rate_a[j] = claw[idx_a[j]]
+								} else {
+									oc_a := simd.to_array(oc)
+									#unroll for j in 0..<8 {
+										rate_a[j] = claw[idx_a[j]] if (rmask & (u64(1) << uint(j))) == 0 else wear(g, c + j, oc_a[j]).creep
+									}
+								}
+							} else {
+								oc_a := simd.to_array(oc)
+								#unroll for j in 0..<8 do rate_a[j] = wear(g, c + j, oc_a[j]).creep
+							}
+							rate := simd.from_array(rate_a)
+							if keep {
+								slid_v := intrinsics.unaligned_load((^F8)(&slid_arr[c]))
+								rate = simd.select(simd.lanes_gt(slid_v, F8(0.5)), slid_creep, rate)
+							}
+							mantle := F8(base_mantle)
+							if has_mantle do mantle = mantle + F8(0.14)*intrinsics.unaligned_load((^F8)(&weath[c]))
+							need_blend := simd.lanes_gt(mantle, rate)
+							if simd.reduce_or(need_blend) != 0 {
+								ax := simd.abs(or_ - ol)
+								ay := simd.abs(od - ou)
+								p_v := simd.max(ax, ay)
+								q_v := simd.min(ax, ay)
+								p_nz := simd.lanes_ne(p_v, zero)
+								r := q_v/simd.select(p_nz, p_v, one)
+								hyp := simd.select(p_nz, p_v*simd.sqrt(one + r*r), zero)
+								t := simd.clamp((hyp/F8(two_d) - F8(0.7))/inv_span, zero, one)
+								ss := t*t*(F8(3) - F8(2)*t)
+								rate = simd.select(need_blend, mantle*(one - ss) + rate*ss, rate)
+							}
+							res := simd.max(oc + F8(k)*rate*(ol + or_ + ou + od - F8(4)*oc), F8(0.02))
+							if s8 == 0 {
+								intrinsics.unaligned_store((^F8)(&z[c]), res)
+							} else {
+								sea_mask := simd.lanes_ne(cast(U8)intrinsics.unaligned_load((^B8)(&sea[c])), U8(0))
+								intrinsics.unaligned_store((^F8)(&z[c]), simd.select(sea_mask, z_raw_v, res))
+							}
+							x += 8
 						}
-					} else {
-						oc_a := simd.to_array(oc)
-						#unroll for j in 0..<8 do rate_a[j] = wear(g, c + j, oc_a[j]).creep
+						for ; x < x_end; x += 1 {
+							c := row + x
+							if sea[c] do continue
+							lx := x - rx0
+							oc := max(cur[lx], 0)
+							ol := max(cur[lx - 1], 0)
+							or_ := max(cur[lx + 1], 0)
+							ou := max(up[lx], 0)
+							od := max(dn[lx], 0)
+							rate := wear(g, c, oc).creep
+							mantle := base_mantle
+							if has_mantle do mantle += 0.14*weath[c]
+							if mantle > rate do rate = math.lerp(mantle, rate, smoothstep(0.7, 1.2, math.hypot(or_ - ol, od - ou)/two_d))
+							z[c] = max(oc + k*rate*(ol + or_ + ou + od - 4*oc), 0.02)
+						}
 					}
-					rate := simd.from_array(rate_a)
-					mantle := F8(base_mantle)
-					if has_mantle do mantle = mantle + F8(0.14)*intrinsics.unaligned_load((^F8)(&weath[c]))
-					need_blend := simd.lanes_gt(mantle, rate)
-					if simd.reduce_or(need_blend) != 0 {
-						ax := simd.abs(or_ - ol)
-						ay := simd.abs(od - ou)
-						p := simd.max(ax, ay)
-						q := simd.min(ax, ay)
-						p_nz := simd.lanes_ne(p, zero)
-						r := q/simd.select(p_nz, p, one)
-						hyp := simd.select(p_nz, p*simd.sqrt(one + r*r), zero)
-						t := simd.clamp((hyp/F8(two_d) - F8(0.7))/inv_span, zero, one)
-						ss := t*t*(F8(3) - F8(2)*t)
-						rate = simd.select(need_blend, mantle*(one - ss) + rate*ss, rate)
+					if y < sy1 {
+						up, cur = cur, up
+						mem.copy(cur, &z[(y + 1)*n + rx0], rw*size_of(f32))
 					}
-					res := simd.max(oc + F8(k)*rate*(ol + or_ + ou + od - F8(4)*oc), F8(0.02))
-					if s8 == 0 {
-						intrinsics.unaligned_store((^F8)(&dst[c]), res)
-					} else {
-						sea_mask := simd.lanes_ne(cast(U8)intrinsics.unaligned_load((^B8)(&sea[c])), U8(0))
-						intrinsics.unaligned_store((^F8)(&dst[c]), simd.select(sea_mask, z_raw_v, res))
-					}
-					x += 8
-				}
-				for ; x < x_end; x += 1 {
-					c := row + x
-					if sea[c] {
-						dst[c] = src[c]
-						continue
-					}
-					oc := max(src[c], 0)
-					ol := max(src[c - 1], 0)
-					or_ := max(src[c + 1], 0)
-					ou := max(src[c - n], 0)
-					od := max(src[c + n], 0)
-					rate := wear(g, c, oc).creep
-					mantle := base_mantle
-					if has_mantle do mantle += 0.14*weath[c]
-					if mantle > rate do rate = math.lerp(mantle, rate, smoothstep(0.7, 1.2, math.hypot(or_ - ol, od - ou)/two_d))
-					dst[c] = max(oc + k*rate*(ol + or_ + ou + od - 4*oc), 0.02)
 				}
 			}
 		})
-		// Copy only active land row spans back to g.z (skipping all open ocean).
-		n := g.n
-		llo, lhi := raw_data(g.land_lo), raw_data(g.land_hi)
-		z_raw, f_raw := raw_data(g.z), raw_data(g.creep_tmp)
-		#no_bounds_check for y in y0..=y1 {
-			x0 := max(int(llo[y]), 1)
-			x1 := min(int(lhi[y]), n - 2)
-			if x0 <= x1 {
-				off := y*n + x0
-				mem.copy(&z_raw[off], &f_raw[off], (x1 - x0 + 1)*size_of(f32))
-			}
-		}
 		return
 	}
+	Creep :: struct { g: ^Grid, k: f32, y0: int, active_only: bool }
 	g.fill_valid = false
 	cr := Creep{g, k_val, 0, false}
 	for _ in 0..<rounds {
@@ -1404,39 +1854,46 @@ Land_Table :: struct {
 	w:              int,
 }
 
-land_table_build :: proc(g: ^Grid, lt: ^Land_Table, allocator := context.allocator) #no_bounds_check {
+land_table_build :: proc(g: ^Grid, lt: ^Land_Table, allocator := context.allocator, min_dirty_y := 0) #no_bounds_check {
 	n := g.n
 	x0, y0, x1, y1 := 0, 0, n - 1, n - 1
 	has_spans := g.spans_valid
 	if has_spans {
 		x0, y0, x1, y1 = g.lx0, g.ly0, g.lx1, g.ly1
 	}
-	lt.x0, lt.y0, lt.x1, lt.y1 = x0, y0, x1, y1
 	if x0 > x1 || y0 > y1 {
-		lt.w = 0
+		lt.x0, lt.y0, lt.x1, lt.y1, lt.w = x0, y0, x1, y1, 0
 		return
 	}
 	bw := x1 - x0 + 1
 	bh := y1 - y0 + 1
 	w := bw + 1
-	lt.w = w
 	need := (bh + 1)*w
-	if len(lt.data) < need {
-		if allocator == context.allocator do delete(lt.data)
-		lt.data = make([]i32, need, allocator)
+	same_box := lt.w == w && lt.x0 == x0 && lt.y0 == y0 && lt.x1 == x1 && lt.y1 == y1 && len(lt.data) >= need
+	lt.x0, lt.y0, lt.x1, lt.y1, lt.w = x0, y0, x1, y1, w
+	ry_start := 0
+	if same_box && min_dirty_y > y0 {
+		ry_start = min(min_dirty_y - y0, bh)
+		if ry_start >= bh do return
+	} else {
+		if len(lt.data) < need {
+			if allocator == context.allocator do delete(lt.data)
+			lt.data = make([]i32, need, allocator)
+		}
+		mem.zero(raw_data(lt.data), w*size_of(i32))
 	}
 	d := raw_data(lt.data)
-	mem.zero(d, w*size_of(i32))
 	sea := raw_data(g.sea)
+	has_row_spans := has_spans && g.land_lo != nil
 	llo := raw_data(g.land_lo)
 	lhi := raw_data(g.land_hi)
-	for ry in 0..<bh {
+	for ry in ry_start..<bh {
 		y := y0 + ry
 		prev := d[ry*w:]
 		curr := d[(ry + 1)*w:]
 		curr[0] = 0
 		lx_a, lx_b := 0, bw - 1
-		if has_spans {
+		if has_row_spans {
 			lx_a = max(int(llo[y]) - x0, 0)
 			lx_b = min(int(lhi[y]) - x0, bw - 1)
 		}
@@ -1552,26 +2009,6 @@ order_find_oi :: #force_inline proc(order: [^]i32, fill: [^]f32, olen: int, c: i
 	return -1
 }
 
-@(private="file")
-sort_u64 :: proc(a: []u64) #no_bounds_check {
-	n := len(a)
-	if n <= 1 do return
-	p := raw_data(a)
-	gaps := [8]int{701, 301, 132, 57, 23, 10, 4, 1}
-	for g in gaps {
-		if g >= n do continue
-		for i := g; i < n; i += 1 {
-			v := p[i]
-			j := i
-			for j >= g && p[j - g] > v {
-				p[j] = p[j - g]
-				j -= g
-			}
-			p[j] = v
-		}
-	}
-}
-
 coast :: proc(g: ^Grid, dt: f32) #no_bounds_check {
 	n := g.n
 	dm := fast_div_make(n)
@@ -1582,14 +2019,15 @@ coast :: proc(g: ^Grid, dt: f32) #no_bounds_check {
 		for c in 0..<n*n do if g.sea[c] {
 			g.z[c] += f32(sh.bank)*g.uplift[c]*g.lift*dt
 			if g.z[c] > -REEF_DEPTH && g.z[c] < -REEF_TOP do g.z[c] = min(g.z[c] + f32(sh.reef)*dt, -REEF_TOP)
-			if g.z[c] > 0 do g.sea[c], g.cut[c] = false, 0
+			if g.z[c] > 0 do g.sea[c], g.ec[c].cut = false, 0
 		}
 		if g.spans_valid do grid_update_spans(g)
 		g.shore_valid = false
 	}
 	if g.sea_dirty || g.land_tbl.w == 0 {
-		land_table_build(g, &g.land_tbl)
+		land_table_build(g, &g.land_tbl, context.allocator, g.sea_dirty_y)
 		g.sea_dirty = false
+		g.sea_dirty_y = n
 	}
 	lt := &g.land_tbl
 	fast_shore := g.shore_valid && g.fill_valid && g.spans_valid && g.ly0 > 0 && g.ly1 < n - 1 && g.lx0 > 0 && g.lx1 < n - 1
@@ -1668,20 +2106,17 @@ coast :: proc(g: ^Grid, dt: f32) #no_bounds_check {
 	z_raw := raw_data(g.z)
 	sea_raw := raw_data(g.sea)
 	next_raw := raw_data(g.next)
-	cut_raw := raw_data(g.cut)
-	face_raw := raw_data(g.face)
+	ec_raw := raw_data(g.ec)
 	weath_raw := raw_data(g.weathered)
 	if len(g.dirty_stamp) < n*n {
-		delete(g.dirty_stamp); delete(g.max_col_z)
-		g.dirty_stamp = make([]i32, n*n)
-		g.max_col_z = make([]f32, n*n)
+		sparse_free(g.dirty_stamp); sparse_free(g.max_col_z)
+		g.dirty_stamp = sparse_make(i32, n*n)
+		g.max_col_z = sparse_make(f32, n*n)
 	}
-	Shore_Entry :: struct { c, oi: i32 }
 	Shore_Info  :: struct { exposed, cut_add, hi_z, lo_z, erodes: f32 }
 	need_silt := region.shape.silt != 0
 	mouth_list := make([dynamic]i32, 0, 256, context.temp_allocator)
 	area_raw := raw_data(g.area)
-	load_raw := raw_data(g.load)
 	g.dirty_seq += 1
 	stamp := g.dirty_seq
 	dstamp := raw_data(g.dirty_stamp)
@@ -1689,39 +2124,33 @@ coast :: proc(g: ^Grid, dt: f32) #no_bounds_check {
 	any_collapsed := false
 
 	if fast_shore {
-		// Zero-g.order-scan path: evaluate shore cells directly from route_seed's g.shore_buf,
-		// locate each shore cell's exact g.order index via O(log n) binary search on g.fill,
-		// sort by g.order index, and merge any newly exposed collapse neighbours via a tiny min-heap.
+		// Zero-g.order-scan & zero-sort path: route_flood_soa already emitted g.shore_buf in exact
+		// g.order order with exact oi! Only rare newly-exposed collapse neighbours use pending heap.
 		if len(g.shore_stamp) < n*n {
-			delete(g.shore_stamp)
-			g.shore_stamp = make([]i32, n*n)
+			sparse_free(g.shore_stamp)
+			g.shore_stamp = sparse_make(i32, n*n)
 		}
 		g.shore_seq += 1
 		sstamp := g.shore_seq
 		m_sh := len(g.shore_buf)
 		shore_info := make([]Shore_Info, m_sh, context.temp_allocator)
-		perm := make([]u64, m_sh, context.temp_allocator)
 		if m_sh > 0 {
 			Fast_Cliff_Ctx :: struct {
 				g:       ^Grid,
 				lt:      ^Land_Table,
-				sbuf:    [^]i32,
+				sbuf:    [^]Shore_Entry,
 				info:    [^]Shore_Info,
-				perm:    [^]u64,
 				sstamp:  i32,
 				dm:      Fast_Div,
 				r, back: int,
 				ahead:   [2]int,
 				dt:      f32,
 			}
-			fctx := Fast_Cliff_Ctx{g, lt, raw_data(g.shore_buf), raw_data(shore_info), raw_data(perm), sstamp, dm, r, back, ahead, dt}
+			fctx := Fast_Cliff_Ctx{g, lt, raw_data(g.shore_buf), raw_data(shore_info), sstamp, dm, r, back, ahead, dt}
 			part := m_sh if m_sh < 512 else max(m_sh/16, 64)
 			shared(m_sh, part, &fctx, proc(cc: ^Fast_Cliff_Ctx, lo, hi: int) {
 				g, n, back, dt := cc.g, cc.g.n, cc.back, cc.dt
 				z_raw := raw_data(g.z)
-				fill_raw := raw_data(g.fill)
-				order_raw := raw_data(g.order)
-				olen := len(g.order)
 				uplift_raw := raw_data(g.uplift)
 				base_raw := raw_data(g.base)
 				bodies_raw := raw_data(g.bodies)
@@ -1733,11 +2162,8 @@ coast :: proc(g: ^Grid, dt: f32) #no_bounds_check {
 				fast_no_bodies := bodies_raw == nil && !g.keep && elaw != nil
 				fast_bodies := bodies_raw != nil && rbits != nil && rocks.cover == nil && !g.keep && elaw != nil
 				#no_bounds_check for idx in lo..<hi {
-					ci := cc.sbuf[idx]
-					c := int(ci)
+					c := int(cc.sbuf[idx].c)
 					ss_raw[c] = sstamp
-					oi := order_find_oi(order_raw, fill_raw, olen, ci)
-					cc.perm[idx] = (u64(u32(oi)) << 32) | u64(u32(idx))
 					x, y := fast_divmod(c, cc.dm)
 					exposed := exposure_lt(cc.lt, n, x, y, cc.r, cc.ahead)
 					cut_add, hi_z, lo_z, erodes: f32
@@ -1754,7 +2180,6 @@ coast :: proc(g: ^Grid, dt: f32) #no_bounds_check {
 					cc.info[idx] = {exposed, cut_add, hi_z, lo_z, erodes}
 				}
 			})
-			sort_u64(perm)
 		}
 		sbuf := raw_data(g.shore_buf)
 		ss_raw := raw_data(g.shore_stamp)
@@ -1804,29 +2229,28 @@ coast :: proc(g: ^Grid, dt: f32) #no_bounds_check {
 			c: int
 			oi: i32
 			exposed: f32
-			if len(pending) == 0 || (si < m_sh && i32(perm[si] >> 32) < pending[0].oi) {
-				pv := perm[si]
+			if len(pending) == 0 || (si < m_sh && sbuf[si].oi < pending[0].oi) {
+				se := sbuf[si]
+				inf := shore_info[si]
 				si += 1
-				oi = i32(pv >> 32)
-				pre_idx := int(u32(pv))
-				c = int(sbuf[pre_idx])
-				inf := shore_info[pre_idx]
+				oi = se.oi
+				c = int(se.c)
 				exposed = inf.exposed
 				if exposed >= SHELTER {
 					if !any_collapsed || dstamp[c] != stamp {
-						cut_raw[c] += inf.cut_add
+						ec_raw[c].cut += inf.cut_add
 					} else {
 						new_lo := min(inf.lo_z, f32(-PLATFORM))
 						if mcolz[c] < inf.hi_z {
 							if new_lo == inf.lo_z {
-								cut_raw[c] += inf.cut_add
+								ec_raw[c].cut += inf.cut_add
 							} else {
-								cut_raw[c] += WAVES*dt*exposed*inf.erodes*min(-new_lo/WAVE_BASE, 1)/(inf.hi_z + PLATFORM)
+								ec_raw[c].cut += WAVES*dt*exposed*inf.erodes*min(-new_lo/WAVE_BASE, 1)/(inf.hi_z + PLATFORM)
 							}
 						} else {
 							x, y := fast_divmod(c, dm)
 							hi_z, lo_z := box_hi_lo(z_raw, n, x, y, back)
-							cut_raw[c] += WAVES*dt*exposed*inf.erodes*min(-lo_z/WAVE_BASE, 1)/(hi_z + PLATFORM)
+							ec_raw[c].cut += WAVES*dt*exposed*inf.erodes*min(-lo_z/WAVE_BASE, 1)/(hi_z + PLATFORM)
 						}
 					}
 				}
@@ -1845,11 +2269,12 @@ coast :: proc(g: ^Grid, dt: f32) #no_bounds_check {
 					} else {
 						erodes = wear(g, c, 0.5).erodes
 					}
-					cut_raw[c] += WAVES*dt*exposed*erodes*min(-lo_z/WAVE_BASE, 1)/(hi_z + PLATFORM)
+					ec_raw[c].cut += WAVES*dt*exposed*erodes*min(-lo_z/WAVE_BASE, 1)/(hi_z + PLATFORM)
 				}
 			}
-			if cut_raw[c] >= g.d {
+			if ec_raw[c].cut >= g.d {
 				x, y := fast_divmod(c, dm)
+				if y < g.sea_dirty_y do g.sea_dirty_y = y
 				old_z := z_raw[c]
 				z_raw[c], sea_raw[c], weath_raw[c], next_raw[c] = -PLATFORM, true, 0, -1
 				for o in OFFSETS {
@@ -1877,14 +2302,15 @@ coast :: proc(g: ^Grid, dt: f32) #no_bounds_check {
 				}
 				any_collapsed = true
 			}
-			face_raw[c] = 1 + smoothstep(SHELTER, 0.2, exposed)
-			if need_silt && next_raw[c] == -1 && area_raw[c] >= CHANNEL_AREA && load_raw[c] > 0 {
+			ec_raw[c].face = 1 + smoothstep(SHELTER, 0.2, exposed)
+			if need_silt && next_raw[c] == -1 && area_raw[c] >= CHANNEL_AREA && ec_raw[c].load > 0 {
 				append(&mouth_list, i32(c))
 			}
 		}
 		if any_collapsed {
 			g.sea_dirty = true
 			g.shore_valid = false
+			g.shore_seeds_valid = false
 		}
 	} else {
 	// Fallback path (reef/bank steps or border land): collect shore cells from g.order.
@@ -1977,29 +2403,30 @@ coast :: proc(g: ^Grid, dt: f32) #no_bounds_check {
 		exposed := inf.exposed
 		if exposed >= SHELTER {
 			if !any_collapsed || dstamp[c] != stamp {
-				cut_raw[c] += inf.cut_add
+				ec_raw[c].cut += inf.cut_add
 			} else {
 				new_lo := min(inf.lo_z, f32(-PLATFORM))
 				if mcolz[c] < inf.hi_z {
 					if new_lo == inf.lo_z {
-						cut_raw[c] += inf.cut_add
+						ec_raw[c].cut += inf.cut_add
 					} else {
-						cut_raw[c] += WAVES*dt*exposed*inf.erodes*min(-new_lo/WAVE_BASE, 1)/(inf.hi_z + PLATFORM)
+						ec_raw[c].cut += WAVES*dt*exposed*inf.erodes*min(-new_lo/WAVE_BASE, 1)/(inf.hi_z + PLATFORM)
 					}
 				} else {
 					x, y := fast_divmod(c, dm)
 					hi_z, lo_z := box_hi_lo(z_raw, n, x, y, back)
-					cut_raw[c] += WAVES*dt*exposed*inf.erodes*min(-lo_z/WAVE_BASE, 1)/(hi_z + PLATFORM)
+					ec_raw[c].cut += WAVES*dt*exposed*inf.erodes*min(-lo_z/WAVE_BASE, 1)/(hi_z + PLATFORM)
 				}
 			}
 		}
-		if cut_raw[c] >= g.d {
+		if ec_raw[c].cut >= g.d {
 			x, y := fast_divmod(c, dm)
+			if y < g.sea_dirty_y do g.sea_dirty_y = y
 			collapse_cell(c, x, y, n, back, stamp, z_raw, sea_raw, weath_raw, next_raw, seen, dstamp, mcolz, &new_shore)
 			any_collapsed = true
 		}
-		face_raw[c] = 1 + smoothstep(SHELTER, 0.2, exposed)
-		if need_silt && next_raw[c] == -1 && area_raw[c] >= CHANNEL_AREA && load_raw[c] > 0 {
+		ec_raw[c].face = 1 + smoothstep(SHELTER, 0.2, exposed)
+		if need_silt && next_raw[c] == -1 && area_raw[c] >= CHANNEL_AREA && ec_raw[c].load > 0 {
 			append(&mouth_list, se.c)
 		}
 		if new_shore {
@@ -2027,19 +2454,19 @@ coast :: proc(g: ^Grid, dt: f32) #no_bounds_check {
 				exposed = inf.exposed
 				if exposed >= SHELTER {
 					if dstamp[c] != stamp {
-						cut_raw[c] += inf.cut_add
+						ec_raw[c].cut += inf.cut_add
 					} else {
 						new_lo := min(inf.lo_z, f32(-PLATFORM))
 						if mcolz[c] < inf.hi_z {
 							if new_lo == inf.lo_z {
-								cut_raw[c] += inf.cut_add
+								ec_raw[c].cut += inf.cut_add
 							} else {
-								cut_raw[c] += WAVES*dt*exposed*inf.erodes*min(-new_lo/WAVE_BASE, 1)/(inf.hi_z + PLATFORM)
+								ec_raw[c].cut += WAVES*dt*exposed*inf.erodes*min(-new_lo/WAVE_BASE, 1)/(inf.hi_z + PLATFORM)
 							}
 						} else {
 							x, y := fast_divmod(c, dm)
 							hi_z, lo_z := box_hi_lo(z_raw, n, x, y, back)
-							cut_raw[c] += WAVES*dt*exposed*inf.erodes*min(-lo_z/WAVE_BASE, 1)/(hi_z + PLATFORM)
+							ec_raw[c].cut += WAVES*dt*exposed*inf.erodes*min(-lo_z/WAVE_BASE, 1)/(hi_z + PLATFORM)
 						}
 					}
 				}
@@ -2055,16 +2482,17 @@ coast :: proc(g: ^Grid, dt: f32) #no_bounds_check {
 					} else {
 						erodes = wear(g, c, 0.5).erodes
 					}
-					cut_raw[c] += WAVES*dt*exposed*erodes*min(-lo_z/WAVE_BASE, 1)/(hi_z + PLATFORM)
+					ec_raw[c].cut += WAVES*dt*exposed*erodes*min(-lo_z/WAVE_BASE, 1)/(hi_z + PLATFORM)
 				}
 			}
-			if cut_raw[c] >= g.d {
+			if ec_raw[c].cut >= g.d {
 				x, y := fast_divmod(c, dm)
+				if y < g.sea_dirty_y do g.sea_dirty_y = y
 				collapse_cell(c, x, y, n, back, stamp, z_raw, sea_raw, weath_raw, next_raw, seen, dstamp, mcolz, &new_shore)
 				any_collapsed = true
 			}
-			face_raw[c] = 1 + smoothstep(SHELTER, 0.2, exposed)
-			if need_silt && next_raw[c] == -1 && area_raw[c] >= CHANNEL_AREA && load_raw[c] > 0 {
+			ec_raw[c].face = 1 + smoothstep(SHELTER, 0.2, exposed)
+			if need_silt && next_raw[c] == -1 && area_raw[c] >= CHANNEL_AREA && ec_raw[c].load > 0 {
 				append(&mouth_list, ci)
 			}
 		}
@@ -2072,21 +2500,22 @@ coast :: proc(g: ^Grid, dt: f32) #no_bounds_check {
 	if any_collapsed {
 		g.sea_dirty = true
 		g.shore_valid = false
+		g.shore_seeds_valid = false
 	}
 	}
 
 	// Follow each stream's load through the connected, sheltered water of its bay.
 	if !need_silt do return
-	if g.reached == nil do g.reached = make([]i32, n*n)
+	if g.reached == nil do g.reached = sparse_make(i32, n*n)
 	silt_f := f32(region.shape.silt)
 	// Note: if any non-shore border cell could have next == -1 (only in non-island tests), fall back.
 	if g.spans_valid && g.ly0 > 0 && g.ly1 < n - 1 && g.lx0 > 0 && g.lx1 < n - 1 {
 		for ci in mouth_list {
-			bay_fill_lt(g, lt, ci, load_raw[ci]*silt_f, r, ahead, &g.bed)
+			bay_fill_lt(g, lt, ci, ec_raw[ci].load*silt_f, r, ahead, &g.bed)
 		}
 	} else {
-		for ci in g.order do if next_raw[ci] == -1 && area_raw[ci] >= CHANNEL_AREA && load_raw[ci] > 0 {
-			bay_fill_lt(g, lt, ci, load_raw[ci]*silt_f, r, ahead, &g.bed)
+		for ci in g.order do if next_raw[ci] == -1 && area_raw[ci] >= CHANNEL_AREA && ec_raw[ci].load > 0 {
+			bay_fill_lt(g, lt, ci, ec_raw[ci].load*silt_f, r, ahead, &g.bed)
 		}
 	}
 }
@@ -2169,19 +2598,49 @@ bay_fill_lt :: proc(g: ^Grid, lt: ^Land_Table, mouth: i32, load: f32, r: int, ah
 		if sum > need do hi = end
 		else do lo = end
 	}
+	ec_raw := raw_data(g.ec)
 	for p in bed^ {
 		z_raw[p.c] += p.thickness*smoothstep(0, FRONT, lo - p.distance)
 		if z_raw[p.c] > 0 {
 			sea_raw[p.c] = false
-			if g.spans_valid {
-				px, py := fast_divmod(p.c, dm)
-				grid_expand_land(g, px, py)
+			g.shore_seeds_valid = false
+			px, py := fast_divmod(p.c, dm)
+			if ec_raw != nil && ec_raw[p.c].soft == 0 {
+				grid_init_cell(g, p.c, px, py)
 			}
+			if g.spans_valid do grid_expand_land(g, px, py)
 		} else if z_raw[p.c] > -WAVE_BASE && g.spans_valid {
 			px, py := fast_divmod(p.c, dm)
 			grid_expand_shallow(g, px, py)
 		}
 	}
+}
+
+// Lazily initialize rock/uplift/soft/ec for a deep sea cell skipped during refine() if bay silt raises it to land.
+@(private="file")
+grid_init_cell :: proc(g: ^Grid, c, x, y: int) #no_bounds_check {
+	n := g.n
+	d64, half := f64(g.d), region.size/2
+	px, pz := (f64(x) + 0.5)*d64 - half, (f64(y) + 0.5)*d64 - half
+	s := shore(px, pz, true)
+	soft := math.exp(0.8*(hash01(i32(x), i32(y), seed + 6 + u32(n)) - 0.5))
+	has_faults := false
+	for body in rocks.bodies do if body.what == .Fault { has_faults = true; break }
+	weak := rock_weak(px, pz) if has_faults else f32(1)
+	if rocks.cover == nil do soft *= weak
+	u := rock_base(px, pz, LAND_CELL)
+	g.base[c] = u.base
+	ec_base := u.base
+	if g.bodies != nil {
+		g.bodies[c] = {u.cover, u.roof, u.body, weak}
+		if u.roof != NO_ROOF {
+			if g.roof_bits != nil do g.roof_bits[c >> 6] |= u64(1) << uint(c & 63)
+			ec_base = 1e30
+		}
+	}
+	up := uplift_at(px, pz, s)
+	g.uplift[c] = up
+	g.ec[c] = {soft = soft, uplift = up, base = ec_base, nlen = g.d, face = 1}
 }
 
 // Distance by water round headlands, in metres between the same nodes the stream ran down.
@@ -2254,14 +2713,17 @@ bay_fill :: proc(g: ^Grid, mouth: i32, load: f32, r: int, ahead: [2]int, bed: ^[
 		if sum > need do hi = end
 		else do lo = end
 	}
+	ec_raw := raw_data(g.ec)
 	for p in bed^ {
 		z_raw[p.c] += p.thickness*smoothstep(0, FRONT, lo - p.distance)
 		if z_raw[p.c] > 0 {
 			sea_raw[p.c] = false
-			if g.spans_valid {
-				px, py := fast_divmod(p.c, dm)
-				grid_expand_land(g, px, py)
+			g.shore_seeds_valid = false
+			px, py := fast_divmod(p.c, dm)
+			if ec_raw != nil && ec_raw[p.c].soft == 0 {
+				grid_init_cell(g, p.c, px, py)
 			}
+			if g.spans_valid do grid_expand_land(g, px, py)
 		} else if z_raw[p.c] > -WAVE_BASE && g.spans_valid {
 			px, py := fast_divmod(p.c, dm)
 			grid_expand_shallow(g, px, py)
@@ -2283,24 +2745,21 @@ refine :: proc(coarse: ^Grid) -> ^Grid {
 	n := coarse.n*2
 	g := new(Grid)
 	g.n, g.d, g.left = n, f32(region.size)/f32(n), coarse.left
-	g.block = make([]u8, 10*room(n, f32) + room(n, i32) + room(n, [2]f32) + 2*room(n, bool))
-	b, at := g.block, 0
-	g.z, g.fill, g.area = carve(b, &at, n, f32), carve(b, &at, n, f32), carve(b, &at, n, f32)
-	g.uplift, g.soft, g.base, g.cut, g.face, g.load = carve(b, &at, n, f32), carve(b, &at, n, f32), carve(b, &at, n, f32), carve(b, &at, n, f32), carve(b, &at, n, f32), carve(b, &at, n, f32)
-	g.weathered = carve(b, &at, n, f32)
-	if rocks_held() {
-		g.bodies = make([]Grid_Body, n*n)
-		g.roof_bits = make([]u64, (n*n + 63) >> 6)
-	}
-	g.next, g.jitter, g.seen, g.sea = carve(b, &at, n, i32), carve(b, &at, n, [2]f32), carve(b, &at, n, bool), carve(b, &at, n, bool)
-	mem.set(raw_data(g.next), 0xFF, n*n*size_of(i32))
+	grid_alloc_blocks(g)
 
 	has_faults := false
 	for body in rocks.bodies do if body.what == .Fault { has_faults = true; break }
-	// Deep open-sea cells (<= -150 m in the coarse 5x5 neighbourhood) can skip rock_base/uplift/soft
-	// whenever no bank uplift or reef growth applies, EXCEPT inside the conservative bounding box
-	// of any future vents (phases with cell <= g.d).
+	// Deep open-sea cells can skip rock_base/uplift/soft/ec at -25 m whenever no bank uplift,
+	// reef growth, or future sea drop applies (even with silt != 0: bay_fill_lt lazily initializes
+	// any rare cell that silt raises above 0, while jitter/steps stay initialized to -150 m).
 	can_skip_deep := region.shape.bank == 0 && region.shape.reef == 0
+	cum_sea, min_future_sea := f32(0), f32(0)
+	for p in region.history do if f32(p.cell) <= g.d {
+		cum_sea += p.sea
+		min_future_sea = min(min_future_sea, cum_sea)
+	}
+	skip_z_rock := f32(0) if (can_skip_deep && min_future_sea >= 0) else f32(-150)
+	skip_z_steps := f32(-25) if (can_skip_deep && min_future_sea >= 0 && region.shape.silt == 0) else f32(-150)
 	vx0, vy0, vx1, vy1 := n, n, -1, -1
 	if can_skip_deep {
 		sh := region.shape
@@ -2326,7 +2785,8 @@ refine :: proc(coarse: ^Grid) -> ^Grid {
 	// skip noise() + bilinear lerp with 100% bit-identical results (warp is in [-0.8, +0.8], so
 	// fine cells at 2*cx..2*cx+1 only ever sample coarse cells in cx-2..cx+2).
 	m := coarse.n
-	flat_coarse := make([]bool, m*m, context.temp_allocator)
+	flat_coarse := make([]bool, m*m)
+	defer delete(flat_coarse)
 	{
 		cz := raw_data(coarse.z)
 		fc := raw_data(flat_coarse)
@@ -2347,21 +2807,20 @@ refine :: proc(coarse: ^Grid) -> ^Grid {
 			}
 		}
 	}
-	Ref_Ctx :: struct { g, coarse: ^Grid, flat_coarse: []bool, has_faults, can_skip_deep: bool, vx0, vy0, vx1, vy1: int }
-	rctx := Ref_Ctx{g, coarse, flat_coarse, has_faults, can_skip_deep, vx0, vy0, vx1, vy1}
+	Ref_Ctx :: struct { g, coarse: ^Grid, flat_coarse: []bool, has_faults, can_skip_deep: bool, skip_z_rock, skip_z_steps: f32, vx0, vy0, vx1, vy1: int }
+	rctx := Ref_Ctx{g, coarse, flat_coarse, has_faults, can_skip_deep, skip_z_rock, skip_z_steps, vx0, vy0, vx1, vy1}
 	shared(g.n, rows(g.n), &rctx, proc(rc: ^Ref_Ctx, lo, hi: int) {
 		g, coarse := rc.g, rc.coarse
 		n, m := g.n, coarse.n
 		cz := raw_data(coarse.z)
-		cface := raw_data(coarse.face)
+		cec := raw_data(coarse.ec)
 		cweath := raw_data(coarse.weathered)
 		fc_raw := raw_data(rc.flat_coarse)
 		gz := raw_data(g.z)
 		gsea := raw_data(g.sea)
-		gface := raw_data(g.face)
+		gec := raw_data(g.ec)
 		gweath := raw_data(g.weathered)
 		gjit := raw_data(g.jitter)
-		gsoft := raw_data(g.soft)
 		gbase := raw_data(g.base)
 		guplift := raw_data(g.uplift)
 		gbodies := raw_data(g.bodies)
@@ -2373,6 +2832,8 @@ refine :: proc(coarse: ^Grid) -> ^Grid {
 		has_bodies := g.bodies != nil
 		has_faults := rc.has_faults
 		can_skip_deep := rc.can_skip_deep
+		skip_z_rock := rc.skip_z_rock
+		skip_z_steps := rc.skip_z_steps
 		vx0, vy0, vx1, vy1 := rc.vx0, rc.vy0, rc.vx1, rc.vy1
 		wx_nc, wz_nc: Noise_Cache
 		sh_nc: [4]Noise_Cache
@@ -2411,15 +2872,18 @@ refine :: proc(coarse: ^Grid) -> ^Grid {
 				in_vent := in_vy && x >= vx0 && x <= vx1
 				if fc_raw[cy_row + cx] {
 					z = cz[cy_row + cx]
-					if can_skip_deep && !in_vent && z <= -150 {
+					if can_skip_deep && !in_vent && z <= skip_z_rock {
 						gsea[c] = true
 						gz[c] = z
-						gface[c] = 1
-						near_vent := y >= vy0 - 1 && y <= vy1 + 1 && x >= vx0 - 1 && x <= vx1 + 1
-						if near_vent || !(fc_raw[cy_row + cx - 1] && fc_raw[cy_row + cx + 1] &&
-							fc_raw[cy_row - m + cx - 1] && fc_raw[cy_row - m + cx] && fc_raw[cy_row - m + cx + 1] &&
-							fc_raw[cy_row + m + cx - 1] && fc_raw[cy_row + m + cx] && fc_raw[cy_row + m + cx + 1]) {
+						if z > skip_z_steps {
 							gjit[c] = [2]f32{hash01(ix, iy, s7) - 0.5, hash01(ix, iy, s8) - 0.5}*0.9
+						} else {
+							near_vent := y >= vy0 - 1 && y <= vy1 + 1 && x >= vx0 - 1 && x <= vx1 + 1
+							if near_vent || !(fc_raw[cy_row + cx - 1] && fc_raw[cy_row + cx + 1] &&
+								fc_raw[cy_row - m + cx - 1] && fc_raw[cy_row - m + cx] && fc_raw[cy_row - m + cx + 1] &&
+								fc_raw[cy_row + m + cx - 1] && fc_raw[cy_row + m + cx] && fc_raw[cy_row + m + cx + 1]) {
+								gjit[c] = [2]f32{hash01(ix, iy, s7) - 0.5, hash01(ix, iy, s8) - 0.5}*0.9
+							}
 						}
 						continue
 					}
@@ -2435,14 +2899,15 @@ refine :: proc(coarse: ^Grid) -> ^Grid {
 					k_ref = y0*m + x0
 					z = math.lerp(math.lerp(cz[k_ref], cz[k_ref + 1], tu), math.lerp(cz[k_ref + m], cz[k_ref + m + 1], tu), tv)
 				}
+				fc: f32
 				if z <= 0 {
 					gsea[c] = true
 					gz[c] = z
-					gface[c] = 1
-					if can_skip_deep && !in_vent && z <= -150 do continue
+					if can_skip_deep && !in_vent && z <= skip_z_rock do continue
+					fc = 1
 				} else {
 					gsea[c] = false
-					gface[c] = cface[k_ref]
+					fc = max(cec[k_ref].face, 1)
 					gweath[c] = cweath[k_ref]
 					// A little roughness, so the finer streams have something to start from.
 					gz[c] = max(z, 0.3) + 0.03*d*(hash01(ix, iy, s10) - 0.5)
@@ -2452,18 +2917,23 @@ refine :: proc(coarse: ^Grid) -> ^Grid {
 				soft := math.exp(0.8*(hash01(ix, iy, s6) - 0.5))
 				weak := rock_weak(px, pz) if has_faults else f32(1)
 				if no_cover do soft *= weak
-				gsoft[c] = soft
 				u := rock_base_cached(px, pz, LAND_CELL, &fold_nc, &cover_nc)
 				gbase[c] = u.base
+				ec_base := u.base
 				if has_bodies {
 					gbodies[c] = {u.cover, u.roof, u.body, weak}
-					if u.roof != NO_ROOF do intrinsics.atomic_or(&rbits[c >> 6], u64(1) << uint(c & 63))
+					if u.roof != NO_ROOF {
+						intrinsics.atomic_or(&rbits[c >> 6], u64(1) << uint(c & 63))
+						ec_base = 1e30
+					}
 				}
-				guplift[c] = uplift_at_cached(&w_nc, &l_nc, px, pz, s)
+				up := uplift_at_cached(&w_nc, &l_nc, px, pz, s)
+				guplift[c] = up
+				gec[c] = {soft = soft, uplift = up, base = ec_base, nlen = d, face = fc}
 			}
 		}
 	})
-	grid_steps_init(g, flat_coarse, can_skip_deep && n >= 320, vx0, vy0, vx1, vy1)
+	grid_steps_init(g, flat_coarse, can_skip_deep && n >= 320, skip_z_steps, vx0, vy0, vx1, vy1)
 	grid_spans_alloc(g)
 	grid_update_spans(g)
 	// Reuse precomputed rock law tables across refine() without rebuilding or double-freeing.

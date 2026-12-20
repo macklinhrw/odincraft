@@ -5,6 +5,7 @@ import "core:math"
 import "core:math/linalg"
 import "core:mem"
 import "core:os"
+import "core:simd"
 import "core:time"
 
 // What the game keeps of the world's history (plates.odin): the known world as the history left it,
@@ -114,13 +115,10 @@ known_read :: proc() {
 		}
 		row := lo/KNOWN_N
 		col := lo - row*KNOWN_N
-		for i in lo..<hi {
-			e, s := (f32(col) + 0.5)*KNOWN_STEP - WINDOW/2, (f32(row) + 0.5)*KNOWN_STEP - WINDOW/2
-			col += 1
-			if col == KNOWN_N { col = 0; row += 1 }
-			p := window_point(e, s)
-			cells, share := square(e, s)
-			o := &known.samples[i]
+		fill_common :: #force_inline proc(
+			o: ^Known_Sample, cells: [4]i32, share: [4]f32,
+			fdf, sdf: []Spread_Val, setbacks, roses: []f32,
+		) {
 			o.front = blend_df(cells, share, fdf)
 			{
 				sum, total: f32
@@ -132,8 +130,102 @@ known_read :: proc() {
 			}
 			o.slab = blend_df(cells, share, sdf)
 			o.rising = blend(cells, share, roses)/1000
+		}
+		for i := lo; i < hi; {
+			if col + 4 <= KNOWN_N && i + 4 <= hi {
+				s_y := (f32(row) + 0.5)*KNOWN_STEP - WINDOW/2
+				p4: [4][3]f32
+				cells4: [4][4]i32
+				share4: [4][4]f32
+				uq: [4]quaternion128
+				all_uni := true
+				for m in 0..<4 {
+					e := (f32(col + m) + 0.5)*KNOWN_STEP - WINDOW/2
+					p4[m] = window_point(e, s_y)
+					cells4[m], share4[m] = square(e, s_y)
+					cm := cells4[m]
+					q0 := qs_arr[cm[0]]
+					uq[m] = q0
+					if all_uni && (qs_arr[cm[1]] != q0 || qs_arr[cm[2]] != q0 || qs_arr[cm[3]] != q0) {
+						all_uni = false
+					}
+				}
+				if all_uni {
+					rx, ry, rz: [4]f32
+					for m in 0..<4 {
+						v := linalg.quaternion_mul_vector3(conj(uq[m]), p4[m])
+						rx[m], ry[m], rz[m] = v.x, v.y, v.z
+					}
+					nv4 := simd.to_array(noise3_4(
+						simd.f32x4{rx[0], rx[1], rx[2], rx[3]},
+						simd.f32x4{ry[0], ry[1], ry[2], ry[3]},
+						simd.f32x4{rz[0], rz[1], rz[2], rz[3]},
+						160, 6, noise_seed,
+					))
+					for m in 0..<4 {
+						cells := cells4[m]
+						share := share4[m]
+						o := &known.samples[i + m]
+						fill_common(o, cells, share, fdf, sdf, setbacks, roses)
+						nv := nv4[m]
+						most := 0
+						for c, j in cells {
+							cont := conts[c]
+							thick := thicks[c]
+							amp: f32 = 350 if cont else 260 if thick > 12 else 150
+							o.h += share[j]*(hs[c] - sea + amp*nv)
+							o.age += share[j]*(rt - borns[c])
+							o.thick += share[j]*thick
+							if share[j] > share[most] do most = j
+						}
+						mc := int(cells[most])
+						o.row, o.cont, o.plate = u8(setting_row(mc)), conts[mc], plates[mc]
+					}
+				} else {
+					for m in 0..<4 {
+						cells := cells4[m]
+						share := share4[m]
+						o := &known.samples[i + m]
+						fill_common(o, cells, share, fdf, sdf, setbacks, roses)
+						most := 0
+						cached_q: [4]quaternion128
+						cached_n: [4]f32
+						n_cached := 0
+						for c, j in cells {
+							cq := qs_arr[c]
+							nv: f32
+							hit := false
+							for k_c in 0..<n_cached do if cached_q[k_c] == cq { nv, hit = cached_n[k_c], true; break }
+							if !hit {
+								nv = noise3(linalg.quaternion_mul_vector3(conj(cq), p4[m]), 160, 6, noise_seed)
+								cached_q[n_cached], cached_n[n_cached] = cq, nv
+								n_cached += 1
+							}
+							cont := conts[c]
+							thick := thicks[c]
+							amp: f32 = 350 if cont else 260 if thick > 12 else 150
+							o.h += share[j]*(hs[c] - sea + amp*nv)
+							o.age += share[j]*(rt - borns[c])
+							o.thick += share[j]*thick
+							if share[j] > share[most] do most = j
+						}
+						mc := int(cells[most])
+						o.row, o.cont, o.plate = u8(setting_row(mc)), conts[mc], plates[mc]
+					}
+				}
+				col += 4
+				if col == KNOWN_N { col = 0; row += 1 }
+				i += 4
+				continue
+			}
+			e, s := (f32(col) + 0.5)*KNOWN_STEP - WINDOW/2, (f32(row) + 0.5)*KNOWN_STEP - WINDOW/2
+			col += 1
+			if col == KNOWN_N { col = 0; row += 1 }
+			p := window_point(e, s)
+			cells, share := square(e, s)
+			o := &known.samples[i]
+			fill_common(o, cells, share, fdf, sdf, setbacks, roses)
 			most := 0
-			// Cache noise3 across the 4 corners when their crust quaternions match (~95% of samples).
 			cached_q: [4]quaternion128
 			cached_n: [4]f32
 			n_cached := 0
@@ -157,6 +249,7 @@ known_read :: proc() {
 			}
 			mc := int(cells[most])
 			o.row, o.cont, o.plate = u8(setting_row(mc)), conts[mc], plates[mc]
+			i += 1
 		}
 	})
 	for v in r.volcanoes do if !v.gone && v.built > 0 && km(v.at, r.window) < WINDOW {
@@ -471,6 +564,7 @@ known_make :: proc() {
 		known_save(known_path())   // made again: the history frees the temporary memory as it runs
 	}
 	known_finish()
+	free_all(context.temp_allocator)
 }
 
 // Let the histories' grids go once the known world is read from them.

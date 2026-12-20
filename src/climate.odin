@@ -168,7 +168,8 @@ land_rain :: proc() {
 		di, dj := raw_data(s.di), raw_data(s.dj)
 		all := s.all
 		base_rain := region.climate.rain
-		row_up := make([]f32, n, context.temp_allocator)
+		row_up_buf: [512]f32
+		row_up := row_up_buf[:n] if n <= len(row_up_buf) else make([]f32, n, context.temp_allocator)
 		#no_bounds_check for y in lo..<hi {
 			for x in 0..<n do row_up[x] = 0
 			// Accumulate step-by-step across the row in contiguous SIMD lanes while preserving exact k order.
@@ -218,7 +219,7 @@ water_yield :: proc(rain, temperature, runs: f32) -> (surface, deep, air: f32) {
 yield_at :: proc(p: ^Point) -> (surface, deep, air: f32) {
 	g, c := land.grid, land_cell(p.x, p.z)
 	if g.sea[c] do return
-	m := rock_in(g.z[c] - 0.5, grid_under(g, c), ROCK_SIM)
+	m := rock_in(g.z[c] - 0.5, cell_under(g, c), ROCK_SIM)
 	// The fraction entering temporary storage is a working estimate.
 	// Only the sinks used by the erosion model lose most of their yield.
 	runs := 1 - SOAKS if is(m, SINKS) else 0.48 if is(m, PASSES) else f32(0.91)

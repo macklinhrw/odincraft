@@ -24,7 +24,7 @@ Hydrology :: struct {
 
 soluble_at :: proc(p: ^Point) -> f32 {
 	g, c := land.grid, land_cell(p.x, p.z)
-	m := rock_in(g.z[c] - 0.5, grid_under(g, c), ROCK_SIM)
+	m := rock_in(g.z[c] - 0.5, cell_under(g, c), ROCK_SIM)
 	return 1 if m == .Reef || m == .Limestone else 0
 }
 
@@ -60,8 +60,8 @@ spring_site :: proc(g: ^Grid, c: int) -> (at: [2]f64, over, under: Mat, ok: bool
 // hydraulic gradient. Keep subterranean and channel water separate even
 // at the last cell so a coastal seep cannot be counted at a river mouth.
 land_flow :: proc(g: ^Grid) #no_bounds_check {
-	land.hydro = make([]Hydrology, g.n*g.n)
-	land.flow = make([]f32, g.n*g.n)
+	if len(land.hydro) != g.n*g.n do land.hydro = sparse_make(Hydrology, g.n*g.n)
+	if len(land.flow) != g.n*g.n do land.flow = sparse_make(f32, g.n*g.n)
 	dry := make([]f32, g.n*g.n, context.temp_allocator)
 	Flow_Ctx :: struct {
 		g:     ^Grid,

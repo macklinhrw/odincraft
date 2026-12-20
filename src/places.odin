@@ -91,19 +91,40 @@ places_make :: proc() {
 	dm := fast_div_make(n)
 	soils_surf := make([]u8, len(g.order), context.temp_allocator)
 	rocks_surf := make([]Mat, len(g.order), context.temp_allocator)
-	Surv_Ctx :: struct { g: ^Grid, dm: Fast_Div, soils: []u8, rocks: []Mat }
-	sctx := Surv_Ctx{g = g, dm = dm, soils = soils_surf, rocks = rocks_surf}
+	Surv_Ctx :: struct { g: ^Grid, soils: []u8, rocks: []Mat }
+	sctx := Surv_Ctx{g = g, soils = soils_surf, rocks = rocks_surf}
 	shared(len(g.order), 2048, &sctx, proc(sc: ^Surv_Ctx, lo, hi: int) {
-		g, dm := sc.g, sc.dm
-		d64, half := f64(g.d), region.size/2
+		g := sc.g
 		z_raw := raw_data(g.z)
+		ord := raw_data(g.order)
+		hydro := raw_data(land.hydro)
+		slope_raw := raw_data(land.slope)
+		above_raw := raw_data(land.above)
+		inland_raw := raw_data(land.inland)
+		hump_raw := raw_data(land.hump)
+		wet_raw := raw_data(land.wet)
+		drape := region.story.drape
+		soils_out := raw_data(sc.soils)
+		rocks_out := raw_data(sc.rocks)
 		#no_bounds_check for i in lo..<hi {
-			c := int(g.order[i])
-			cx, cy := fast_divmod(c, dm)
-			p := Point{x = (f64(cx) + 0.5)*d64 - half, z = (f64(cy) + 0.5)*d64 - half, cell = LAND_CELL}
-			soil, _ := soil_at(&p)
-			sc.soils[i] = u8(soil)
-			sc.rocks[i] = rock_in(z_raw[c] - 0.5, grid_under(g, c), ROCK_SIM)
+			c := int(ord[i])
+			h := hydro[c]
+			slope := slope_raw[c]
+			zc := z_raw[c]
+			soil_i: u8
+			switch {
+			case h.peat > 0.4:                                                         soil_i = 1
+			case h.salt > 0.12 && slope <= 0.05:                                       soil_i = 2
+			case h.deposit > 0.035 && h.flood > 0:                                     soil_i = 3
+			case slope <= 0.15 && above_raw[c] <= 2.5:                                 soil_i = 4
+			case inland_raw[c] <= 120 && above_raw[c] <= 10:                           soil_i = 5
+			case slope > 0.65:                                                         soil_i = 6
+			case drape:                                                                soil_i = 7
+			case hump_raw[c] > 3 && wet_raw[c] <= 0.3 && warmth_from_z(zc) > 180:      soil_i = 8
+			case:                                                                      soil_i = 9
+			}
+			soils_out[i] = soil_i
+			rocks_out[i] = rock_in(zc - 0.5, grid_under(g, c), ROCK_SIM)
 		}
 	})
 	{
@@ -132,10 +153,12 @@ places_make :: proc() {
 	}
 	survey.land = f32(len(g.order))*g.d*g.d/1e6
 	for f in region.features do survey.features[f.kind] += 1
-	long := make([]f32, n*n, context.temp_allocator)   // the river's length from each stream cell to the sea
+	long := make([]f32, len(g.order) + 1, context.temp_allocator)   // the river's length from each stream cell to the sea
 	for ci in g.order do if c := int(ci); g.area[c] >= CHANNEL_AREA && g.next[c] != SINK {
-		long[c] = (long[g.next[c]] if g.next[c] >= 0 else 0) + (span(g, c, int(g.next[c])) if g.next[c] >= 0 else 0)
-		if long[c] > survey.river do survey.river, survey.head = long[c], c
+		li := land_idx(c)
+		r := g.next[c]
+		long[li] = (long[land_idx(int(r))] if r >= 0 else 0) + (span(g, c, int(r)) if r >= 0 else 0)
+		if long[li] > survey.river do survey.river, survey.head = long[li], c
 	}
 
 	// Summits and the passes between them. Cells are taken from the highest down, each joining the
@@ -143,30 +166,91 @@ places_make :: proc() {
 	// grounds meet, the cell is the pass between them, and the lower summit's prominence is its
 	// height over that pass.
 	Cell_Z :: struct { z: f32, c: i32 }
-	cells := make([]Cell_Z, len(g.order), context.temp_allocator)
-	#no_bounds_check for ci, i in g.order do cells[i] = {g.z[ci], ci}
-	slice.sort_by(cells, proc(a, b: Cell_Z) -> bool { return a.z > b.z })
-	up, col := make([]i32, n*n, context.temp_allocator), make([]i32, n*n, context.temp_allocator)
+	Cell_K :: struct { key: u32, c: i32 }
+	m_ord := len(g.order)
+	cells := make([]Cell_K, m_ord, context.temp_allocator)
+	tmp_cells := make([]Cell_K, m_ord, context.temp_allocator)
+	{
+		h0, h1: [2048]u32
+		h2: [1024]u32
+		z_raw := raw_data(g.z)
+		ord_raw := raw_data(g.order)
+		#no_bounds_check for i in 0..<m_ord {
+			ci := ord_raw[i]
+			b := transmute(u32)z_raw[ci]
+			k := ~(b ~ (u32(-i32(b >> 31)) | 0x8000_0000))
+			cells[i] = {k, ci}
+			h0[k & 0x7FF] += 1
+			h1[(k >> 11) & 0x7FF] += 1
+			h2[k >> 22] += 1
+		}
+		pass0, pass1, pass2 := false, false, false
+		s0, s1, s2: u32
+		#no_bounds_check for i in 0..<2048 {
+			c0 := h0[i]; if c0 > 0 && c0 < u32(m_ord) do pass0 = true; h0[i] = s0; s0 += c0
+			c1 := h1[i]; if c1 > 0 && c1 < u32(m_ord) do pass1 = true; h1[i] = s1; s1 += c1
+		}
+		#no_bounds_check for i in 0..<1024 {
+			c2 := h2[i]; if c2 > 0 && c2 < u32(m_ord) do pass2 = true; h2[i] = s2; s2 += c2
+		}
+		src, dst := cells, tmp_cells
+		if pass0 {
+			#no_bounds_check for e in src {
+				b := e.key & 0x7FF
+				dst[h0[b]] = e
+				h0[b] += 1
+			}
+			src, dst = dst, src
+		}
+		if pass1 {
+			#no_bounds_check for e in src {
+				b := (e.key >> 11) & 0x7FF
+				dst[h1[b]] = e
+				h1[b] += 1
+			}
+			src, dst = dst, src
+		}
+		if pass2 {
+			#no_bounds_check for e in src {
+				b := e.key >> 22
+				dst[h2[b]] = e
+				h2[b] += 1
+			}
+			src, dst = dst, src
+		}
+		cells = src
+	}
+	up := sparse_make(i32, n*n)
+	defer sparse_free(up)
+	col := make([]i32, m_ord + 1, context.temp_allocator)
 	slice.fill(up, -1)
-	find :: #force_inline proc(up: []i32, c: i32) -> i32 #no_bounds_check {
+	find :: #force_inline proc(up: [^]i32, c: i32) -> i32 #no_bounds_check {
 		r := c
 		for up[r] != r do r = up[r]
 		for k := c; k != r; k, up[k] = up[k], r {}
 		return r
 	}
-	#no_bounds_check for cz in cells {
-		c := cz.c
-		up[c], col[c] = c, -1
-		for o in OFFSETS do if k := c + i32(o.y*n + o.x); up[k] >= 0 {
-			a, b := find(up, c), find(up, k)
-			if a == b do continue
-			if g.z[a] < g.z[b] do a, b = b, a
-			up[b], col[b] = a, c
+	{
+		up_raw, col_raw := raw_data(up), raw_data(col)
+		z_raw := raw_data(g.z)
+		ahead := [8]i32{1, -1, i32(n), -i32(n), i32(n) + 1, -i32(n) + 1, i32(n) - 1, -i32(n) - 1}
+		#no_bounds_check for cz in cells {
+			c := cz.c
+			up_raw[c] = c
+			col_raw[land_idx(int(c))] = -1
+			for off in ahead do if k := c + off; up_raw[k] >= 0 {
+				a, b := find(up_raw, c), find(up_raw, k)
+				if a == b do continue
+				if z_raw[a] < z_raw[b] do a, b = b, a
+				up_raw[b] = a
+				col_raw[land_idx(int(b))] = c
+			}
 		}
 	}
 	for cz in cells {
 		c := cz.c
-		prominence := g.z[c] - g.z[col[c]] if col[c] >= 0 else g.z[c]
+		col_c := col[land_idx(int(c))]
+		prominence := g.z[c] - g.z[col_c] if col_c >= 0 else g.z[c]
 		if prominence < 30 do continue
 		mc := middle_of(g, int(c))
 		ring: f32
@@ -174,19 +258,23 @@ places_make :: proc() {
 		relief := max(g.z[c] - ring, 0)   // it stands out by the lesser of this and its prominence
 		add(.Summit, mc, g.z[c] + 2, min(prominence, relief), relief, -1, rock_at(int(c), g.z[c] - 2),
 			fmt.aprintf("a summit %.0f m high, %.0f m over the ground 800 m round it, %.0f m over the pass to any higher ground", g.z[c], relief, prominence))
-		if col[c] >= 0 && prominence >= 40 do add(.Pass, middle_of(g, int(col[c])), g.z[col[c]] + 2, prominence, prominence, -1, rock_at(int(col[c]), g.z[col[c]] - 2),
-			fmt.aprintf("a pass at %.0f m, %.0f m under the summit on its lower side", g.z[col[c]], prominence))
+		if col_c >= 0 && prominence >= 40 do add(.Pass, middle_of(g, int(col_c)), g.z[col_c] + 2, prominence, prominence, -1, rock_at(int(col_c), g.z[col_c] - 2),
+			fmt.aprintf("a pass at %.0f m, %.0f m under the summit on its lower side", g.z[col_c], prominence))
 	}
 
 	// Faces: from each cell the drop down the drainage while the ground stays steeper than 45°, as
 	// land_stats finds the tallest, and the tallest of them 400 m apart.
-	drop, foot := make([]f32, n*n, context.temp_allocator), make([]i32, n*n, context.temp_allocator)
+	drop, foot := make([]f32, m_ord + 1, context.temp_allocator), make([]i32, m_ord + 1, context.temp_allocator)
 	tops := make([dynamic]Cell_Z, context.temp_allocator)
 	#no_bounds_check for ci in g.order {
 		c, r := int(ci), g.next[ci]
-		foot[c] = ci
-		if r >= 0 && (g.z[c] - g.z[r])/span(g, c, int(r)) >= 1 do drop[c], foot[c] = drop[r] + g.z[c] - g.z[r], foot[r]
-		if drop[c] >= 25 do append(&tops, Cell_Z{drop[c], ci})
+		li := land_idx(c)
+		foot[li] = ci
+		if r >= 0 && (g.z[c] - g.z[r])/span(g, c, int(r)) >= 1 {
+			ri := land_idx(int(r))
+			drop[li], foot[li] = drop[ri] + g.z[c] - g.z[r], foot[ri]
+		}
+		if drop[li] >= 25 do append(&tops, Cell_Z{drop[li], ci})
 	}
 	slice.sort_by(tops[:], proc(a, b: Cell_Z) -> bool { return a.z > b.z || (a.z == b.z && a.c < b.c) })
 	faces := make([dynamic]int, context.temp_allocator)
@@ -203,9 +291,10 @@ places_make :: proc() {
 		}
 		append(&faces, c)
 		append(&face_pos, [2]f64{px, pz})
-		mid := (g.z[c] + g.z[foot[c]])/2
-		add(.Face, ([2]f64{px, pz} + middle_of(g, int(foot[c])))/2, mid, drop[c], drop[c], -1, rock_at(c, mid),
-			fmt.aprintf("a face %.0f m tall, from %.0f m down to %.0f m", drop[c], g.z[c], g.z[foot[c]]))
+		li := land_idx(c)
+		mid := (g.z[c] + g.z[foot[li]])/2
+		add(.Face, ([2]f64{px, pz} + middle_of(g, int(foot[li])))/2, mid, drop[li], drop[li], -1, rock_at(c, mid),
+			fmt.aprintf("a face %.0f m tall, from %.0f m down to %.0f m", drop[li], g.z[c], g.z[foot[li]]))
 	}
 
 	// What the events and the water left, each a feature already.
@@ -244,14 +333,14 @@ places_make :: proc() {
 		// More than 48 m inland, at least 29 of 49 cells in the 7x7 square are land, so headland(c) <= 20/49 < 0.55.
 		if inland_raw[c] > 48 || headland(c) < 0.55 do continue
 		for &h in heads do if math.hypot(middle_of(g, h).x - middle_of(g, c).x, middle_of(g, h).y - middle_of(g, c).y) < 600 {
-			if g.z[c]*(1 + 2*land.swell[c]) > g.z[h]*(1 + 2*land.swell[h]) do h = c
+			if g.z[c]*(1 + 2*land.swell[land_idx(c)]) > g.z[h]*(1 + 2*land.swell[land_idx(h)]) do h = c
 			c = -1
 			break
 		}
 		if c >= 0 do append(&heads, c)
 	}
-	for h in heads do add(.Head, middle_of(g, h), g.z[h] + 2, g.z[h]*(1 + 2*land.swell[h]), g.z[h], -1, rock_at(h, g.z[h] - 2),
-		fmt.aprintf("a headland %.0f m high with the sea on %.0f%% of the ground round it, %.2f open to the swell", g.z[h], 100*headland(h), land.swell[h]))
+	for h in heads do add(.Head, middle_of(g, h), g.z[h] + 2, g.z[h]*(1 + 2*land.swell[land_idx(h)]), g.z[h], -1, rock_at(h, g.z[h] - 2),
+		fmt.aprintf("a headland %.0f m high with the sea on %.0f%% of the ground round it, %.2f open to the swell", g.z[h], 100*headland(h), land.swell[land_idx(h)]))
 	if oldest >= 0 do add(.Wood, middle_of(g, oldest), g.z[oldest] + 15, min(land.age[oldest], 1000), 5, -1, rock_at(oldest, g.z[oldest] - 2),
 		fmt.aprintf("the oldest stand of %s, about %s years since a storm last threw its canopy", COMMUNITIES[Community_Kind(land.community[oldest])].name, years(land.age[oldest])))
 
@@ -274,15 +363,24 @@ places_make :: proc() {
 	}
 	slice.sort_by(candidates[:], proc(a, b: Candidate) -> bool { return a.score > b.score })
 	builtin.resize(candidates, min(len(candidates), 48))
-	// Precompute per-cell canopy/lake screening height once for O(1) visibility ray steps.
-	screen_h := make([]f32, n*n, context.temp_allocator)
-	#no_bounds_check for c in 0..<n*n {
-		if lk := land.lake[c]; lk > 0 {
-			screen_h[c] = region.features[lk - 1].level
-		} else {
-			cm := land.community[c]
-			canopy := 15*COMMUNITIES[Community_Kind(cm)].density if cm != 255 && land.slope[c] < SOIL_HOLDS else f32(0)
-			screen_h[c] = max(land.z[0][c], 0) + canopy
+	// Precompute per-cell canopy/lake screening height once for O(1) visibility ray steps (land cells only; sea is 0).
+	screen_h := sparse_make(f32, n*n)
+	defer sparse_free(screen_h)
+	{
+		sh_raw := raw_data(screen_h)
+		lk_raw := raw_data(land.lake)
+		cm_raw := raw_data(land.community)
+		sl_raw := raw_data(land.slope)
+		z0_raw := raw_data(land.z[0])
+		#no_bounds_check for ci in g.order {
+			c := int(ci)
+			if lk := lk_raw[c]; lk > 0 {
+				sh_raw[c] = region.features[lk - 1].level
+			} else {
+				cm := cm_raw[c]
+				canopy := 15*COMMUNITIES[Community_Kind(cm)].density if cm != 255 && sl_raw[c] < SOIL_HOLDS else f32(0)
+				sh_raw[c] = max(z0_raw[c], 0) + canopy
+			}
 		}
 	}
 	Vis_Ctx :: struct {
@@ -306,15 +404,18 @@ places_make :: proc() {
 		sight :: #force_inline proc(sh: [^]f32, n: int, half, scale: f64, e, t: [3]f64, own: f64, skyline: bool) -> (clear: f64) #no_bounds_check {
 			d := t - e
 			long := math.hypot(d.x, d.z)
+			dir := d/long
 			rim := half - LAND_CELL
 			clear = 1e9
 			for s := f64(LAND_CELL); ; s += LAND_CELL {
 				if s > long - own && s < long + 32 do continue   // the place itself
 				if s >= long + 32 && !skyline do return
-				q := e + d*s/long
+				q := e + dir*s
 				if max(abs(q.x), abs(q.z)) > rim do return
-				ix := clamp(int(math.floor((q.x + half)*scale)), 0, n - 1)
-				iz := clamp(int(math.floor((q.z + half)*scale)), 0, n - 1)
+				ix32, _ := fast_floor_i32((q.x + half)*scale)
+				iz32, _ := fast_floor_i32((q.z + half)*scale)
+				ix := clamp(int(ix32), 0, n - 1)
+				iz := clamp(int(iz32), 0, n - 1)
 				clear = min(clear, q.y - f64(sh[iz*n + ix]))
 				if clear < 3 do return
 			}

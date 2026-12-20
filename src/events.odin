@@ -67,7 +67,7 @@ cap_at :: proc(c: int) -> (contrast, depth: f32, strong, weak: Mat) {
 	g := land.grid
 	top := Mat.Air
 	for d := f32(2); d <= 50; d += 4 {
-		m := rock_in(g.z[c] - d, grid_under(g, c), ROCK_SIM)
+		m := rock_in(g.z[c] - d, cell_under(g, c), ROCK_SIM)
 		if MATERIALS[top].strength - MATERIALS[m].strength > contrast do contrast, depth, strong, weak = MATERIALS[top].strength - MATERIALS[m].strength, d, top, m
 		if MATERIALS[m].strength > MATERIALS[top].strength do top = m
 	}
@@ -95,11 +95,15 @@ slide_make :: proc(g: ^Grid) -> bool {
 		d64, half := f64(g.d), region.size*0.5
 		valley := raw_data(land.valley)
 		above := raw_data(land.above)
+		slope := raw_data(land.slope)
+		z_raw := raw_data(g.z)
 		scores := raw_data(sc.scores)
 		#no_bounds_check for idx in lo..<hi {
 			c := int(g.order[idx])
-			if valley[c] <= 2e5 || valley[c] >= 5.3e6 || above[c] <= 20 do continue
 			cx, cy := fast_divmod(c, dm)
+			vc := valley[land_idx_xy(cx, cy)]
+			if vc <= 2e5 || vc >= 5.3e6 || above[c] <= 20 do continue
+			if slope[c]/rocks.law[rock_in(z_raw[c] - 2, grid_under(g, c), ROCK_SIM)].limit <= 0.6 do continue
 			p := Point{x = (f64(cx) + 0.5)*d64 - half, z = (f64(cy) + 0.5)*d64 - half, cell = LAND_CELL}
 			scores[idx] = host(SLIDE.host, &p)
 		}
@@ -192,7 +196,7 @@ slide_make :: proc(g: ^Grid) -> bool {
 		land.slid[l.c] += t
 	}
 	append(&region.features, Feature{kind = .Slide, at = middle, reach = long, size = f32(moved), age = age, cause = -1,
-		measured = {{"its steepness against what its rock holds", FIELDS[.At_Limit].at(&p)}, {"the strength of the cap over the bed under it", contrast}, {"km² drained by the valley below", land.valley[head]/1e6}}})
+		measured = {{"its steepness against what its rock holds", FIELDS[.At_Limit].at(&p)}, {"the strength of the cap over the bed under it", contrast}, {"km² drained by the valley below", land.valley[land_idx(head)]/1e6}}})
 	landslide.feature = len(region.features) - 1
 
 	// Whether the dam holds. The stream fills the lake behind it and spills over it within months,
@@ -201,7 +205,7 @@ slide_make :: proc(g: ^Grid) -> bool {
 	// fails is cut along the stream's old course down to the old valley floor.
 	high: f32   // the dam's top over the stream
 	#no_bounds_check for ci in g.order do if stream[ci] do high = max(high, land.slid[ci])
-	index := math.log10(max(land.valley[head]*high/(f32(moved)*swell), 1e-6))
+	index := math.log10(max(land.valley[land_idx(head)]*high/(f32(moved)*swell), 1e-6))
 	chance := DAM_FAILS[0][1]
 	for k in 1..<len(DAM_FAILS) do if index > DAM_FAILS[k - 1][0] do chance = math.lerp(DAM_FAILS[k - 1][1], DAM_FAILS[k][1], min((index - DAM_FAILS[k - 1][0])/(DAM_FAILS[k][0] - DAM_FAILS[k - 1][0]), 1))
 	drawn := draw({0, 1}, 5)
@@ -216,8 +220,7 @@ slide_make :: proc(g: ^Grid) -> bool {
 	// rock holds and the hummocks soften.
 	g.keep = true
 	for _ in 0..<3 {
-		route(g)
-		erode(g, age/3)
+		route_erode(g, age/3)
 		creep(g, age/3)
 	}
 	g.keep = false
@@ -287,7 +290,7 @@ slide_make :: proc(g: ^Grid) -> bool {
 	}
 
 	fmt.printf("a slide about %s years ago, in %.0f ms: %.1f million m³ of %v over %v, %.0f m long, from %.0f, %.0f into a valley draining %.1f km²",
-		years(age), time.duration_milliseconds(time.since(started)), moved/1e6, strong, weak, long, middle.x + f64(region.origin.x), middle.y + f64(region.origin.y), land.valley[head]/1e6)
+		years(age), time.duration_milliseconds(time.since(started)), moved/1e6, strong, weak, long, middle.x + f64(region.origin.x), middle.y + f64(region.origin.y), land.valley[land_idx(head)]/1e6)
 	if high > 0.5 {
 		fmt.printf("; its dam stood %.0f m over the stream and %s: a dam of its blockage index, %.2f, fails %.0f%% of the time, and the seed drew %.2f", high,
 			"failed, and the stream cut down through it to the old valley floor" if failed else "held", index, 100*chance, drawn)
@@ -308,13 +311,16 @@ slide_make :: proc(g: ^Grid) -> bool {
 lake_silt :: proc(g: ^Grid, within: []i32, spill, silt: f32, inlet: i32, area: f32) -> bool {
 	lo, hi, room := spill, spill, f32(0)
 	reach := 20*river_bed(area) if area >= HEAD_AREA else 0
+	use_ec := g.ec != nil
 	for c in within {
-		g.load[c] = 0   // scratch, no more erosion after the slide
+		s := f32(0)
 		if reach > 0 {
 			d := middle_of(g, int(c)) - middle_of(g, int(inlet))
-			g.load[c] = 0.05*max(reach - f32(math.hypot(d.x, d.y)), 0)
+			s = 0.05*max(reach - f32(math.hypot(d.x, d.y)), 0)
 		}
-		lo = min(lo, g.z[c] - g.load[c])
+		if use_ec do g.ec[c].load = s
+		else do g.load[c] = s
+		lo = min(lo, g.z[c] - s)
 		room += spill - g.z[c]
 	}
 	need := silt/(g.d*g.d)
@@ -324,11 +330,17 @@ lake_silt :: proc(g: ^Grid, within: []i32, spill, silt: f32, inlet: i32, area: f
 	}
 	for _ in 0..<30 {
 		top, laid := (lo + hi)/2, f32(0)
-		for c in within do laid += max(min(top + g.load[c], spill) - g.z[c], 0)
+		for c in within {
+			s := g.ec[c].load if use_ec else g.load[c]
+			laid += max(min(top + s, spill) - g.z[c], 0)
+		}
 		if laid > need do hi = top
 		else do lo = top
 	}
-	for c in within do g.z[c] = max(g.z[c], min(lo + g.load[c], spill))
+	for c in within {
+		s := g.ec[c].load if use_ec else g.load[c]
+		g.z[c] = max(g.z[c], min(lo + s, spill))
+	}
 	return false
 }
 
@@ -464,8 +476,8 @@ Hollow :: struct {
 contact_at :: proc(c: int) -> (contrast, y: f32) {
 	g := land.grid
 	for h := g.z[c] - 8*land.slope[c]; h < g.z[c] + 8*land.slope[c]; h += 1 {
-		below := MATERIALS[rock_in(h, grid_under(g, c), 0)].strength
-		if s := MATERIALS[rock_in(h + 1, grid_under(g, c), 0)].strength - below; below > 0 && s > contrast do contrast, y = s, h + 1
+		below := MATERIALS[rock_in(h, cell_under(g, c), 0)].strength
+		if s := MATERIALS[rock_in(h + 1, cell_under(g, c), 0)].strength - below; below > 0 && s > contrast do contrast, y = s, h + 1
 	}
 	return
 }
@@ -513,12 +525,13 @@ hollows_make :: proc() {
 			out := raw_data(hc.scores)
 			#no_bounds_check for i in lo..<hi {
 				c := int(g.order[i])
+				cx, cy := fast_divmod(c, dm)
 				// Pre-filter on cheap O(1) fields where score is guaranteed 0, avoiding
 				// expensive contact_at() / headland() calls while keeping host() evaluation
 				// order 100% bit-identical for all surviving cells.
 				#partial switch kind {
 				case .Notch:
-					if swell[c] <= 0.05 || inland[c] >= 40 || slope[c] <= 1.0 {
+					if swell[land_idx_xy(cx, cy)] <= 0.05 || inland[c] >= 40 || slope[c] <= 1.0 {
 						out[i] = 0
 						continue
 					}
@@ -528,17 +541,16 @@ hollows_make :: proc() {
 						continue
 					}
 				case .Cave:
-					if swell[c] <= 0.05 || slope[c] <= 1.0 {
+					if swell[land_idx_xy(cx, cy)] <= 0.05 || slope[c] <= 1.0 {
 						out[i] = 0
 						continue
 					}
 				case .Stack:
-					if swell[c] <= 0.1 || slope[c] <= 0.5 {
+					if swell[land_idx_xy(cx, cy)] <= 0.1 || slope[c] <= 0.5 {
 						out[i] = 0
 						continue
 					}
 				}
-				cx, cy := fast_divmod(c, dm)
 				p := Point{x = (f64(cx) + 0.5)*d64 - half, z = (f64(cy) + 0.5)*d64 - half, cell = LAND_CELL}
 				out[i] = host(windows, &p)
 			}
@@ -599,7 +611,7 @@ stack_make :: proc(c: int, at: [2]f64) -> bool {
 	}
 	append(&region.features, Feature{kind = .Stack, at = middle, reach = f32(math.hypot(middle.x - foot.x, middle.y - foot.y)) - r, size = math.PI*r*r*top, level = top,
 		age = region.history[len(region.history) - 1].years*region.history[len(region.history) - 1].steps, cause = -1,
-		measured = {{"how open its shore is to the swell", land.swell[c]}, {"the share of sea within 48 m of the headland", headland(c)}, {"the strength of the rock at the cliff's foot", MATERIALS[rock_in(g.z[c] - 2, grid_under(g, c), ROCK_SIM)].strength}}})
+		measured = {{"how open its shore is to the swell", land.swell[land_idx(c)]}, {"the share of sea within 48 m of the headland", headland(c)}, {"the strength of the rock at the cliff's foot", MATERIALS[rock_in(g.z[c] - 2, grid_under(g, c), ROCK_SIM)].strength}}})
 	return true
 }
 
@@ -676,7 +688,7 @@ cave_section :: proc(c: int, t, across, reach, wide, high: f32, under: Under) ->
 	crown := (high + HOLLOWS[.Cave].floor)*(0.60 + 0.40*mouth + 0.32*bay)*end
 	lean := (draw(c, 8) - 0.5)*0.85
 	roof = crown*(1 - r*r + lean*a/wall) + gap*broken
-	roof = max(roof, 2, 1.5 + 2*land.swell[c] + (0.7 - stone.strength)*2)
+	roof = max(roof, 2, 1.5 + 2*land.swell[land_idx(c)] + (0.7 - stone.strength)*2)
 	for y := math.round(roof); y <= roof + 3; y += 1 {
 		if MATERIALS[rock_in(y + 0.5, under, 0)].strength - MATERIALS[rock_in(y - 0.5, under, 0)].strength > 0.2 {
 			roof = y
@@ -840,9 +852,9 @@ hollow_carve :: proc(kind: Feature_Kind, c: int, at: [2]f64) -> bool {
 	}
 	measured := #partial [Feature_Kind][3]Measure{
 		.Slide = {}, .Lake = {}, .Pond = {},
-		.Notch = {{"how open its shore is to the swell", land.swell[c]}, {"the steepness of the cliff, rise over run", land.slope[c]}, {"the strength of its rock", MATERIALS[rock_in(0, grid_under(g, c), 0)].strength}},
+		.Notch = {{"how open its shore is to the swell", land.swell[land_idx(c)]}, {"the steepness of the cliff, rise over run", land.slope[c]}, {"the strength of its rock", MATERIALS[rock_in(0, grid_under(g, c), 0)].strength}},
 		.Shelter = {{"how much stronger its roof's bed is than the bed under it", contrast}, {"the steepness of the face against what its rock holds", land.slope[c]/rocks.law[rocks.beds[strong].kind].limit}, {"metres to the sea", land.inland[c]}},
-		.Cave = {{"the share of sea within 48 m of the headland", headland(c)}, {"how open its shore is to the swell", land.swell[c]}, {"metres between the cracks of its rock", MATERIALS[rock_in(0, grid_under(g, c), 0)].crack}},
+		.Cave = {{"the share of sea within 48 m of the headland", headland(c)}, {"how open its shore is to the swell", land.swell[land_idx(c)]}, {"metres between the cracks of its rock", MATERIALS[rock_in(0, grid_under(g, c), 0)].crack}},
 	}
 	append(&region.features, Feature{kind = kind, at = middle if kind == .Cave else at, reach = reach, size = carved, level = f32(row.floor) if kind != .Shelter else contact, age = region.history[len(region.history) - 1].years*region.history[len(region.history) - 1].steps if kind != .Shelter else 0, cause = -1, measured = measured[kind]})
 	append(hollows, h)

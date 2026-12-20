@@ -12,7 +12,7 @@ import "core:strings"
 // How steep the land came out: the share of land steeper than 45° and the median slope,
 // each cell taken by its steepest neighbour, and the tallest face, followed down the
 // drainage while it stays steeper than 45°.
-land_stats :: proc(g: ^Grid) #no_bounds_check {
+land_stats :: proc(g: ^Grid, sinks_hollow: f32 = -1) #no_bounds_check {
 	if quiet {
 		free_all(context.temp_allocator)
 		return
@@ -27,7 +27,6 @@ land_stats :: proc(g: ^Grid) #no_bounds_check {
 	d_orth, d_diag := g.d, g.d*math.SQRT_TWO
 	z_raw := raw_data(g.z)
 	next_raw := raw_data(g.next)
-	nlen_raw := raw_data(g.next_len)
 	ahead := [8]int{1, -1, n, -n, n + 1, -n + 1, n - 1, -n - 1}
 	for ci in g.order {
 		c := int(ci)
@@ -37,7 +36,7 @@ land_stats :: proc(g: ^Grid) #no_bounds_check {
 		foot_cell[c] = ci
 		if r >= 0 {
 			ri := int(r)
-			run := nlen_raw[c] if nlen_raw != nil else span(g, c, ri)
+			run := span(g, c, ri)
 			if (zc - z_raw[ri])/run >= 1 {
 				drop[c] = drop[ri] + (zc - z_raw[ri])
 				foot_cell[c] = foot_cell[ri]
@@ -60,7 +59,7 @@ land_stats :: proc(g: ^Grid) #no_bounds_check {
 	fmt.print("rock at the surface:")
 	for k, m in kinds do if k > 0 do fmt.printf(" %v %.0f%%", m, 100*f32(k)/f32(len(g.order)))
 	fmt.println()
-	land_figures(g)
+	land_figures(g, sinks_hollow)
 	free_all(context.temp_allocator)
 }
 
@@ -68,7 +67,7 @@ land_stats :: proc(g: ^Grid) #no_bounds_check {
 // taken the same way, with the real high islands' range beside each. Slope is by central
 // differences on land whose eight neighbours are land; a crest is such a cell steeper than 5°
 // that nothing drains into; a shore cell is land beside the sea.
-land_figures :: proc(g: ^Grid) #no_bounds_check {
+land_figures :: proc(g: ^Grid, sinks_hollow: f32 = -1) #no_bounds_check {
 	n := g.n
 	dm := fast_div_make(n)
 	coast := make([]bool, n*n, context.temp_allocator)   // within 100 m of the sea
@@ -185,7 +184,7 @@ land_figures :: proc(g: ^Grid) #no_bounds_check {
 	live, landing := make([]bool, n*n, context.temp_allocator), make([]bool, n*n, context.temp_allocator)
 	livable: int
 	for ci in g.order {
-		if land.live[ci] > 0 {
+		if land_is_live(int(ci)) {
 			live[ci] = true
 			livable += 1
 		}
@@ -218,16 +217,20 @@ land_figures :: proc(g: ^Grid) #no_bounds_check {
 	// The grid was routed last on the land as it stands, so with no crater whose water sinks its
 	// hollows are filled already; with one, they are filled again for this and the routing put back.
 	hollow: f32
-	sinks := false
-	for v in region.vents do sinks ||= v.fallen
-	if !sinks do for c in g.order do hollow = max(hollow, g.fill[c] - g.z[c])
-	else {
-		fill, next, area_s, order := slice.clone(g.fill, context.temp_allocator), slice.clone(g.next, context.temp_allocator), slice.clone(g.area, context.temp_allocator), slice.clone(g.order[:], context.temp_allocator)
-		for &v in region.vents do v.fallen = false
-		route(g)
-		for c in g.order do hollow = max(hollow, g.fill[c] - g.z[c])
-		for &v in region.vents do v.fallen = v.crater > 0
-		copy(g.fill, fill); copy(g.next, next); copy(g.area, area_s); copy(g.order[:], order)
+	if sinks_hollow >= 0 {
+		hollow = sinks_hollow
+	} else {
+		sinks := false
+		for v in region.vents do sinks ||= v.fallen
+		if !sinks do for c in g.order do hollow = max(hollow, g.fill[c] - g.z[c])
+		else {
+			fill, next, area_s, order := slice.clone(g.fill, context.temp_allocator), slice.clone(g.next, context.temp_allocator), slice.clone(g.area, context.temp_allocator), slice.clone(g.order[:], context.temp_allocator)
+			for &v in region.vents do v.fallen = false
+			route(g)
+			for c in g.order do hollow = max(hollow, g.fill[c] - g.z[c])
+			for &v in region.vents do v.fallen = v.crater > 0
+			copy(g.fill, fill); copy(g.next, next); copy(g.area, area_s); copy(g.order[:], order)
+		}
 	}
 	// The streams as the real islands' were measured: every cell draining CHANNEL_AREA or more, each
 	// step down a cell or a diagonal long, and the largest basin whose water reaches the sea.
@@ -445,7 +448,7 @@ land_map :: proc(path, overlay: string) {
 					else if near && r.d < r.bed do col = [3]f32{0.78, 0.76, 0.70}*shade   // the bed of stones round the water
 					if lake := lake_near(x, z); lake != nil && h < lake.level do col = {0.10, 0.30, 0.75}
 					if trail_near(x, z) < 4.5 do col = {0.65, 0.10, 0.05}
-					if k := trails.ford[land_cell(x, z)]; k > 0 && math.hypot(x - region.features[k - 1].at.x, z - region.features[k - 1].at.y) < 14 do col = {1, 1, 1}
+					if len(trails.ford) > 0 do if k := trails.ford[land_idx(land_cell(x, z))]; k > 0 && math.hypot(x - region.features[k - 1].at.x, z - region.features[k - 1].at.y) < 14 do col = {1, 1, 1}
 				}
 				// The shore as the ground has it (waters_edge, gen.odin): sand, stones and the rock
 				// platform in their own colours where they stand over the sea, and the stacks.

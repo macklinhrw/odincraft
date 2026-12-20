@@ -162,8 +162,14 @@ main :: proc() {
 		why_at(opt.why.x, opt.why.y)
 		return
 	}
-	islands_done(early, others[:soon])
-	if opt.above && opt.place == 0 do opt.pos.y += f64(height_in_world(opt.pos.x, opt.pos.z, 1))
+	early_waited := false
+	if opt.above && opt.place == 0 {
+		if island_at(opt.pos.x, opt.pos.z) != home {
+			islands_done(early, others[:soon])
+			early_waited = true
+		}
+		opt.pos.y += f64(height_in_world(opt.pos.x, opt.pos.z, 1))
+	}
 	// With no day named, the first fair day from the March equinox on: a person looking at the
 	// land sees it in sunlight, and pictures taken on different days of work can be compared.
 	if !opt.has_day do for c, _ := weather_at(opt.day, opt.hour); c > FAIR && opt.day < 140; c, _ = weather_at(opt.day, opt.hour) do opt.day += 1
@@ -182,6 +188,41 @@ main :: proc() {
 		fmt.eprintln("no terminal: this run would open the game's window. Add --shot=file or --bench=seconds to draw unseen, or --show if the owner asked to watch")
 		os.exit(2)
 	}
+
+	// Set up the initial camera and start world worker threads BEFORE SDL/GPU init so initial
+	// home-island chunks and any early neighbour islands build in parallel with Vulkan/Metal setup.
+	p := Player{eye = EYE, fly = opt.fly, yaw = math.to_radians(opt.yaw), pitch = math.to_radians(opt.pitch)}
+	p.pos = opt.pos
+	if !opt.has_pos {
+		yaw: f32
+		p.pos, yaw = find_start()
+		if !opt.has_look do p.yaw = yaw
+	}
+	// The view from above, over the start facing downstream, unless the options ask for first person.
+	afoot := opt.has_pos || opt.has_look || opt.fly || opt.first || opt.bench > 0 && !opt.has_over
+	a := Above {
+		at = p.pos, yaw = p.yaw, tilt = f32(math.to_radians(clamp(opt.tilt, 0, 90))), span = clamp(opt.span, SPAN_MIN, SPAN_MAX),
+		cut = opt.has_cut || opt.cut_ground, level = i32(opt.cut), follow = opt.cut_ground, bare = opt.bare,
+	}
+	if opt.has_over do a.at, a.yaw = {opt.over.x, 0, opt.over.y}, 0
+	if opt.has_turn do a.yaw = math.to_radians(opt.turn)
+	init_centre := p.pos + [3]f64{0, p.eye, 0}
+	if !afoot {
+		if !early_waited && island_at(a.at.x, a.at.z) != home {
+			islands_done(early, others[:soon])
+			early_waited = true
+		}
+		a_tmp := a
+		ground := ground_top(a_tmp.at.x, a_tmp.at.z)
+		if a_tmp.follow do a_tmp.level = ground + HEADROOM
+		a_tmp.at.y = f64(min(ground, a_tmp.level) if a_tmp.cut else ground)
+		_, _, init_centre = above_camera(&a_tmp, f32(opt.width)/f32(max(opt.height, 1)))
+	}
+	w := new(World)
+	w.flood = flood_pulse(opt.day)
+	world_init(w)
+	world_enqueue_initial(w, init_centre)
+
 	when ODIN_OS == .Linux {
 		if !unseen {
 			fmt.eprintln("The Linux runner requires --shot, --video or --bench without --show")
@@ -198,28 +239,11 @@ main :: proc() {
 	gpu_init(&g, window)
 	g.unseen = unseen
 	g.uncapped = opt.uncapped
-	w := new(World)
-	w.flood = flood_pulse(opt.day)
-	world_init(w)
+	if !early_waited do islands_done(early, others[:soon])
 	water_init(&w.water, g.dev)
 
-	p := Player{eye = EYE, fly = opt.fly, yaw = math.to_radians(opt.yaw), pitch = math.to_radians(opt.pitch)}
-	p.pos = opt.pos
-	if !opt.has_pos {
-		yaw: f32
-		p.pos, yaw = find_start()
-		if !opt.has_look do p.yaw = yaw
-	}
-	// The view from above, over the start facing downstream, unless the options ask for first person.
-	afoot := opt.has_pos || opt.has_look || opt.fly || opt.first || opt.bench > 0 && !opt.has_over
-	a := Above {
-		at = p.pos, yaw = p.yaw, tilt = f32(math.to_radians(clamp(opt.tilt, 0, 90))), span = clamp(opt.span, SPAN_MIN, SPAN_MAX),
-		cut = opt.has_cut || opt.cut_ground, level = i32(opt.cut), follow = opt.cut_ground, bare = opt.bare,
-	}
-	if opt.has_over do a.at, a.yaw = {opt.over.x, 0, opt.over.y}, 0
-	if opt.has_turn do a.yaw = math.to_radians(opt.turn)
 	clock := Clock{speed = 2 if opt.pace == 4 else max(opt.pace - 1, 0), paused = opt.pace == 0}
-	islands_form(others[soon:], 3, .Low, true)
+	late_started := soon >= len(others) || (opt.shot != "" && opt.after == 0 && opt.bench == 0)
 	hour := opt.hour
 	place := Mat.Stone
 	captured := false
@@ -372,9 +396,11 @@ main :: proc() {
 		hit, before: [3]i32
 		aiming: bool
 		if afoot {
-			hit, before, aiming = raycast(w, eye, look_dir(p.yaw, p.pitch))
-			if why do fmt.print(why_words(w, hit if aiming else {i32(math.floor(p.pos.x)), i32(math.floor(p.pos.y)) - 1, i32(math.floor(p.pos.z))}))
-		} else {
+			if !unseen || opt.shot != "" || why || break_block || place_block {
+				hit, before, aiming = raycast(w, eye, look_dir(p.yaw, p.pitch))
+				if why do fmt.print(why_words(w, hit if aiming else {i32(math.floor(p.pos.x)), i32(math.floor(p.pos.y)) - 1, i32(math.floor(p.pos.z))}))
+			}
+		} else if !unseen || opt.shot != "" || opt.has_cursor || opt.cursor_box || why || break_block || place_block {
 			pointer := [2]f32{0.5, 0.5}   // in a run with no window, the middle, or where the options put it
 			if unseen && opt.has_cursor do pointer = {f32(opt.cursor[0])/f32(pw), f32(opt.cursor[1])/f32(ph)}
 			if !unseen {
@@ -409,6 +435,10 @@ main :: proc() {
 		// A requested screenshot waits until the world has finished loading.
 		backlog := world_backlog(w) + water_backlog(&w.water)
 		idle_frames = idle_frames + 1 if backlog == 0 else 0
+		if !late_started && (idle_frames > 0 || seconds > 0.5) {
+			late_started = true
+			islands_form(others[soon:], 3, .Low, true)
+		}
 		if len(opt.digs) > 0 && idle_frames > 3 {
 			for b in opt.digs {
 				for x in b[0]..=b[3] do for y in b[1]..=b[4] do for z in b[2]..=b[5] do world_set(w, x, y, z, .Air)

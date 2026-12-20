@@ -40,6 +40,7 @@ Copy_Kind :: enum u8 {
 
 Copy_Op :: struct {
 	kind:     Copy_Kind,
+	stage:    ^sdl.GPUTransferBuffer,
 	src_off:  u32,
 	dst_buf:  ^sdl.GPUBuffer,
 	src_buf:  ^sdl.GPUBuffer,
@@ -60,7 +61,7 @@ Upload_Batch :: struct {
 	slot:       int,
 }
 
-upload_init :: proc(u: ^Upload_Batch, dev: ^sdl.GPUDevice, init_bytes: u32 = 8 << 20) {
+upload_init :: proc(u: ^Upload_Batch, dev: ^sdl.GPUDevice, init_bytes: u32 = 4 << 20) {
 	u.dev = dev
 	u.stage_cap = init_bytes
 	u.staging = sdl.CreateGPUTransferBuffer(dev, {usage = .UPLOAD, size = init_bytes})
@@ -73,8 +74,8 @@ upload_tick :: proc(u: ^Upload_Batch, dev: ^sdl.GPUDevice) {
 	clear(&u.old_stage[u.slot])
 }
 
-upload_stage :: proc(u: ^Upload_Batch, data: rawptr, size: u32, align: u32 = 16) -> u32 {
-	off := (u.used + align - 1) &~ (align - 1)
+upload_stage :: proc(u: ^Upload_Batch, data: rawptr, size: u32, align: u32 = 16) -> (stage: ^sdl.GPUTransferBuffer, off: u32) {
+	off = (u.used + align - 1) &~ (align - 1)
 	need := off + size
 	if u.mapped == nil {
 		if need > u.stage_cap {
@@ -84,35 +85,37 @@ upload_stage :: proc(u: ^Upload_Batch, data: rawptr, size: u32, align: u32 = 16)
 		}
 		u.mapped = cast([^]u8)sdl.MapGPUTransferBuffer(u.dev, u.staging, true)
 	} else if need > u.stage_cap {
-		old_stage := u.staging
-		old_mapped := u.mapped
-		for u.stage_cap < need do u.stage_cap *= 2
+		// Retire the full staging buffer without reading back from write-combined GPU memory;
+		// earlier Copy_Ops keep their pointer to old_stage and stay valid for RETIRE_FRAMES.
+		sdl.UnmapGPUTransferBuffer(u.dev, u.staging)
+		append(&u.old_stage[u.slot], u.staging)
+		for u.stage_cap < size do u.stage_cap *= 2
 		u.staging = sdl.CreateGPUTransferBuffer(u.dev, {usage = .UPLOAD, size = u.stage_cap})
 		u.mapped = cast([^]u8)sdl.MapGPUTransferBuffer(u.dev, u.staging, true)
-		if u.used > 0 do mem.copy(u.mapped, old_mapped, int(u.used))
-		sdl.UnmapGPUTransferBuffer(u.dev, old_stage)
-		append(&u.old_stage[u.slot], old_stage)
+		u.used = 0
+		off = 0
+		need = size
 	}
 	u.used = need
 	if size > 0 && data != nil do mem.copy(u.mapped[off:], data, int(size))
-	return off
+	return u.staging, off
 }
 
 upload_buf :: proc(u: ^Upload_Batch, dst: ^sdl.GPUBuffer, dst_off: u32, data: rawptr, size: u32, cycle := false) {
 	if size == 0 || dst == nil do return
-	src_off := upload_stage(u, data, size)
+	stage, src_off := upload_stage(u, data, size)
 	append(&u.ops, Copy_Op{
 		kind = .Upload_Buf_Cycle if cycle else .Upload_Buf,
-		src_off = src_off, dst_buf = dst, dst_off = dst_off, size = size,
+		stage = stage, src_off = src_off, dst_buf = dst, dst_off = dst_off, size = size,
 	})
 }
 
 upload_tex :: proc(u: ^Upload_Batch, dst: ^sdl.GPUTexture, w, h: u32, data: rawptr, size: u32) {
 	if size == 0 || dst == nil do return
-	src_off := upload_stage(u, data, size)
+	stage, src_off := upload_stage(u, data, size)
 	append(&u.ops, Copy_Op{
 		kind = .Upload_Tex,
-		src_off = src_off, dst_tex = dst, w = w, h = h, size = size,
+		stage = stage, src_off = src_off, dst_tex = dst, w = w, h = h, size = size,
 	})
 }
 
@@ -135,12 +138,12 @@ upload_flush :: proc(u: ^Upload_Batch, dev: ^sdl.GPUDevice, cmd: ^sdl.GPUCommand
 	for op in u.ops {
 		switch op.kind {
 		case .Upload_Buf:
-			sdl.UploadToGPUBuffer(pass, {u.staging, op.src_off}, {op.dst_buf, op.dst_off, op.size}, false)
+			sdl.UploadToGPUBuffer(pass, {op.stage, op.src_off}, {op.dst_buf, op.dst_off, op.size}, false)
 		case .Upload_Buf_Cycle:
-			sdl.UploadToGPUBuffer(pass, {u.staging, op.src_off}, {op.dst_buf, op.dst_off, op.size}, true)
+			sdl.UploadToGPUBuffer(pass, {op.stage, op.src_off}, {op.dst_buf, op.dst_off, op.size}, true)
 		case .Upload_Tex:
 			sdl.UploadToGPUTexture(pass,
-				{transfer_buffer = u.staging, offset = op.src_off, pixels_per_row = op.w, rows_per_layer = op.h},
+				{transfer_buffer = op.stage, offset = op.src_off, pixels_per_row = op.w, rows_per_layer = op.h},
 				{texture = op.dst_tex, w = op.w, h = op.h, d = 1}, true)
 		case .Copy_Buf:
 			sdl.CopyGPUBufferToBuffer(pass, {op.src_buf, 0}, {op.dst_buf, 0}, op.size, false)
@@ -235,12 +238,66 @@ arena_upload :: proc(a: ^Gpu_Arena, dev: ^sdl.GPUDevice, u: ^Upload_Batch, data:
 	upload_buf(u, a.buf, span.start*a.page_items*a.elem_size, data, elem_count*a.elem_size)
 	// Fill origin entries directly in the mapped staging transfer buffer (zero extra copy).
 	org_bytes := span.count * size_of([4]i32)
-	src_off := upload_stage(u, nil, org_bytes)
+	stage, src_off := upload_stage(u, nil, org_bytes)
 	dst := (cast([^][4]i32)u.mapped[src_off:])[:span.count]
 	for &o in dst do o = origin
 	append(&u.ops, Copy_Op{
 		kind = .Upload_Buf,
-		src_off = src_off, dst_buf = a.origins, dst_off = span.start*size_of([4]i32), size = org_bytes,
+		stage = stage, src_off = src_off, dst_buf = a.origins, dst_off = span.start*size_of([4]i32), size = org_bytes,
 	})
 	return span
+}
+
+Arena_Item :: struct {
+	data:       rawptr,
+	elem_count: u32,
+	origin:     [4]i32,
+	span:       Page_Span,
+}
+
+// Allocate and upload a batch of items, coalescing consecutive contiguous page runs (up to 2 MiB
+// per run so the 4 MiB staging buffer never doubles) into one UploadToGPUBuffer per buffer.
+arena_upload_batch :: proc(a: ^Gpu_Arena, dev: ^sdl.GPUDevice, u: ^Upload_Batch, items: []Arena_Item) {
+	for &it in items {
+		if it.elem_count > 0 do it.span = arena_alloc(a, dev, u, it.elem_count)
+	}
+	page_bytes := a.page_items * a.elem_size
+	max_run_pages := max(u32(2 << 20) / page_bytes, 1)
+	for i := 0; i < len(items); {
+		if items[i].span.count == 0 { i += 1; continue }
+		j := i + 1
+		total_pages := items[i].span.count
+		for j < len(items) && items[j].span.count > 0 &&
+		    items[j].span.start == items[i].span.start + total_pages &&
+		    total_pages + items[j].span.count <= max_run_pages {
+			total_pages += items[j].span.count
+			j += 1
+		}
+		if j == i + 1 {
+			it := items[i]
+			upload_buf(u, a.buf, it.span.start*page_bytes, it.data, it.elem_count*a.elem_size)
+		} else {
+			run_bytes := total_pages * page_bytes
+			stage, off := upload_stage(u, nil, run_bytes)
+			dst := u.mapped[off:]
+			p_off := u32(0)
+			for k in i..<j {
+				it := items[k]
+				mem.copy(dst[p_off*page_bytes:], it.data, int(it.elem_count*a.elem_size))
+				p_off += it.span.count
+			}
+			append(&u.ops, Copy_Op{kind = .Upload_Buf, stage = stage, src_off = off, dst_buf = a.buf, dst_off = items[i].span.start*page_bytes, size = run_bytes})
+		}
+		org_bytes := total_pages * size_of([4]i32)
+		ostage, ooff := upload_stage(u, nil, org_bytes)
+		odst := (cast([^][4]i32)u.mapped[ooff:])[:total_pages]
+		p_off := u32(0)
+		for k in i..<j {
+			it := items[k]
+			for p in 0..<it.span.count do odst[p_off + p] = it.origin
+			p_off += it.span.count
+		}
+		append(&u.ops, Copy_Op{kind = .Upload_Buf, stage = ostage, src_off = ooff, dst_buf = a.origins, dst_off = items[i].span.start*size_of([4]i32), size = org_bytes})
+		i = j
+	}
 }

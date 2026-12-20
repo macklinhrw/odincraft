@@ -40,6 +40,15 @@ U8 :: #simd[8]u32
 @(private="file")
 B8 :: #simd[8]u8
 
+@(private="file")
+EDGE_W :: u8(1 << 0)   // -X (lx = 0)
+@(private="file")
+EDGE_E :: u8(1 << 1)   // +X (lx = CHUNK - 1)
+@(private="file")
+EDGE_N :: u8(1 << 2)   // -Z (lz = 0)
+@(private="file")
+EDGE_S :: u8(1 << 3)   // +Z (lz = CHUNK - 1)
+
 // One piece of water surface: four corners, and at each corner how the water is moving,
 // how deep it is and how broken it is.
 Water_Quad :: struct {
@@ -47,6 +56,12 @@ Water_Quad :: struct {
 	more: [4][4]f32,   // flow x and z in metres a second, depth, and 0 for level water to 1 for falling
 }
 #assert(size_of(Water_Quad) == 112)
+
+Water_Piece :: struct {
+	chunk: ^Chunk,
+	first: int,
+	count: int,
+}
 
 Water :: struct {
 	floor:          []f32,    // top of the ground in each column; WALL where no chunk is loaded
@@ -62,8 +77,11 @@ Water :: struct {
 	wet:            [WATER_SPAN*WATER_SPAN]bool,     // there is water here
 	wet_rows:       [WATER_SPAN*WATER_SPAN]u32,      // bit lz: row lz may have depth > 0, before != 0, or standing > 0
 	flow_rows:      [WATER_SPAN*WATER_SPAN]u32,      // bit lz: row lz may have non-zero flow_x or flow_z
+	shown_rows:     [WATER_SPAN*WATER_SPAN]u32,      // bit lz: row lz may have non-zero shown depth
 	has_sea:        [WATER_SPAN*WATER_SPAN]bool,     // chunk contains at least one sea column
 	has_still:      [WATER_SPAN*WATER_SPAN]bool,     // chunk contains at least one still (lake/pond) column
+	all_sea:        [WATER_SPAN*WATER_SPAN]bool,     // every column is deep unroofed sea (candidate for all_calm)
+	calm_rest:      [WATER_SPAN*WATER_SPAN]bool,     // verified all-calm sea chunk at rest, unedited since scan
 	stale:          [WATER_SPAN*WATER_SPAN]bool,     // the surface no longer matches the water
 	refresh:        [WATER_SPAN*WATER_SPAN]bool,     // rebuild after first solving newly opened edges
 	unbuilt:        [WATER_SPAN*WATER_SPAN]bool,     // loaded, and its surface has not been built yet
@@ -72,6 +90,11 @@ Water :: struct {
 	mask:           ^sdl.GPUTexture,   // which squares have simulated water drawn, for the far water to give way to
 	mask_stale:     bool,
 	ver:            int,               // incremented whenever any water/plant GPU span or calm state changes
+	quad_scratch:   [dynamic]Water_Quad,
+	piece_scratch:  [dynamic]Water_Piece,
+	work_scratch:   [dynamic]^Chunk,
+	moved_scratch:  [dynamic]u32,
+	edge_scratch:   [dynamic]u8,
 }
 
 water_cell :: #force_inline proc(x, z: i32) -> int {
@@ -156,9 +179,60 @@ column_floor :: proc(blocks: []Mat, h, y_base, x, z: i32, supply := f32(NO_WATER
 water_wake :: proc(wt: ^Water, cx, cz: i32, changed := false) {
 	for dz in i32(-1)..=1 do for dx in i32(-1)..=1 {
 		s := water_slot(cx + dx, cz + dz)
+		if wt.chunks[s] == nil do continue
 		wt.awake[s] = true
-		wt.refresh[s] ||= changed
+		if changed {
+			wt.refresh[s] = true
+			wt.calm_rest[s] = false
+			wt.all_sea[s] = false
+		}
 	}
+}
+
+@(private="file")
+cell_calm_level :: #force_inline proc(wt: ^Water, j: int) -> bool {
+	f, d := wt.floor[j], wt.depth[j]
+	if d == 0 && f >= SEA_SURFACE do return true
+	return wt.sea[j] && d > SHOWN && !wt.roof[j] && abs(f + d - SEA_SURFACE) <= 0.001 && abs(wt.flow_x[j]) <= 1e-4 && abs(wt.flow_z[j]) <= 1e-4
+}
+
+// Whether every cell on chunk (cx, cz)'s shared border or corner facing neighbour (cx+dx, cz+dz)
+// satisfies cell_calm_ok (the exact halo predicate of water_scan_chunk).
+@(private="file")
+chunk_border_calm_ok :: proc(wt: ^Water, cx, cz, dx, dz: i32) -> bool {
+	bx := int(cx & (WATER_SPAN - 1))*CHUNK
+	bz := int(cz & (WATER_SPAN - 1))*CHUNK
+	if dx != 0 && dz != 0 {
+		lx := 0 if dx < 0 else CHUNK - 1
+		lz := 0 if dz < 0 else CHUNK - 1
+		return cell_calm_ok(wt, (bz + lz)*WATER_N + bx + lx)
+	}
+	if dx != 0 {
+		lx := 0 if dx < 0 else CHUNK - 1
+		for lz in 0..<CHUNK do if !cell_calm_ok(wt, (bz + lz)*WATER_N + bx + lx) do return false
+		return true
+	}
+	lz := 0 if dz < 0 else CHUNK - 1
+	row := (bz + lz)*WATER_N + bx
+	for lx in 0..<CHUNK do if !cell_calm_ok(wt, row + lx) do return false
+	return true
+}
+
+// Whether every cell on chunk (cx, cz)'s shared cardinal border facing (cx+dx, cz+dz)
+// is calm-sea compatible AND produces zero net depth change with calm sea at SEA_SURFACE.
+@(private="file")
+chunk_border_calm_level :: proc(wt: ^Water, cx, cz, dx, dz: i32) -> bool {
+	bx := int(cx & (WATER_SPAN - 1))*CHUNK
+	bz := int(cz & (WATER_SPAN - 1))*CHUNK
+	if dx != 0 {
+		lx := 0 if dx < 0 else CHUNK - 1
+		for lz in 0..<CHUNK do if !cell_calm_level(wt, (bz + lz)*WATER_N + bx + lx) do return false
+		return true
+	}
+	lz := 0 if dz < 0 else CHUNK - 1
+	row := (bz + lz)*WATER_N + bx
+	for lx in 0..<CHUNK do if !cell_calm_level(wt, row + lx) do return false
+	return true
 }
 
 // Ground moved under a column. Water standing on ground that rose is pushed out.
@@ -169,15 +243,18 @@ water_set_floor :: #force_inline proc(wt: ^Water, i: int, floor: f32) {
 
 // A chunk has arrived, for the first time or rebuilt after an edit.
 water_load :: proc(wt: ^Water, c: ^Chunk, b: ^Built) {
-	s := water_slot(c.key.x, c.key.z)
+	cx, cz := c.key.x, c.key.z
+	s := water_slot(cx, cz)
 	fresh := wt.chunks[s] != c
 	wt.chunks[s] = c
-	bx := int(c.key.x & (WATER_SPAN - 1))*CHUNK
-	bz := int(c.key.z & (WATER_SPAN - 1))*CHUNK
+	wt.calm_rest[s] = false
+	bx := int(cx & (WATER_SPAN - 1))*CHUNK
+	bz := int(cz & (WATER_SPAN - 1))*CHUNK
 	if fresh {
 		wrows: u32
 		sea_any, still_any := U8(0), U8(0)
-		neg_one := F8(-1)
+		sea_calm_all := U8(0xFFFF_FFFF)
+		deep_v := F8(1.5)
 		zero := F8(0)
 		for lz in 0..<CHUNK {
 			row := (bz + lz)*WATER_N + bx
@@ -191,11 +268,14 @@ water_load :: proc(wt: ^Water, c: ^Chunk, b: ^Built) {
 			for lx := 0; lx < CHUNK; lx += 8 {
 				d := simd.max(load_f8(b.hold, k + lx) - load_f8(b.floor, k + lx), zero)
 				rm = simd.bit_or(rm, simd.lanes_gt(d, zero))
-				sea_any = simd.bit_or(sea_any, load_b8_mask(b.sea, k + lx))
+				sm := load_b8_mask(b.sea, k + lx)
+				sea_any = simd.bit_or(sea_any, sm)
 				still_any = simd.bit_or(still_any, load_b8_mask(b.still, k + lx))
+				roof_m := load_b8_mask(b.roof, k + lx)
+				sea_calm_all = simd.bit_and(sea_calm_all, simd.bit_and_not(simd.bit_and(sm, simd.lanes_ge(d, deep_v)), roof_m))
 				store_f8(wt.depth, row + lx, d)
 				store_f8(wt.before, row + lx, d)
-				store_f8(wt.shown, row + lx, neg_one)
+				store_f8(wt.shown, row + lx, zero)
 				store_f8(wt.flow_x, row + lx, zero)
 				store_f8(wt.flow_z, row + lx, zero)
 			}
@@ -206,19 +286,82 @@ water_load :: proc(wt: ^Water, c: ^Chunk, b: ^Built) {
 		wt.has_sea[s] = simd.reduce_or(sea_any) != 0
 		wt.has_still[s] = simd.reduce_or(still_any) != 0
 		wt.flow_rows[s] = 0
-		wt.unbuilt[s] = true
-	} else {
-		for lz in 0..<CHUNK {
-			row := (bz + lz)*WATER_N + bx
-			k := lz*CHUNK
-			copy(wt.roof[row:row + CHUNK], b.roof[k:k + CHUNK])
-			for lx in 0..<CHUNK do water_set_floor(wt, row + lx, b.floor[k + lx])
+		wt.shown_rows[s] = 0
+		wt.mask_stale = true
+
+		all_sea_calm := simd.reduce_and(sea_calm_all) != 0
+		wt.all_sea[s] = all_sea_calm
+		if wrows == 0 {
+			// Fresh completely dry chunk: shown is already 0 and no water surface exists.
+			wt.unbuilt[s] = false
+			wt.stale[s] = false
+			wt.refresh[s] = false
+			need_self_wake := false
+			for dz in i32(-1)..=1 do for dx in i32(-1)..=1 {
+				if dx == 0 && dz == 0 do continue
+				ns := water_slot(cx + dx, cz + dz)
+				n := wt.chunks[ns]
+				if n == nil || !wt.wet[ns] do continue
+				cardinal := dx == 0 || dz == 0
+				if wt.calm_rest[ns] || (wt.unbuilt[ns] && wt.all_sea[ns]) {
+					ok := chunk_border_calm_level(wt, cx, cz, dx, dz) if cardinal else chunk_border_calm_ok(wt, cx, cz, dx, dz)
+					if ok do continue
+					wt.stale[ns] = true
+					wt.calm_rest[ns] = false
+				}
+				wt.awake[ns] = true
+				wt.refresh[ns] = true
+				if cardinal do need_self_wake = true
+			}
+			wt.awake[s] = need_self_wake
+		} else {
+			wt.unbuilt[s] = true
+			wt.stale[s] = true
+			wt.refresh[s] = false
+			need_self_wake := !all_sea_calm
+			for dz in i32(-1)..=1 do for dx in i32(-1)..=1 {
+				if dx == 0 && dz == 0 do continue
+				ns := water_slot(cx + dx, cz + dz)
+				n := wt.chunks[ns]
+				if n == nil do continue
+				cardinal := dx == 0 || dz == 0
+				if !wt.wet[ns] {
+					if cardinal && (!all_sea_calm || !chunk_border_calm_level(wt, n.key.x, n.key.z, -dx, -dz)) {
+						wt.awake[ns] = true
+						need_self_wake = true
+					}
+					continue
+				}
+				if wt.calm_rest[ns] || (wt.unbuilt[ns] && wt.all_sea[ns]) {
+					ok := chunk_border_calm_level(wt, cx, cz, dx, dz) if cardinal else chunk_border_calm_ok(wt, cx, cz, dx, dz)
+					if ok do continue
+					wt.stale[ns] = true
+					wt.calm_rest[ns] = false
+				}
+				wt.awake[ns] = true
+				wt.refresh[ns] = true
+				if cardinal && all_sea_calm && !chunk_border_calm_level(wt, n.key.x, n.key.z, -dx, -dz) {
+					need_self_wake = true
+				}
+			}
+			wt.awake[s] = need_self_wake
 		}
-		wt.wet_rows[s] = 0xFFFF_FFFF
-		wt.wet[s] = true   // until a step finds otherwise
+		return
 	}
+
+	wt.all_sea[s] = false
+
+	for lz in 0..<CHUNK {
+		row := (bz + lz)*WATER_N + bx
+		k := lz*CHUNK
+		copy(wt.roof[row:row + CHUNK], b.roof[k:k + CHUNK])
+		for lx in 0..<CHUNK do water_set_floor(wt, row + lx, b.floor[k + lx])
+	}
+	wt.wet_rows[s] = 0xFFFF_FFFF
+	wt.wet[s] = true   // until a step finds otherwise
+	wt.shown_rows[s] = 0xFFFF_FFFF
 	wt.stale[s], wt.mask_stale = true, true
-	water_wake(wt, c.key.x, c.key.z, true)
+	water_wake(wt, cx, cz, true)
 }
 
 // Chunks whose water has not been drawn yet.
@@ -232,8 +375,11 @@ water_unload :: proc(wt: ^Water, g: ^Gpu, c: ^Chunk) {
 	c.water_span, c.water_count = {}, 0
 	s := water_slot(c.key.x, c.key.z)
 	if wt.chunks[s] != c do return
+	was_wet := wt.wet[s]
+	was_wrows := wt.wet_rows[s]
 	wt.chunks[s], wt.unbuilt[s], wt.wet[s], wt.wet_rows[s], wt.flow_rows[s] = nil, false, false, 0, 0
-	wt.has_sea[s], wt.has_still[s] = false, false
+	wt.shown_rows[s], wt.has_sea[s], wt.has_still[s], wt.all_sea[s], wt.calm_rest[s] = 0, false, false, false, false
+	wt.awake[s], wt.stale[s], wt.refresh[s] = false, false, false
 	bx := int(c.key.x & (WATER_SPAN - 1))*CHUNK
 	bz := int(c.key.z & (WATER_SPAN - 1))*CHUNK
 	wall_v, zero_v := F8(WALL), F8(0)
@@ -246,14 +392,55 @@ water_unload :: proc(wt: ^Water, g: ^Gpu, c: ^Chunk) {
 			store_f8(wt.flow_z, row + lx, zero_v)
 		}
 	}
-	// Newly opened rims on adjacent chunks need Pass 3 to evaluate their rim cells.
+	// Newly opened rims only affect neighbours with water (or drained still lakes whose rim
+	// reverts to standing). Calm sea chunks stay calm against WALL, and dry neighbours stay dry.
 	cx, cz := c.key.x, c.key.z
-	if ns := water_slot(cx, cz - 1); wt.chunks[ns] != nil { wt.wet_rows[ns] |= u32(1) << (CHUNK - 1); wt.wet[ns] = true }
-	if ss := water_slot(cx, cz + 1); wt.chunks[ss] != nil { wt.wet_rows[ss] |= 1; wt.wet[ss] = true }
-	if ws := water_slot(cx - 1, cz); wt.chunks[ws] != nil { wt.wet_rows[ws] = 0xFFFF_FFFF; wt.wet[ws] = true }
-	if es := water_slot(cx + 1, cz); wt.chunks[es] != nil { wt.wet_rows[es] = 0xFFFF_FFFF; wt.wet[es] = true }
+	if ns := water_slot(cx, cz - 1); wt.chunks[ns] != nil && !wt.calm_rest[ns] {
+		if wt.has_still[ns] {
+			wt.wet_rows[ns] |= u32(1) << (CHUNK - 1)
+			wt.wet[ns] = true
+		} else if !wt.wet[ns] && (was_wrows & 1) != 0 && (wt.flow_rows[ns] & (u32(1) << (CHUNK - 1))) != 0 {
+			nbx := int(cx & (WATER_SPAN - 1))*CHUNK
+			nbz := int((cz - 1) & (WATER_SPAN - 1))*CHUNK
+			nrow := (nbz + CHUNK - 1)*WATER_N + nbx
+			slice.zero(wt.flow_z[nrow:nrow + CHUNK])
+			wt.flow_rows[ns] &~= u32(1) << (CHUNK - 1)
+		}
+	}
+	if ss := water_slot(cx, cz + 1); wt.chunks[ss] != nil && !wt.calm_rest[ss] {
+		if wt.has_still[ss] {
+			wt.wet_rows[ss] |= 1
+			wt.wet[ss] = true
+		}
+	}
+	if ws := water_slot(cx - 1, cz); wt.chunks[ws] != nil && !wt.calm_rest[ws] {
+		if wt.has_still[ws] {
+			wt.wet_rows[ws] = 0xFFFF_FFFF
+			wt.wet[ws] = true
+		} else if !wt.wet[ws] && was_wet && wt.flow_rows[ws] != 0 {
+			wbx := int((cx - 1) & (WATER_SPAN - 1))*CHUNK
+			wbz := int(cz & (WATER_SPAN - 1))*CHUNK
+			for bits := wt.flow_rows[ws]; bits != 0; bits &= bits - 1 {
+				lz := int(intrinsics.count_trailing_zeros(bits))
+				wt.flow_x[(wbz + lz)*WATER_N + wbx + CHUNK - 1] = 0
+			}
+			wt.flow_rows[ws] = 0
+		}
+	}
+	if es := water_slot(cx + 1, cz); wt.chunks[es] != nil && !wt.calm_rest[es] {
+		if wt.has_still[es] {
+			wt.wet_rows[es] = 0xFFFF_FFFF
+			wt.wet[es] = true
+		}
+	}
+	for dz in i32(-1)..=1 do for dx in i32(-1)..=1 {
+		if dx == 0 && dz == 0 do continue
+		ns := water_slot(cx + dx, cz + dz)
+		if wt.chunks[ns] == nil || wt.calm_rest[ns] || !wt.wet[ns] do continue
+		wt.awake[ns] = true
+		wt.refresh[ns] = true
+	}
 	wt.mask_stale = true
-	water_wake(wt, cx, cz, true)
 }
 
 // A block changed at a column: find its ground again.
@@ -268,6 +455,8 @@ water_refloor :: proc(wt: ^Water, x, z: i32) {
 	wt.roof[i] = roofed
 	wt.wet_rows[s] |= u32(1) << u32(z & (CHUNK - 1))
 	wt.wet[s] = true
+	wt.all_sea[s] = false
+	wt.calm_rest[s] = false
 	wt.stale[s] = true
 	water_wake(wt, cx, cz, true)
 }
@@ -305,27 +494,52 @@ water_cross_f8 :: #force_inline proc(da, db, fa, fb, ha, hb, open, drop, hoa, ho
 
 water_step :: proc(wt: ^Water) {
 	// Chunks where something is moving and there is water in reach. Most of the land is
-	// dry hillside and is skipped.
-	work := make([dynamic]^Chunk, 0, 128, context.temp_allocator)
-	for c, s in wt.chunks {
-		if c == nil || !wt.awake[s] do continue
-		cx, cz := c.key.x, c.key.z
-		xm := int((cx - 1) & (WATER_SPAN - 1))
-		x0 := int(cx & (WATER_SPAN - 1))
-		xp := int((cx + 1) & (WATER_SPAN - 1))
-		zm := int((cz - 1) & (WATER_SPAN - 1))*WATER_SPAN
-		z0 := int(cz & (WATER_SPAN - 1))*WATER_SPAN
-		zp := int((cz + 1) & (WATER_SPAN - 1))*WATER_SPAN
-		near := wt.wet[z0 + x0] ||
-			wt.wet[z0 + xm] || wt.wet[z0 + xp] || wt.wet[zm + x0] || wt.wet[zp + x0] ||
-			wt.wet[zm + xm] || wt.wet[zm + xp] || wt.wet[zp + xm] || wt.wet[zp + xp]
-		if near do append(&work, c)
+	// dry hillside and is skipped via a word-wide scan of awake flags.
+	clear(&wt.work_scratch)
+	in_work: [WATER_SPAN*WATER_SPAN]bool
+	awake_words := (cast(^[WATER_SPAN*WATER_SPAN/8]u64)&wt.awake[0])^
+	for aw, wi in awake_words {
+		if aw == 0 do continue
+		base := wi * 8
+		for b in 0..<8 {
+			s := base + b
+			if !wt.awake[s] do continue
+			c := wt.chunks[s]
+			if c == nil {
+				wt.awake[s] = false
+				wt.refresh[s] = false
+				continue
+			}
+			cx, cz := c.key.x, c.key.z
+			xm := int((cx - 1) & (WATER_SPAN - 1))
+			x0 := int(cx & (WATER_SPAN - 1))
+			xp := int((cx + 1) & (WATER_SPAN - 1))
+			zm := int((cz - 1) & (WATER_SPAN - 1))*WATER_SPAN
+			z0 := int(cz & (WATER_SPAN - 1))*WATER_SPAN
+			zp := int((cz + 1) & (WATER_SPAN - 1))*WATER_SPAN
+			near := wt.wet[z0 + x0] ||
+				wt.wet[z0 + xm] || wt.wet[z0 + xp] || wt.wet[zm + x0] || wt.wet[zp + x0] ||
+				wt.flow_rows[s] != 0
+			if near {
+				append(&wt.work_scratch, c)
+				in_work[s] = true
+			} else {
+				wt.awake[s] = false
+				wt.refresh[s] = false
+			}
+		}
 	}
+	work := wt.work_scratch[:]
 	if len(work) == 0 do return
 
-	moved_rows := make([]u32, len(work), context.temp_allocator)
+	non_zero_resize(&wt.moved_scratch, len(work))
+	non_zero_resize(&wt.edge_scratch, len(work))
+	moved_rows := wt.moved_scratch[:]
+	edge_masks := wt.edge_scratch[:]
+	slice.zero(edge_masks)
 	zero := F8(0)
 	open_eps := F8(0.001)
+	flow_eps := F8(1e-4)
 
 	// Pass 1: how much crosses each edge, all from the state as it stands.
 	for c, ci in work {
@@ -335,11 +549,69 @@ water_step :: proc(wt: ^Water) {
 		bz := int(cz & (WATER_SPAN - 1))*CHUNK
 		east_bx := (bx + CHUNK) & (WATER_N - 1)
 		south_bz := (bz + CHUNK) & (WATER_N - 1)
+		old_frows := wt.flow_rows[s]
+
+		if wt.calm_rest[s] {
+			// All 1024 interior cells are sea at SEA_SURFACE; only east/south edges touching
+			// a non-calm chunk can produce real flux.
+			new_frows: u32
+			es := water_slot(cx + 1, cz)
+			if wt.chunks[es] != nil && !wt.calm_rest[es] {
+				for lz in 0..<CHUNK {
+					zr := (bz + lz)*WATER_N
+					i := zr + bx + (CHUNK - 1)
+					fx := water_cross(wt, i, zr + east_bx)
+					wt.flow_x[i] = fx
+					if fx != 0 {
+						new_frows |= u32(1) << u32(lz)
+						if abs(fx) > 1e-4 do wt.stale[s] = true
+					}
+				}
+			} else if old_frows != 0 {
+				for bits := old_frows; bits != 0; bits &= bits - 1 {
+					lz := int(intrinsics.count_trailing_zeros(bits))
+					wt.flow_x[(bz + lz)*WATER_N + bx + (CHUNK - 1)] = 0
+				}
+			}
+			ss := water_slot(cx, cz + 1)
+			last_row := (bz + CHUNK - 1)*WATER_N + bx
+			if wt.chunks[ss] != nil && !wt.calm_rest[ss] {
+				south_row := south_bz*WATER_N + bx
+				fnz := U8(0)
+				disturbed := U8(0)
+				for lx := 0; lx < CHUNK; lx += 8 {
+					da := load_f8(wt.depth, last_row + lx)
+					db := load_f8(wt.depth, south_row + lx)
+					fa := load_f8(wt.floor, last_row + lx)
+					fb := load_f8(wt.floor, south_row + lx)
+					ha := fa + da
+					hb := fb + db
+					diff := simd.lanes_ne(ha, hb)
+					fz := zero
+					if simd.reduce_or(diff) != 0 {
+						open := simd.max(ha, hb) - simd.max(fa, fb)
+						act := simd.bit_and(diff, simd.lanes_gt(open, open_eps))
+						if simd.reduce_or(act) != 0 {
+							fz = water_cross_f8(da, db, fa, fb, ha, hb, open, simd.abs(ha - hb), load_f8(wt.hold, last_row + lx), load_f8(wt.hold, south_row + lx), act)
+							fnz = simd.bit_or(fnz, simd.lanes_ne(fz, zero))
+							disturbed = simd.bit_or(disturbed, simd.lanes_gt(simd.abs(fz), flow_eps))
+						}
+					}
+					store_f8(wt.flow_z, last_row + lx, fz)
+				}
+				if simd.reduce_or(fnz) != 0 do new_frows |= u32(1) << (CHUNK - 1)
+				if simd.reduce_or(disturbed) != 0 do wt.stale[s] = true
+			} else if (old_frows & (u32(1) << (CHUNK - 1))) != 0 {
+				slice.zero(wt.flow_z[last_row:last_row + CHUNK])
+			}
+			moved_rows[ci] = new_frows
+			wt.flow_rows[s] = new_frows
+			continue
+		}
 
 		wrows := wt.wet_rows[s]
 		east_wrows := wt.wet_rows[water_slot(cx + 1, cz)]
 		south_wrows := wt.wet_rows[water_slot(cx, cz + 1)]
-		old_frows := wt.flow_rows[s]
 
 		// Rows where either this row, its south row, or its east neighbour cell may have water.
 		south_adj := (wrows >> 1) | ((south_wrows & 1) << (CHUNK - 1))
@@ -501,52 +773,72 @@ water_step :: proc(wt: ^Water) {
 		if frows == 0 do continue
 		cx, cz := c.key.x, c.key.z
 		s := water_slot(cx, cz)
-		mod_rows := frows | (frows << 1)
-		wt.wet_rows[s] |= mod_rows
-		wt.wet[s] = true
 		bx := int(cx & (WATER_SPAN - 1))*CHUNK
 		bz := int(cz & (WATER_SPAN - 1))*CHUNK
 		east_bx := (bx + CHUNK) & (WATER_N - 1)
 		south_bz := (bz + CHUNK) & (WATER_N - 1)
 		east_wrows: u32
-		for bits := mod_rows; bits != 0; bits &= bits - 1 {
-			lz := int(intrinsics.count_trailing_zeros(bits))
-			rbit := u32(1) << u32(lz)
-			row := (bz + lz)*WATER_N + bx
-			has_self := (frows & rbit) != 0
-			has_north := lz > 0 && (frows & (rbit >> 1)) != 0
-			if has_self {
-				prev_fx := zero
-				if has_north {
-					north_row := row - WATER_N
-					for lx := 0; lx < CHUNK; lx += 8 {
-						d := load_f8(wt.depth, row + lx)
-						fx := load_f8(wt.flow_x, row + lx)
-						fz := load_f8(wt.flow_z, row + lx)
-						fz_n := load_f8(wt.flow_z, north_row + lx)
-						fx_w := simd.shuffle(prev_fx, fx, 7, 8, 9, 10, 11, 12, 13, 14)
-						prev_fx = fx
-						store_f8(wt.depth, row + lx, ((d + fx_w) + fz_n) - fx - fz)
+
+		if wt.calm_rest[s] {
+			// Calm sea chunk: internal cells are all sea (Pass 3 keeps them at standing);
+			// only deliver border flux into non-sea east/south neighbours.
+			for bits := frows; bits != 0; bits &= bits - 1 {
+				lz := int(intrinsics.count_trailing_zeros(bits))
+				zr := (bz + lz)*WATER_N
+				if fx31 := wt.flow_x[zr + bx + (CHUNK - 1)]; fx31 != 0 {
+					ec := zr + east_bx
+					if !wt.sea[ec] {
+						wt.depth[ec] += fx31
+						east_wrows |= u32(1) << u32(lz)
+					}
+				}
+			}
+		} else {
+			mod_rows := frows | (frows << 1)
+			wt.wet_rows[s] |= mod_rows
+			wt.wet[s] = true
+			for bits := mod_rows; bits != 0; bits &= bits - 1 {
+				lz := int(intrinsics.count_trailing_zeros(bits))
+				rbit := u32(1) << u32(lz)
+				row := (bz + lz)*WATER_N + bx
+				has_self := (frows & rbit) != 0
+				has_north := lz > 0 && (frows & (rbit >> 1)) != 0
+				if has_self {
+					prev_fx := zero
+					if has_north {
+						north_row := row - WATER_N
+						for lx := 0; lx < CHUNK; lx += 8 {
+							d := load_f8(wt.depth, row + lx)
+							fx := load_f8(wt.flow_x, row + lx)
+							fz := load_f8(wt.flow_z, row + lx)
+							fz_n := load_f8(wt.flow_z, north_row + lx)
+							fx_w := simd.shuffle(prev_fx, fx, 7, 8, 9, 10, 11, 12, 13, 14)
+							prev_fx = fx
+							store_f8(wt.depth, row + lx, ((d + fx_w) + fz_n) - fx - fz)
+						}
+					} else {
+						for lx := 0; lx < CHUNK; lx += 8 {
+							d := load_f8(wt.depth, row + lx)
+							fx := load_f8(wt.flow_x, row + lx)
+							fz := load_f8(wt.flow_z, row + lx)
+							fx_w := simd.shuffle(prev_fx, fx, 7, 8, 9, 10, 11, 12, 13, 14)
+							prev_fx = fx
+							store_f8(wt.depth, row + lx, (d + fx_w) - fx - fz)
+						}
+					}
+					if fx31 := simd.extract(prev_fx, 7); fx31 != 0 {
+						ec := (bz + lz)*WATER_N + east_bx
+						if !wt.sea[ec] {
+							wt.depth[ec] += fx31
+							east_wrows |= rbit
+						}
 					}
 				} else {
+					// Only receives vertical flow from north_row inside this chunk.
+					north_row := row - WATER_N
 					for lx := 0; lx < CHUNK; lx += 8 {
-						d := load_f8(wt.depth, row + lx)
-						fx := load_f8(wt.flow_x, row + lx)
-						fz := load_f8(wt.flow_z, row + lx)
-						fx_w := simd.shuffle(prev_fx, fx, 7, 8, 9, 10, 11, 12, 13, 14)
-						prev_fx = fx
-						store_f8(wt.depth, row + lx, (d + fx_w) - fx - fz)
+						store_f8(wt.depth, row + lx, load_f8(wt.depth, row + lx) + load_f8(wt.flow_z, north_row + lx))
 					}
-				}
-				if fx31 := simd.extract(prev_fx, 7); fx31 != 0 {
-					wt.depth[(bz + lz)*WATER_N + east_bx] += fx31
-					east_wrows |= rbit
-				}
-			} else {
-				// Only receives vertical flow from north_row inside this chunk.
-				north_row := row - WATER_N
-				for lx := 0; lx < CHUNK; lx += 8 {
-					store_f8(wt.depth, row + lx, load_f8(wt.depth, row + lx) + load_f8(wt.flow_z, north_row + lx))
 				}
 			}
 		}
@@ -554,6 +846,8 @@ water_step :: proc(wt: ^Water) {
 			es := water_slot(cx + 1, cz)
 			wt.wet_rows[es] |= east_wrows
 			wt.wet[es] = true
+			edge_masks[ci] |= EDGE_E
+			if !in_work[es] && wt.chunks[es] != nil do wt.awake[es] = true
 		}
 		if (frows & (u32(1) << (CHUNK - 1))) != 0 {
 			last_row := (bz + CHUNK - 1)*WATER_N + bx
@@ -561,13 +855,20 @@ water_step :: proc(wt: ^Water) {
 			south_nz := U8(0)
 			for lx := 0; lx < CHUNK; lx += 8 {
 				fz := load_f8(wt.flow_z, last_row + lx)
-				south_nz = simd.bit_or(south_nz, simd.lanes_ne(fz, zero))
-				store_f8(wt.depth, south_row + lx, load_f8(wt.depth, south_row + lx) + fz)
+				not_sea := simd.bit_not(load_b8_mask(wt.sea, south_row + lx))
+				eff := simd.bit_and(simd.lanes_ne(fz, zero), not_sea)
+				if simd.reduce_or(eff) != 0 {
+					south_nz = simd.bit_or(south_nz, eff)
+					d_s := load_f8(wt.depth, south_row + lx)
+					store_f8(wt.depth, south_row + lx, simd.select(eff, d_s + fz, d_s))
+				}
 			}
 			if simd.reduce_or(south_nz) != 0 {
 				ss := water_slot(cx, cz + 1)
 				wt.wet_rows[ss] |= 1
 				wt.wet[ss] = true
+				edge_masks[ci] |= EDGE_S
+				if !in_work[ss] && wt.chunks[ss] != nil do wt.awake[ss] = true
 			}
 		}
 	}
@@ -578,9 +879,15 @@ water_step :: proc(wt: ^Water) {
 	redraw_eps := F8(0.004)
 	all_true := U8(0xFFFF_FFFF)
 	all_false := U8(0)
-	for c in work {
+	for c, ci in work {
 		cx, cz := c.key.x, c.key.z
 		s := water_slot(cx, cz)
+		if wt.calm_rest[s] {
+			wt.awake[s] = false
+			wt.stale[s] ||= wt.refresh[s]
+			wt.refresh[s] = false
+			continue
+		}
 		wrows := wt.wet_rows[s]
 		if wrows == 0 {
 			wt.awake[s] = false
@@ -595,7 +902,9 @@ water_step :: proc(wt: ^Water) {
 		max_change := zero
 		redraw_mask := all_false
 		already_stale := wt.stale[s]
+		redraw := false
 		new_wrows: u32
+		rim_mask: u8
 		has_sea, has_still := wt.has_sea[s], wt.has_still[s]
 		has_rim := west || east || north || south
 
@@ -604,6 +913,12 @@ water_step :: proc(wt: ^Water) {
 			for bits := wrows; bits != 0; bits &= bits - 1 {
 				lz := int(intrinsics.count_trailing_zeros(bits))
 				row := (bz + lz)*WATER_N + bx
+				b0, b31 := wt.before[row], wt.before[row + CHUNK - 1]
+				row_edge := lz == 0 || lz == CHUNK - 1
+				prev_row: [4]F8 = ---
+				if row_edge {
+					prev_row = {load_f8(wt.before, row), load_f8(wt.before, row + 8), load_f8(wt.before, row + 16), load_f8(wt.before, row + 24)}
+				}
 				row_wet := all_false
 				for lx := 0; lx < CHUNK; lx += 8 {
 					d := load_f8(wt.depth, row + lx)
@@ -630,6 +945,19 @@ water_step :: proc(wt: ^Water) {
 					store_f8(wt.depth, row + lx, res)
 					store_f8(wt.before, row + lx, res)
 				}
+				if !already_stale && simd.reduce_or(redraw_mask) != 0 {
+					already_stale = true
+					redraw = true
+				}
+				if wt.before[row] != b0 do rim_mask |= EDGE_W
+				if wt.before[row + CHUNK - 1] != b31 do rim_mask |= EDGE_E
+				if row_edge {
+					ch := simd.bit_or(
+						simd.bit_or(simd.lanes_ne(load_f8(wt.before, row), prev_row[0]), simd.lanes_ne(load_f8(wt.before, row + 8), prev_row[1])),
+						simd.bit_or(simd.lanes_ne(load_f8(wt.before, row + 16), prev_row[2]), simd.lanes_ne(load_f8(wt.before, row + 24), prev_row[3])),
+					)
+					if simd.reduce_or(ch) != 0 do rim_mask |= EDGE_N if lz == 0 else EDGE_S
+				}
 				if simd.reduce_or(row_wet) != 0 do new_wrows |= u32(1) << u32(lz)
 			}
 		} else {
@@ -638,6 +966,12 @@ water_step :: proc(wt: ^Water) {
 			for bits := wrows; bits != 0; bits &= bits - 1 {
 				lz := int(intrinsics.count_trailing_zeros(bits))
 				row := (bz + lz)*WATER_N + bx
+				b0, b31 := wt.before[row], wt.before[row + CHUNK - 1]
+				row_edge := lz == 0 || lz == CHUNK - 1
+				prev_row: [4]F8 = ---
+				if row_edge {
+					prev_row = {load_f8(wt.before, row), load_f8(wt.before, row + 8), load_f8(wt.before, row + 16), load_f8(wt.before, row + 24)}
+				}
 				row_rim := (north && lz == 0) || (south && lz == CHUNK - 1)
 				rim_first := all_true if row_rim else west_v
 				rim_mid := all_true if row_rim else all_false
@@ -674,11 +1008,23 @@ water_step :: proc(wt: ^Water) {
 					store_f8(wt.depth, row + lx, res)
 					store_f8(wt.before, row + lx, res)
 				}
+				if !already_stale && simd.reduce_or(redraw_mask) != 0 {
+					already_stale = true
+					redraw = true
+				}
+				if wt.before[row] != b0 do rim_mask |= EDGE_W
+				if wt.before[row + CHUNK - 1] != b31 do rim_mask |= EDGE_E
+				if row_edge {
+					ch := simd.bit_or(
+						simd.bit_or(simd.lanes_ne(load_f8(wt.before, row), prev_row[0]), simd.lanes_ne(load_f8(wt.before, row + 8), prev_row[1])),
+						simd.bit_or(simd.lanes_ne(load_f8(wt.before, row + 16), prev_row[2]), simd.lanes_ne(load_f8(wt.before, row + 24), prev_row[3])),
+					)
+					if simd.reduce_or(ch) != 0 do rim_mask |= EDGE_N if lz == 0 else EDGE_S
+				}
 				if simd.reduce_or(row_wet) != 0 do new_wrows |= u32(1) << u32(lz)
 			}
 		}
 		change := simd.reduce_max(max_change)
-		redraw := !already_stale && simd.reduce_or(redraw_mask) != 0
 		wet := new_wrows != 0
 		wt.awake[s] = change > 0.0002
 		wt.wet_rows[s] = new_wrows
@@ -687,8 +1033,59 @@ water_step :: proc(wt: ^Water) {
 		// neighbour loads, while their velocity changed from zero.
 		wt.stale[s] ||= redraw || wt.refresh[s] && wet
 		wt.refresh[s] = false
+		if wt.awake[s] do edge_masks[ci] |= rim_mask
 	}
-	for c in work do if wt.awake[water_slot(c.key.x, c.key.z)] do water_wake(wt, c.key.x, c.key.z)
+
+	// Only wake neighbours across borders that have active flux or rim depth changes
+	// (plus diagonal corners when both adjacent edges are active).
+	for c, ci in work {
+		cx, cz := c.key.x, c.key.z
+		s := water_slot(cx, cz)
+		if !wt.awake[s] do continue
+		emask := edge_masks[ci]
+		if (emask & EDGE_W) == 0 {
+			ws := water_slot(cx - 1, cz)
+			if wt.chunks[ws] != nil && wt.flow_rows[ws] != 0 {
+				bx := int(cx & (WATER_SPAN - 1))*CHUNK
+				bz := int(cz & (WATER_SPAN - 1))*CHUNK
+				wbx := (bx - 1) & (WATER_N - 1)
+				for bits := wt.flow_rows[ws]; bits != 0; bits &= bits - 1 {
+					lz := int(intrinsics.count_trailing_zeros(bits))
+					zr := (bz + lz)*WATER_N
+					if wt.flow_x[zr + wbx] != 0 && !wt.sea[zr + bx] {
+						emask |= EDGE_W
+						break
+					}
+				}
+			}
+		}
+		if (emask & EDGE_N) == 0 {
+			ns := water_slot(cx, cz - 1)
+			if wt.chunks[ns] != nil && (wt.flow_rows[ns] & (u32(1) << (CHUNK - 1))) != 0 {
+				bx := int(cx & (WATER_SPAN - 1))*CHUNK
+				bz := int(cz & (WATER_SPAN - 1))*CHUNK
+				nrow := ((bz - 1) & (WATER_N - 1))*WATER_N + bx
+				crow := bz*WATER_N + bx
+				for lx := 0; lx < CHUNK; lx += 8 {
+					fz := load_f8(wt.flow_z, nrow + lx)
+					not_sea := simd.bit_not(load_b8_mask(wt.sea, crow + lx))
+					if simd.reduce_or(simd.bit_and(simd.lanes_ne(fz, zero), not_sea)) != 0 {
+						emask |= EDGE_N
+						break
+					}
+				}
+			}
+		}
+		if emask == 0 do continue
+		if (emask & EDGE_W) != 0 do if ns := water_slot(cx - 1, cz); wt.chunks[ns] != nil do wt.awake[ns] = true
+		if (emask & EDGE_E) != 0 do if ns := water_slot(cx + 1, cz); wt.chunks[ns] != nil do wt.awake[ns] = true
+		if (emask & EDGE_N) != 0 do if ns := water_slot(cx, cz - 1); wt.chunks[ns] != nil do wt.awake[ns] = true
+		if (emask & EDGE_S) != 0 do if ns := water_slot(cx, cz + 1); wt.chunks[ns] != nil do wt.awake[ns] = true
+		if (emask & (EDGE_W | EDGE_N)) == (EDGE_W | EDGE_N) do if ns := water_slot(cx - 1, cz - 1); wt.chunks[ns] != nil do wt.awake[ns] = true
+		if (emask & (EDGE_E | EDGE_N)) == (EDGE_E | EDGE_N) do if ns := water_slot(cx + 1, cz - 1); wt.chunks[ns] != nil do wt.awake[ns] = true
+		if (emask & (EDGE_W | EDGE_S)) == (EDGE_W | EDGE_S) do if ns := water_slot(cx - 1, cz + 1); wt.chunks[ns] != nil do wt.awake[ns] = true
+		if (emask & (EDGE_E | EDGE_S)) == (EDGE_E | EDGE_S) do if ns := water_slot(cx + 1, cz + 1); wt.chunks[ns] != nil do wt.awake[ns] = true
+	}
 }
 
 @(private="file")
@@ -705,32 +1102,56 @@ water_scan_chunk :: proc(wt: ^Water, c: ^Chunk, s: int) -> (shown_row, calm_row:
 	bx := int(c.key.x & (WATER_SPAN - 1))*CHUNK
 	bz := int(c.key.z & (WATER_SPAN - 1))*CHUNK
 	shown_v := F8(SHOWN)
+	zero := F8(0)
+	wrows := wt.wet_rows[s]
+	old_srows := wt.shown_rows[s]
 	any_shown_bits: u32
 
+	// Clear shown on rows that dried up since the previous scan.
+	for clear_bits := old_srows & ~wrows; clear_bits != 0; clear_bits &= clear_bits - 1 {
+		lz := int(intrinsics.count_trailing_zeros(clear_bits))
+		row := (bz + lz)*WATER_N + bx
+		slice.zero(wt.shown[row:row + CHUNK])
+	}
+	if wrows == 0 {
+		wt.shown_rows[s] = 0
+		return {}, {}, false, false, false
+	}
+
 	if !wt.has_sea[s] {
-		for lz in 0..<CHUNK {
+		new_srows: u32
+		for bits := wrows; bits != 0; bits &= bits - 1 {
+			lz := int(intrinsics.count_trailing_zeros(bits))
 			row := (bz + lz)*WATER_N + bx
 			s_bits: u32
+			nz := U8(0)
 			for lx := 0; lx < CHUNK; lx += 8 {
 				d := load_f8(wt.depth, row + lx)
 				store_f8(wt.shown, row + lx, d)
+				nz = simd.bit_or(nz, simd.lanes_gt(d, zero))
 				s_bits |= mask8_bits(simd.lanes_gt(d, shown_v)) << u32(lx)
 			}
 			shown_row[lz] = s_bits
 			any_shown_bits |= s_bits
+			if simd.reduce_or(nz) != 0 do new_srows |= u32(1) << u32(lz)
 		}
+		wt.shown_rows[s] = new_srows
 		return shown_row, {}, any_shown_bits != 0, false, false
 	}
 
 	deep_v := F8(1.5)
 	sea_deep_row: [CHUNK]u32
 	any_sea_bits: u32
-	for lz in 0..<CHUNK {
+	new_srows: u32
+	for bits := wrows; bits != 0; bits &= bits - 1 {
+		lz := int(intrinsics.count_trailing_zeros(bits))
 		row := (bz + lz)*WATER_N + bx
 		s_bits, d_bits: u32
+		nz := U8(0)
 		for lx := 0; lx < CHUNK; lx += 8 {
 			d := load_f8(wt.depth, row + lx)
 			store_f8(wt.shown, row + lx, d)
+			nz = simd.bit_or(nz, simd.lanes_gt(d, zero))
 			s_bits |= mask8_bits(simd.lanes_gt(d, shown_v)) << u32(lx)
 			sea_m := load_b8_mask(wt.sea, row + lx)
 			d_bits |= mask8_bits(simd.bit_and(sea_m, simd.lanes_ge(d, deep_v))) << u32(lx)
@@ -739,7 +1160,9 @@ water_scan_chunk :: proc(wt: ^Water, c: ^Chunk, s: int) -> (shown_row, calm_row:
 		sea_deep_row[lz] = d_bits
 		any_shown_bits |= s_bits
 		any_sea_bits |= d_bits
+		if simd.reduce_or(nz) != 0 do new_srows |= u32(1) << u32(lz)
 	}
+	wt.shown_rows[s] = new_srows
 	if any_shown_bits == 0 do return {}, {}, false, false, false
 	if any_sea_bits == 0 do return shown_row, {}, true, false, false
 
@@ -1084,9 +1507,8 @@ water_update :: proc(wt: ^Water, g: ^Gpu, dt: f64) {
 	for sw in stale_words do any_stale |= sw
 	if any_stale == 0 && !wt.mask_stale do return
 
-	Piece :: struct { chunk: ^Chunk, first, count: int }
-	quads := make([dynamic]Water_Quad, context.temp_allocator)
-	pieces := make([dynamic]Piece, context.temp_allocator)
+	clear(&wt.quad_scratch)
+	clear(&wt.piece_scratch)
 	built, looked := 0, 0
 	if any_stale != 0 {
 		for k in 0..<len(wt.chunks) {
@@ -1098,22 +1520,33 @@ water_update :: proc(wt: ^Water, g: ^Gpu, dt: f64) {
 				c.calm = all_calm
 				wt.ver += 1
 			}
+			wt.calm_rest[s] = all_calm
 			wt.mask_stale ||= wt.unbuilt[s]
 			wt.stale[s], wt.unbuilt[s] = false, false
 			looked += 1
-			first := len(quads)
+			first := len(wt.quad_scratch)
 			if !c.calm {
 				if any_shown {
-					if cap(quads) == 0 do reserve(&quads, 8192)
-					water_surface_rows(wt, c, shown_row, calm_row, any_calm, &quads)
+					if cap(wt.quad_scratch) == 0 do reserve(&wt.quad_scratch, 512)
+					water_surface_rows(wt, c, shown_row, calm_row, any_calm, &wt.quad_scratch)
 					built += 1
 				}
-				// A calm chunk beside it was judged calm beside what this was: it looks again.
-				for dz in i32(-1)..=1 do for dx in i32(-1)..=1 do if n := wt.chunks[water_slot(c.key.x + dx, c.key.z + dz)]; n != nil && n.calm do wt.stale[water_slot(n.key.x, n.key.z)] = true
+				// A calm chunk beside it was judged calm beside what this was: only mark it stale
+				// if our shared border/corner actually fails cell_calm_ok.
+				for dz in i32(-1)..=1 do for dx in i32(-1)..=1 {
+					if dx == 0 && dz == 0 do continue
+					ns := water_slot(c.key.x + dx, c.key.z + dz)
+					n := wt.chunks[ns]
+					if n == nil || !n.calm || wt.stale[ns] do continue
+					if !chunk_border_calm_ok(wt, c.key.x, c.key.z, dx, dz) {
+						wt.stale[ns] = true
+						wt.calm_rest[ns] = false
+					}
+				}
 			}
 			if !c.calm || c.water_span.count > 0 {   // a calm chunk's empty piece takes down what was drawn of it
-				if len(quads) > first || c.water_span.count > 0 {
-					append(&pieces, Piece{c, first, len(quads) - first})
+				if len(wt.quad_scratch) > first || c.water_span.count > 0 {
+					append(&wt.piece_scratch, Water_Piece{c, first, len(wt.quad_scratch) - first})
 				}
 				if any_shown || c.drowned > 0 {
 					if plants_drowned(wt, c) != c.drowned {
@@ -1128,13 +1561,13 @@ water_update :: proc(wt: ^Water, g: ^Gpu, dt: f64) {
 			}
 		}
 	}
-	if len(pieces) > 0 do wt.ver += 1
-	for piece in pieces {
+	if len(wt.piece_scratch) > 0 do wt.ver += 1
+	for piece in wt.piece_scratch {
 		c := piece.chunk
 		arena_free(&g.water_arena, c.water_span)
 		c.water_span, c.water_count = {}, u32(piece.count)
 		if piece.count == 0 do continue
-		c.water_span = arena_upload(&g.water_arena, g.dev, &g.uploads, &quads[piece.first], u32(piece.count), {c.key.x*CHUNK, 0, c.key.z*CHUNK, 1})
+		c.water_span = arena_upload(&g.water_arena, g.dev, &g.uploads, &wt.quad_scratch[piece.first], u32(piece.count), {c.key.x*CHUNK, 0, c.key.z*CHUNK, 1})
 	}
 	if wt.mask_stale {
 		mask_bytes: [WATER_SPAN*WATER_SPAN]u8

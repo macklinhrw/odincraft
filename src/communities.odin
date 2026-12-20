@@ -293,8 +293,9 @@ community_at :: proc(x, z, cell: f64) -> (Community_Kind, int) {
 plants_init :: proc() {
 	started := time.now()
 	n := land.n
-	land.community, land.age = make([]u8, n*n), make([]f32, n*n)
-	land.flora = make([]u8, n*n)
+	land.community = make([]u8, n*n)
+	if len(land.age) != n*n do land.age = sparse_make(f32, n*n)
+	if len(land.flora) != n*n do land.flora = sparse_make(u8, n*n)
 	missing: bit_set[Tree_Kind]
 	for sp, s in SPECIES do if dispersal_of(sp.name) >= 0 && !came(sp.name).reached do missing += {s}
 	for f, i in FLORAS do if i > 0 do land.mix[i] = island_mix(f.trees, missing)
@@ -402,18 +403,19 @@ plants_init :: proc() {
 				}
 				k := race_first(&p, &race_nc)
 				land.community[c] = u8(k)
-				land.flora[c] = flora_at(&p, k, hash01(i32(x), i32(y), seed + 602))
+				if fl := flora_at(&p, k, hash01(i32(x), i32(y), seed + 602)); fl != 0 do land.flora[c] = fl
 				land.age[c] = stand_draw_fast(&w.st, px, pz, c, &stand_nc)
 				if w.report do w.soil[c] = u8(soil_row(&p))
 			}
 		}
 	})
 	if !report {
-		for c in 0..<n*n do if !land.grid.sea[c] do land.flora_count[land.flora[c]] += 1
+		for ci in land.grid.order do land.flora_count[land.flora[ci]] += 1
 		return
 	}
 	count, soils, ages := [Community_Kind]int{}, [len(SOILS)]int{}, [3]int{}
-	for c in 0..<n*n do if !land.grid.sea[c] {
+	for ci in land.grid.order {
+		c := int(ci)
 		ages[0 if land.age[c] < 50 else 1 if land.age[c] < 200 else 2] += 1
 		count[Community_Kind(land.community[c])] += 1
 		land.flora_count[land.flora[c]] += 1
