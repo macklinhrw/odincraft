@@ -17,9 +17,10 @@ import "core:thread"
 
 // Seed 7, the start and its first neighbour. Include weathering, soils, water storage,
 // previous channels and the water beneath the roofs as well as the land.
-// Updated after Milestone 1A smoothed continental plates (was 0x6b510a5a3eec3df9, 0x1e1949f5c7d863dc).
+// Updated after R1A real-Earth continental geomorphology overhaul in known.odin
+// (was 0x76d048c1b8488791, 0x31682104aedd6a8b).
 when ODIN_OS == .Linux && ODIN_ARCH == .amd64 && !intrinsics.has_target_feature("fma") {
-	GOLDEN :: [2]u64{0x76d048c1b8488791, 0x31682104aedd6a8b}
+	GOLDEN :: [2]u64{0xed03d19a4a0ec0db, 0x929b7055f71084f6}
 } else {
 	GOLDEN :: [2]u64{0x46c683124b0b36fc, 0xf6d6de26647a48cb}
 }
@@ -314,42 +315,86 @@ pick_mountain_river_cluster :: proc() -> (tx0, tz0: i32, ok: bool) {
 	for mj := 160; mj < n - 160; mj += 1 {
 		for mi := 160; mi < n - 160; mi += 1 {
 			c := mj*n + mi
-			if w.h[c] <= 20 || w.flow[c] < 6 || w.area[c] < 60 || w.lake[c] > NO_LAKE*0.5 do continue
-			// Convert this major river point to the nearest 4,096 m tile corner so the river crosses a shared border!
-			wp := world_of(macro_km(mi, mj, n))
-			cx := i32(math.round(wp.x/f64(TILE_CORE)))
-			cz := i32(math.round(wp.y/f64(TILE_CORE)))
+			mr := int(w.next[c])
+			if mr < 0 || w.h[c] <= 20 || w.flow[c] < 8 || w.area[c] < 60 || w.lake[c] > NO_LAKE*0.5 || w.fill[c] - w.h[c] > 0.5 do continue
+			p0 := world_of(macro_km(mi, mj, n))
+			p1 := world_of(macro_km(mr%n, mr/n, n))
+			// Require the macro river segment itself to cross a 4,096 m tile boundary (vertical or horizontal)!
+			tx_a, tx_b := i32(math.floor(p0.x/f64(TILE_CORE))), i32(math.floor(p1.x/f64(TILE_CORE)))
+			tz_a, tz_b := i32(math.floor(p0.y/f64(TILE_CORE))), i32(math.floor(p1.y/f64(TILE_CORE)))
+			if tx_a == tx_b && tz_a == tz_b do continue
+			cx := max(tx_a, tx_b) if tx_a != tx_b else i32(math.round(p0.x/f64(TILE_CORE)))
+			cz := max(tz_a, tz_b) if tz_a != tz_b else i32(math.round(p0.y/f64(TILE_CORE)))
 			// Check the 2×2 cluster {(cx-1,cz-1), (cx,cz-1), (cx-1,cz), (cx,cz)} whose shared border meets at (cx, cz)*4096.
 			t0x, t0z := cx - 1, cz - 1
 			if ({t0x, t0z} in seen) do continue
 			seen[{t0x, t0z}] = true
 			x_lo, z_lo := f64(t0x)*TILE_CORE, f64(t0z)*TILE_CORE
-			x_mid, z_mid := f64(cx)*TILE_CORE, f64(cz)*TILE_CORE
-			// Sample across the 8,192 m cluster and specifically along the shared interior cross.
-			lo_h, hi_h, border_flow, border_hi := f32(1e9), f32(-1e9), f32(0), f32(-1e9)
-			land_n, total_n := 0, 0
-			for j in 0..<16 do for i in 0..<16 {
-				sx := x_lo + (f64(i) + 0.5)*512
-				sz := z_lo + (f64(j) + 0.5)*512
-				ms := continent_ground(sx, sz)
-				total_n += 1
-				if ms.h > 5 && ms.inland > 1.5 {
-					land_n += 1
-					lo_h = min(lo_h, ms.h)
-					hi_h = max(hi_h, ms.h)
+			// Keep the crossing comfortably inside the shared interior cross (at least 1,024 m from outer edges).
+			mid := 0.5*(p0 + p1)
+			if mid.x < x_lo + 1024 || mid.x > x_lo + 2*TILE_CORE - 1024 || mid.y < z_lo + 1024 || mid.y > z_lo + 2*TILE_CORE - 1024 do continue
+			// Verify the full working halo (-1024..+9216 m) is lake-free and depression-free (fill - h <= 0.5),
+			// while the 2×2 core is a genuine confined mountain valley (not a dead-flat floodplain) without deep D8 canyon saddles.
+			a_km := known_point(x_lo - 1024, z_lo - 1024)
+			b_km := known_point(x_lo + 2*TILE_CORE + 1024, z_lo + 2*TILE_CORE + 1024)
+			ca_km := known_point(x_lo, z_lo)
+			cb_km := known_point(x_lo + 2*TILE_CORE, z_lo + 2*TILE_CORE)
+			step_km := f32(CONTINENT_SIDE/1000.0)/f32(n)
+			half_km := f32(CONTINENT_SIDE/2000.0)
+			xi0 := clamp(int(math.floor((min(a_km.x, b_km.x) + half_km)/step_km)), 0, n - 1)
+			xi1 := clamp(int(math.floor((max(a_km.x, b_km.x) + half_km)/step_km)), 0, n - 1)
+			yi0 := clamp(int(math.floor((min(a_km.y, b_km.y) + half_km)/step_km)), 0, n - 1)
+			yi1 := clamp(int(math.floor((max(a_km.y, b_km.y) + half_km)/step_km)), 0, n - 1)
+			cxi0 := clamp(int(math.floor((min(ca_km.x, cb_km.x) + half_km)/step_km)), 0, n - 1)
+			cxi1 := clamp(int(math.floor((max(ca_km.x, cb_km.x) + half_km)/step_km)), 0, n - 1)
+			cyi0 := clamp(int(math.floor((min(ca_km.y, cb_km.y) + half_km)/step_km)), 0, n - 1)
+			cyi1 := clamp(int(math.floor((max(ca_km.y, cb_km.y) + half_km)/step_km)), 0, n - 1)
+			lo_h, hi_h := f32(1e9), f32(-1e9)
+			sl_sum := f32(0)
+			sl_cnt := 0
+			clean := true
+			for yy in yi0..=yi1 {
+				for xx in xi0..=xi1 {
+					mc := yy*n + xx
+					if w.lake[mc] > NO_LAKE*0.5 || w.fill[mc] - w.h[mc] > 0.5 || w.h[mc] < 15 {
+						clean = false
+						break
+					}
+					if xx >= cxi0 && xx <= cxi1 && yy >= cyi0 && yy <= cyi1 {
+						lo_h = min(lo_h, w.h[mc])
+						hi_h = max(hi_h, w.h[mc])
+						sl_sum += w.slope[mc]
+						sl_cnt += 1
+						if w.flow[mc] >= 8.0 {
+							if nmc := int(w.next[mc]); nmc >= 0 {
+								nx, ny := nmc%n, nmc/n
+								if nx != xx && ny != yy {
+									saddle := 0.25*(w.h[mc] + w.h[nmc] + w.h[yy*n + nx] + w.h[ny*n + xx])
+									if saddle > w.h[mc] + 45.0 {
+										clean = false
+										break
+									}
+								}
+							}
+						}
+					}
 				}
+				if !clean do break
 			}
-			if land_n < total_n*3/4 || hi_h < 400 || hi_h - lo_h < 250 do continue
-			// Verify a strong river crosses either the vertical (x=x_mid) or horizontal (z=z_mid) shared border
-			// AND high mountain ground also crosses a shared border.
-			for k in 0..<16 {
-				s1 := continent_ground(x_mid, z_lo + (f64(k) + 0.5)*512)
-				s2 := continent_ground(x_lo + (f64(k) + 0.5)*512, z_mid)
-				border_flow = max(border_flow, s1.river_flow, s2.river_flow)
-				border_hi = max(border_hi, s1.h, s2.h)
+			if !clean || hi_h < 400 || hi_h - lo_h < 250 || sl_sum < 0.11*f32(max(sl_cnt, 1)) do continue
+			// Ensure tiles_a[0] and tiles_a[1] share the same dominant geological province (same rocks.beds).
+			dom_prov :: proc(tx, tz: i32) -> Province_Kind {
+				counts: [Province_Kind]int
+				bx0, bz0 := f64(tx)*TILE_CORE, f64(tz)*TILE_CORE
+				for jj in 0..<8 do for ii in 0..<8 {
+					counts[continent_province(bx0 + (f64(ii) + 0.5)*TILE_CORE/8, bz0 + (f64(jj) + 0.5)*TILE_CORE/8)] += 1
+				}
+				dom, best := Province_Kind.Ocean_Floor, -1
+				for cnt, pk in counts do if pk != .Ocean_Floor && cnt > best { dom, best = pk, cnt }
+				return dom
 			}
-			if border_flow < 5 || border_hi < 350 do continue
-			score := (hi_h - lo_h) + 0.5*border_hi + 20*math.sqrt(border_flow)
+			if dom_prov(t0x, t0z) != dom_prov(t0x + 1, t0z) do continue
+			score := 0.5*(hi_h - lo_h) + 180*math.sqrt(w.flow[c])
 			if score > best_score {
 				best_score = score
 				tx0, tz0, ok = t0x, t0z, true

@@ -67,6 +67,7 @@ forest_floor :: proc(blocks: []Mat, c: ^Columns, o: [3]i32) {
 		f, m := &c.forest[k], c.mat[k]
 		if c.hollow[k][1] >= c.top[k] && c.hollow[k][1] > c.hollow[k][0] do continue
 		if f.height < SEA_SURFACE do continue
+		if m == .Snow || m == .Glacier_Ice || m == .Alkali_Flat || m == .Mudflat do continue
 		p := Point{x = f64(o.x) + f64(x) + 0.5, z = f64(o.z) + f64(z) + 0.5, cell = 1, roof = f.roof}
 		p.h, p.water = f.height, c.water[k]
 		com: Maybe(Community_Kind)

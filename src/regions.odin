@@ -784,6 +784,7 @@ tiles_fill_mask :: proc(mask: []u8) {
 	sync.lock(&tile_pool.mu)
 	for &slot in tile_pool.slots {
 		if sync.atomic_load_explicit(&slot.state, .Acquire) == .Ready && slot.gpu_ready {
+			if tile_pool.has_focus && max(abs(slot.key.x - tile_pool.focus.x), abs(slot.key.y - tile_pool.focus.y)) >= 8 do continue
 			ix := int(slot.key.x & 15)
 			iz := int(slot.key.y & 15)
 			mask[ix + iz*WATER_SPAN] |= 1
