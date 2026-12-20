@@ -18,9 +18,9 @@ import "core:thread"
 // With the default Linux x86 target the plate history starts on a cone.
 // Linux ARM and this host's native x86 target start on the inlet coast.
 when ODIN_OS == .Linux && ODIN_ARCH == .amd64 && !intrinsics.has_target_feature("fma") {
-	GOLDEN :: [2]u64{0x6b510a5a3eec3df9, 0x1e1949f5c7d863dc}
+	GOLDEN :: [2]u64{0x0418e3ccea2ad9c6, 0x6567af14692ff793}
 } else {
-	GOLDEN :: [2]u64{0x46c683124b0b36fc, 0xf6d6de26647a48cb}
+	GOLDEN :: [2]u64{0x3b5882fa34d02412, 0xbf216d612ab084de}
 }
 
 @(private="file")
@@ -180,6 +180,62 @@ island_woods :: proc(t: ^testing.T) {
 	}
 }
 
+// Compare the rounded channel against the water it carries even at the
+// corner of a cell, where a remnant of an old bed may also be present.
+@(test)
+river_sections :: proc(t: ^testing.T) {
+	nc: [2]Noise_Cache
+	for &cache in nc do noise_cache_init(&cache)
+	for cell in ([4]f64{1, 2, 4, 8}) do for half in ([3]f32{0.5, 1.2, 3}) do for bend in ([3]f32{-1, 0, 1}) {
+		for i in 0..<18 {
+			r := River_Near{half = half, d = 0.71*f32(cell), bank = 8.1 + f32(i)/10, bed = half, inside = bend, former = 0.6, lip = i%2 == 0}
+			a, b: Ground
+			x := f64(i) + 0.5
+			h, gravel, stage := river_section(9, x, -2.5, cell, &a, r, nil)
+			fast, stones, water := river_section(9, x, -2.5, cell, &b, r, &nc)
+			testing.expect(t, stage == r.bank - FREEBOARD && math.round(h) + SHOWN < stage)
+			testing.expect(t, h == fast && gravel == stones && stage == water)
+		}
+	}
+	r := River_Near{half = 3, d = 2, bank = 8, bed = 4, inside = -1}
+	a, b: Ground
+	outside, _, stage := river_section(11, 0, 0, 1, &a, r, nil)
+	r.inside = 1
+	inside, bar, water := river_section(11, 0, 0, 1, &b, r, nil)
+	testing.expect(t, water == stage && bar && outside < inside)
+}
+
+// Sample both the one-metre volume's column input and the outlines the
+// player and sky query, including on the island away from the origin.
+@(private="file")
+check_openings :: proc(t: ^testing.T) {
+	for h in hollows {
+		f := region.features[h.feature]
+		if f.kind != .Stack && f.kind != .Fall && f.kind != .Karst && f.kind != .Tube do continue
+		checked := false
+		for s, k in h.span do if min(s[1], s[2]) > s[0] {
+			x, z := h.x0 + i32(k)%h.w, h.z0 + i32(k)/h.w
+			if f.kind == .Fall do testing.expect(t, s[0] >= 0 && s[2] - s[1] >= 3)
+			if f.kind == .Stack do testing.expect(t, s[0] < 0 && (s[1] == s[2] || s[2] - s[1] >= 3))
+			if s[1] >= s[2] do continue
+			testing.expect(t, s[2] - s[1] >= 2)
+			base, known := hollow_rock(x, i32(s[0]), z)
+			cap, overhead := hollow_rock(x, i32(s[1]), z)
+			testing.expect(t, known && !base && overhead && cap)
+			if checked do continue
+			checked = true
+			wx, wz := x + region.origin.x, z + region.origin.y
+			cx, cz := i32(math.floor(f64(wx)/CHUNK)), i32(math.floor(f64(wz)/CHUNK))
+			c: Columns
+			gen_columns(0, cx, cz, &c)
+			idx := (wz - cz*CHUNK + 1)*P + wx - cx*CHUNK + 1
+			testing.expect_value(t, c.hollow[idx], [2]i32{i32(s[0]), i32(s[1])})
+			testing.expect_value(t, c.top[idx], i32(s[2]))
+		}
+		testing.expect(t, checked)
+	}
+}
+
 @(private="file")
 check_cave_roofs :: proc(t: ^testing.T) {
 	for h in hollows do if f := region.features[h.feature]; f.kind == .Cave {
@@ -218,6 +274,7 @@ forming_is_deterministic :: proc(t: ^testing.T) {
 	start := land_hash()
 	check_drainage(t)
 	check_cave_roofs(t)
+	check_openings(t)
 	// Find the first metre-wide brook by its centre line. The block
 	// crossed by it must still show water after rounding the bed.
 	found := false
@@ -235,6 +292,7 @@ forming_is_deterministic :: proc(t: ^testing.T) {
 	there := land_hash()
 	check_drainage(t)
 	check_cave_roofs(t)
+	check_openings(t)
 	@(static) again: Formed   // static: the bound names keep pointing at it after the test
 	again.island = formed[1].island
 	gen_init(&again)

@@ -25,7 +25,7 @@ import sdl "vendor:sdl3"
 //   F                walk / fly               1-6      choose the block to place
 //   left / right     break / place
 
-// Start on the bank of the largest river, above the reach the sea floods, facing downstream,
+// Start on a bank of a large river above the tide, looking downstream across the water,
 // with no tree within 6 m and no small one within 3, on gentle ground with nothing in the three
 // strides ahead to fill the first view if any bank has that; where every bank is wooded closer,
 // with none within 3 m and no small one within 1.5. On an island with no river, where the rain
@@ -39,32 +39,77 @@ find_start :: proc() -> (pos: [3]f64, yaw: f32) {
 		g := land.grid
 		for ci in g.order do if c := int(ci); c%g.n%2 == 0 && c/g.n%2 == 0 && g.z[c] >= 12 && g.z[c] <= 30 {
 			at := middle_of(g, c)
-			append(&spots, Spot{{f32(at.x), g.z[c], f32(at.y)}, math.to_radians(land.facing[c]), -land.inland[c]})
+			append(&spots, Spot{{f32(at.x), g.z[c], f32(at.y)}, math.to_radians(land.facing[c]), {}, -land.inland[c]})
 		}
 	}
 	slice.sort_by(spots[:], proc(a, b: Spot) -> bool { return a.rank > b.rank })
 	trees: [dynamic]Tree
 	defer delete(trees)
-	for clear_of in ([2]f32{6, 3}) do for steep in ([2]f32{0.2, 1e9}) do for s in spots {
-		if s.p.y < 12 || land.slope[land_cell(f64(s.p.x), f64(s.p.z))] > steep do continue
-		clear(&trees)
-		trees_in(i32(s.p.x) - 6, i32(s.p.z) - 6, i32(s.p.x) + 6, i32(s.p.z) + 6, &trees, true)
-		near := false
-		for t in trees do near ||= max(abs(f32(t.x) - s.p.x), abs(f32(t.z) - s.p.z)) <= (clear_of if t.form <= .Between else clear_of/2)
-		if near do continue
-		x, z := math.floor(f64(s.p.x)) + 0.5, math.floor(f64(s.p.z)) + 0.5
-		if g := ground(x, z, 1); g.water > g.h do continue   // a bank a lake has drowned
-		hidden := false   // nor one where a plant or a rise in the three strides ahead fills the first view
-		for d in 1..=3 {
-			at: Point
-			g, m, com := surface_at(x + f64(d)*math.sin(f64(s.yaw)), z - f64(d)*math.cos(f64(s.yaw)), 1, &at)
-			kind, ok := plant_at(&at, m, com)
-			hidden ||= g.h > s.p.y + 1.5 || ok && (GROUND_PLANTS[kind].tall || g.h > s.p.y + 0.5)
+	for clear_of in ([2]f32{6, 3}) do for steep in ([2]f32{0.2, 1e9}) {
+		best, left, flow := -1, 10, f32(0)
+		for s in spots {
+			if s.rank < flow*0.6 && best >= 0 do break
+			if s.p.y < 12 || land.slope[land_cell(f64(s.p.x), f64(s.p.z))] > steep do continue
+			clear(&trees)
+			trees_in(i32(s.p.x) - 6, i32(s.p.z) - 6, i32(s.p.x) + 6, i32(s.p.z) + 6, &trees, true)
+			near := false
+			for t in trees do near ||= max(abs(f32(t.x) - s.p.x), abs(f32(t.z) - s.p.z)) <= (clear_of if t.form <= .Between else clear_of/2)
+			if near do continue
+			x, z := math.floor(f64(s.p.x)) + 0.5, math.floor(f64(s.p.z)) + 0.5
+			if g := ground(x, z, 1); g.water > g.h do continue   // a bank a lake has drowned
+			facing := s.yaw
+			if len(rivers.spots) > 0 {
+				to_water := s.stream - [2]f32{s.p.x, s.p.z}
+				facing = math.atan2(to_water.x + 7*math.sin(s.yaw), 7*math.cos(s.yaw) - to_water.y)
+			}
+			hidden := false   // nor one where a plant or a rise in the three strides ahead fills the first view
+			for d in 1..=3 {
+				at: Point
+				g, m, com := surface_at(x + f64(d)*math.sin(f64(facing)), z - f64(d)*math.cos(f64(facing)), 1, &at)
+				kind, ok := plant_at(&at, m, com)
+				hidden ||= g.h > s.p.y + 1.5 || ok && (GROUND_PLANTS[kind].tall || g.h > s.p.y + 0.5)
+			}
+			if hidden && steep < 1 do continue
+			clear_view := 0
+			if len(rivers.spots) > 0 {
+				if best < 0 do flow = s.rank
+				clear_view = visible_stream(s, facing, &trees)
+			}
+			if clear_view > best {
+				pos, yaw = {x + ox, math.round(f64(height_at(x, z, 1))) + 0.1, z + oz}, facing
+				best = clear_view
+			}
+			left -= 1
+			if len(rivers.spots) == 0 || best == 9 || left == 0 do break
 		}
-		if hidden && steep < 1 do continue
-		return {x + ox, math.round(f64(height_at(x, z, 1))) + 0.1, z + oz}, s.yaw
+		if best >= 0 do return
 	}
 	return {0.5 + ox, math.round(f64(height_at(0.5, 0.5, 1))) + 0.1, 0.5 + oz}, 0
+}
+
+visible_stream :: proc(s: Spot, yaw: f32, trees: ^[dynamic]Tree) -> (visible: int) {
+	// Project crowns back onto the water at the default 50 degree tilt.
+	// Count pieces of the reach visible from above. Prefer the larger
+	// river on a tie, and never relax the walking checks for a view.
+	clear(trees)
+	tx, tz := i32(s.stream.x), i32(s.stream.y)
+	trees_in(tx - 32, tz - 32, tx + 32, tz + 32, trees, true)
+	dir := [2]f32{math.sin(s.yaw), -math.cos(s.yaw)}
+	view := [2]f32{math.sin(yaw), -math.cos(yaw)}
+	for i in -4..=4 {
+		at := s.stream + dir*f32(3*i)
+		if ground(f64(at.x), f64(at.y), 1).water == NO_WATER do continue
+		open := true
+		for t in trees^ do if t.form <= .Under {
+			d := crown_at(t) + view*(0.84*(f32(t.base + t.height) - s.p.y) - 0.5*f32(t.radius)) - at
+			if d.x*d.x + d.y*d.y <= f32((t.radius + 1)*(t.radius + 1)) {
+				open = false
+				break
+			}
+		}
+		if open do visible += 1
+	}
+	return
 }
 
 main :: proc() {

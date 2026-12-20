@@ -157,6 +157,7 @@ passage_check :: proc(h: Hollow, path: []Section) -> (entrance: int, ok: bool) #
 			// A way back to the hillside in single steps.
 			kx, ky := fast_divmod(k, dm)
 			for j in ([4]int{k - n, k + n, k - 1, k + 1}) {
+				if j < 0 || j >= n*n || abs(j%n - k%n) > 1 do continue
 				b := span[j]
 				if b[1] > b[0] || b[2] == 0 || abs(b[2] - s[0]) > 1 do continue
 				if d := abs(ky - sy) + abs(kx - sx); d < nearest do entrance, nearest = k, d
@@ -178,9 +179,14 @@ passage_carve :: proc(kind: Feature_Kind, path: []Section, age: f32) -> bool {
 		low, high = min(low, b.y), max(high, b.y)
 		length += f32(linalg.length(b.p - path[b.parent].p))
 	}
-	n := int(math.ceil(max(hi.x - lo.x, hi.y - lo.y))) + 24
-	h := Hollow{feature = len(region.features), x0 = i32(math.floor(lo.x)) - 12, z0 = i32(math.floor(lo.y)) - 12, w = i32(n)}
-	for old in hollows do if h.x0 < old.x0 + old.w && h.x0 + h.w > old.x0 && h.z0 < old.z0 + old.w && h.z0 + h.w > old.z0 do return false
+	// Each feeder joins an earlier section. Widen at their shared parent,
+	// so changing the number of samples cannot move a chamber up the valley.
+	join := -1
+	for b, i in path do if b.parent >= 0 && b.parent != i - 1 do join = b.parent
+	PAD :: 18
+	n := int(math.ceil(max(hi.x - lo.x, hi.y - lo.y))) + 2*PAD
+	h := Hollow{feature = len(region.features), x0 = i32(math.floor(lo.x)) - PAD, z0 = i32(math.floor(lo.y)) - PAD, w = i32(n)}
+	if hollow_overlaps(h) do return false
 	h.span = make([][3]i16, n*n)
 	wet := kind == .Karst
 	if wet do h.stage = make([]f32, n*n)
@@ -196,8 +202,9 @@ passage_carve :: proc(kind: Feature_Kind, path: []Section, age: f32) -> bool {
 		path: []Section,
 		n:    int,
 		wet:  bool,
+		join: int,
 	}
-	pctx := P_Ctx{&h, path, n, wet}
+	pctx := P_Ctx{&h, path, n, wet, join}
 	shared(n, max(n/16, 4), &pctx, proc(pc: ^P_Ctx, lo, hi: int) {
 		h := pc.h
 		path := pc.path
@@ -218,7 +225,13 @@ passage_carve :: proc(kind: Feature_Kind, path: []Section, age: f32) -> bool {
 					t := clamp(linalg.dot(p - a.p, d)/linalg.dot(d, d), 0, 1)
 					if r := linalg.length2(p - a.p - t*d); r < near do near, y, q = r, math.lerp(a.y, b.y, f32(t)), math.lerp(a.flow, b.flow, f32(t))
 				}
-				if near > 121 do continue
+				if near > 16*16 do continue
+				hall: f32
+				if wet && pc.join >= 0 {
+					dist := f32(linalg.length(p - path[pc.join].p))
+					hall = 1 - smoothstep(3, 21, dist)
+				}
+				if near > 11*11 && hall == 0 do continue
 				gr := ground(x, z, 1)
 				top := math.round(gr.h)
 				span[k][2] = i16(top)
@@ -226,16 +239,29 @@ passage_carve :: proc(kind: Feature_Kind, path: []Section, age: f32) -> bool {
 				r := f32(math.sqrt(near))
 				worn := fbm(x, z, 18, 1, 3, seed + 757)
 				bay := smoothstep(0.1, 0.75, fbm(x, z, 39, 1, 2, seed + 758))
-				width := (3.5 + min(24*math.sqrt(q), 1.8) + 2.8*bay if wet else 3.6 + 1.4*bay) + 1.3*worn
+				// The banks have different outlines even where the drain is straight.
+				// Basalt has a flat run between raised margins under an arched crust.
+				width := (4.2 + min(24*math.sqrt(q), 2) + 3.6*bay + 7*hall if wet else 4.1 + 2.7*bay) + 1.7*worn
 				if r >= width do continue
 				u := r/width
-				head := (4.8 + bay*4 if wet else 4 + bay*1.6) + 1.4*fbm(x, z, 10, 1, 2, seed + 759)
-				floor := math.round(y + 1.5*u*u)
-				roof := math.round(y + head*(1 - u*u*0.75))
-				channel := wet && r <= 0.85 + min(10*math.sqrt(q), 1)
-				if channel do floor = math.floor(y - 0.15)
-				else if wet do floor = max(floor, math.ceil(y))
+				scallop := fbm(x, z, 10, 1, 2, seed + 759)
+				head := (5.1 + 3.6*bay + 4.2*hall if wet else 4.8 + 2.5*bay) + 1.5*scallop
+				roof := math.round(y + head*math.sqrt(1 - u*u))
+				floor := math.round(y + 1.4*smoothstep(0.48, 0.95, u))
+				radius := 1.2 + min(12*math.sqrt(q), 1.3) + 0.7*worn + 5*hall
+				channel := wet && r <= radius
+				if channel {
+					// Scour a pool without moving the hydraulic gradient, including
+					// at the junction where the arms have to meet at the same level.
+					depth := 0.20 + 1.65*hall*(1 - smoothstep(0.1, 1, r/radius))
+					floor = max(0, math.floor(y - depth))
+				} else if wet {
+					floor = max(math.ceil(y), math.round(y + 1.8*u*u + worn))
+				}
 				// A thin lid fails. A talus apron climbs away from the channel.
+				if top - roof < 2 && top - y >= 6 && (u > 0.6 || scallop < 0.15) {
+					roof = top - 2
+				}
 				if top - roof < 2 || top - y < (4 if wet else 5) {
 					roof = top
 					if !channel do floor = min(top - 1, max(floor, math.round(y + max(0, r - (1.4 if wet else 0.35)))))

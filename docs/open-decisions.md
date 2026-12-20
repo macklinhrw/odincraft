@@ -6,6 +6,19 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
+**2026-12-20, by Codex for the owner to judge** (land in three dimensions)
+
+- Let some ranges divide along their existing strike. Concentrate uplift where the two arms meet and let the existing drainage cut the pass. Give a cone's later vent room to form a shoulder and let the first flows vary in reach by direction. Keep the vent surface used for the beds and tubes identical to the one that built the land. Leave glaciation out until there is a history of ice.
+- Use one river section for the map, the block volume and the culled chunk queries. Let water scour the outside of a bend and gravel gather on the inside. Keep a connected wet centre after block rounding, the lip of each drop, and the banks that hold the water in. Put the recess behind a large fall in the island's hollow outlines so a shadow, a cut and a collision refer to the same rock.
+- Widen limestone where two groundwater paths actually join. Leave dry ledges and let thin rock fall in. Give drained basalt flows a flatter floor and rounded vault. Check connected water, standing space and an exit after shaping. Use the existing share of visible sky for cooler indirect light on shaded stone, and distinguish recessed rock in the cut.
+- Break exposed cliffs at two scales. Groups of joints stand out along the rock grain, with finer fractures inside each group. Use the same relief in single queries and chunk generation. Let convex noses shed soil earlier and sheltered draws keep it longer, including in the tree placement test. Keep the adjustment small enough for steep forested flanks.
+- A narrow mass at the meeting of two limbs reads better from the water than raising the whole island. Keep broad low flanks on the drowned ranges. Check how much shore and gentle ground survive on several seeds.
+- Let the sea break through the narrow axis of a long stack only where two rock feet can carry a continuous bridge. A through arch must actually meet the sea on both sides. Keep only the connected part below a waterfall that opens into its pool, leaving the stream bed above intact. Both cuts belong to existing features.
+- Choose a starting bank where the player can see water between the nearer crowns, among comparably large streams with the same clearance and slope. Leave the stand and any explicit camera alone.
+- Give ridges a little more separation in the first few kilometres of air. Use the same altitude and sky colour as the existing haze and let the effect diminish over open sea. Keep near detail clear and keep the distant islands visible.
+- Follow the weak bed farther back at the stronger shelter contacts. Let cross-joints make bays with short ribs between them. Leave the stronger cap in place and keep the stream out of the opening. For a sea arch use a leaning, offset joint and the actual bearing section. Restrict plunge recesses to broad, high-discharge falls.
+- Use the two measured seed 7 fingerprints for the revised terrain. Test faces at an opening against the stored floor, roof and generated column, including on the neighbouring island. Check the rounded wet thread through bends, former banks and coarse cells.
+
 **2026-12-19, by the owner** (faster capture, implementation by Codex)
 
 - Keep the 1080p 10-bit HEVC format and the simulation step. Use x265's `veryfast` preset at CRF 23. It kept leaf detail and file size close to the forest reference. Skip drawing while chunks are loading, then let the shadows settle before recording. Let the GPU draw the next picture while the previous one goes to FFmpeg. Keep only two readback buffers, wait for each in order and send the last frame before closing the pipe. Hidden video runs need no display refresh delay.

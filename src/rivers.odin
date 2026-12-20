@@ -66,10 +66,11 @@ Segment :: struct {
 Spot :: struct {
 	p:    [3]f32,
 	yaw:  f32,   // facing downstream
+	stream: [2]f32, // centre of the channel beside the bank
 	rank: f32,   // mean flow, or negative distance inland on a dry island
 }
 
-Drop :: struct { lip, dir: [2]f32, top, foot, half, speed: f32 }   // where the water leaves the lip, which way and how fast, and the levels it falls between
+Drop :: struct { lip, dir: [2]f32, top, foot, half, speed: f32, feature: int }   // where the water leaves the lip, which way and how fast, and the levels it falls between
 
 River_Seg_Fast :: struct {
 	min_x, max_x, min_z, max_z: f32,   // segment AABB padded by max(half_a, half_b) + 1e-3
@@ -494,7 +495,7 @@ reach_build :: proc(traced: []River_Point, id: u32) {
 	}
 	for i in 1..<last {
 		turn := flow[i - 1].x*flow[i + 1].y - flow[i - 1].y*flow[i + 1].x
-		bend[i] = clamp(5*half[i]*turn/(along[i + 1] - along[i - 1]), -1, 1)
+		bend[i] = clamp((6*half[i] + 2)*turn/(along[i + 1] - along[i - 1]), -1, 1)
 	}
 	for _ in 0..<3 {
 		before := bend[0]
@@ -580,9 +581,11 @@ reach_build :: proc(traced: []River_Point, id: u32) {
 		if i == last do break
 
 		a, b := pts[i], pts[i + 1]
-		if i%8 == 4 && slope[i] <= FALL_STEEP && !gorge[i] {   // a bank to start on, but not by a fall or a cascade
-			bank := a.p + [2]f32{-flow[i].y, flow[i].x}*(half[i]*1.3 + 5)
-			append(&rivers.spots, Spot{{bank.x, from[i], bank.y}, math.atan2(flow[i].x, -flow[i].y), a.flow})
+		if i%4 == 2 && slope[i] <= FALL_STEEP && !gorge[i] {   // a bank to start on, but not by a fall or a cascade
+			for side in ([2]f32{-1, 1}) {
+				bank := a.p + [2]f32{-flow[i].y, flow[i].x}*(side*(half[i]*1.3 + 3))
+				append(&rivers.spots, Spot{{bank.x, from[i], bank.y}, math.atan2(flow[i].x, -flow[i].y), a.p, a.flow})
+			}
 		}
 		drop := to[i] - from[i + 1] if i + 1 < last else 0
 		pool := to[i - 1] - from[i] if i > 0 else 0
@@ -672,7 +675,7 @@ falls_make :: proc(pts: []River_Point, along, slope, half, from, to: []f32, flow
 		side := [2]f32{-dir.y, dir.x}
 		start := pts[i + 1].p + dir*0.6
 		ROWS :: 14
-		append(&rivers.drops, Drop{start, dir, top, foot, lip, v})
+		append(&rivers.drops, Drop{start, dir, top, foot, lip, v, len(region.features) - 1})
 		// The sheet is as wide as the stream that feeds it and begins on that stream, a stride back
 		// from the lip, so the two are one water; then it falls freely.
 		wide := max(lip, 0.5) + 0.15
@@ -878,25 +881,36 @@ river_cut :: proc(h: f32, x, z, cell: f64, site: ^Ground) -> (cut: f32, gravel: 
 	if cell > COARSE do return h, false, NO_WATER
 	r, ok := river_near(f32(x), f32(z))
 	if !ok do return h, false, NO_WATER
+	return river_section(h, x, z, cell, site, r, nil)
+}
+
+// Both the point query and the chunk's culled search finish here. seg_cut_reach
+// bounds this section before we know the height of the bank. Confinement and
+// bend scour can only narrow the strip it has to consider.
+river_section :: proc(h: f32, x, z, cell: f64, site: ^Ground, r: River_Near, nc: ^[2]Noise_Cache) -> (cut: f32, gravel: bool, water: f32) {
+	bar, outer := max(r.inside, 0), max(-r.inside, 0)
+	wall := max(h - r.bank, 0)
+	pinch := max(outer, smoothstep(1, 5, wall)*(1 - bar))
+	edge := r.half*(1.2 + 0.6*bar)
+	stones := edge if r.gorge else max(edge, r.bed*(1 + 0.3*bar)*(0.83 + 0.17*bar - 0.48*pinch))
+	top := stones + (0.3 if r.gorge else 1.25 - 0.95*pinch)
+	floor := top + (max(1.5, 0.3*wall) if r.gorge else (r.half*2 + 5)*(1 - 0.48*pinch))
 	d := r.d
 	if cell > 1 {
 		d = max(d - 0.71*f32(cell), 0)
 	} else {
-		d = max(d + 0.22*r.half*fbm(x, z, 9, 1, 2, seed + 210), 0)   // a ragged water's edge
+		if d - 0.22*r.half >= floor && r.former == 0 do return h, false, NO_WATER
+		ragged := fbm2_cached(nc, x, z, 9, 1, seed + 210) if nc != nil else fbm(x, z, 9, 1, 2, seed + 210)
+		d = max(d + 0.22*r.half*ragged, 0)
 	}
-	bar, undercut := max(r.inside, 0), max(-r.inside, 0)
-	edge := r.half*(1.2 + 0.6*bar)   // where the bank top is reached
-	stones := edge if r.gorge else max(r.bed*(1 + 0.3*bar), edge)   // the bed of stones, at the bank top's level, out to here; a gorge's walls rise from the water
-	top := stones + (0.3 if r.gorge else 1.5)   // the bank top is level this far, which keeps the water's edge in its banks
-	floor := top + (max(1.5, 0.3*(h - r.bank)) if r.gorge else r.half*2 + 5)   // and a gorge's walls rise from it, leaning back a little
-	if r.former > 0 && !r.gorge && d > stones && abs(h - r.bank) < 2 && h > 1 {
+	if r.former > 0 && !r.gorge && r.d > 0.71*f32(cell) && d > stones && abs(h - r.bank) < 2 && h > 1 {
 		site.former = r.former*smoothstep(stones, top + 0.5, d)
 		surface := math.lerp(math.ceil(r.bank - FREEBOARD + 0.3), h, smoothstep(top, floor, d))
 		return surface - 1.1*site.former, false, NO_WATER
 	}
 	if d >= floor do return h, false, NO_WATER
 	level := r.bank - FREEBOARD
-	bed := level - (0.15 if r.lip else river_depth(r.half) + r.pool)
+	bed := level - (0.15 if r.lip else river_depth(r.half)*(1 + 0.4*outer) + r.pool)
 	// Once the channel is under the sea it can scour a way through a
 	// shoal, but it cannot raise gravel banks across a deeper bay.
 	if level <= SEA_SURFACE {
@@ -913,13 +927,15 @@ river_cut :: proc(h: f32, x, z, cell: f64, site: ^Ground) -> (cut: f32, gravel: 
 	// rounding, and a wet core across the lip of a fall.
 	thread := r.d <= 0.71*f32(cell) || r.fall && d <= 0.8*r.half
 	if thread do d = min(d, 0.5*r.half)
+	// Start the rise later against the outer wall. A point bar slopes up
+	// gradually, with a low shelf beyond it. Keep the pool and the lip clear.
 	if d < edge {
 		site.rise = r.rise
-		steep := bed + (crest - bed)*smoothstep(r.half*(0.55 + 0.3*undercut), r.half*1.2, d)
-		ramp := bed + (crest - bed)*d/edge
-		cut = math.lerp(steep, ramp, bar)
+		u := d/edge
+		rise := math.lerp(smoothstep(0.48 + 0.24*outer, 1, u), u, bar)
+		cut = math.lerp(bed, crest, rise)
 		if thread && math.round(cut) >= level - 0.05 do cut = math.floor(level - 0.05) + 0.49
-		return cut, !r.fall && (bar > 0.35 || math.round(cut) < level - 0.05), level   // gravel on a bar, or where the block's top is under water; a fall's lip is rock
+		return cut, !r.fall && (bar > 0.35 || math.round(cut) < level - 0.05), level
 	}
 	if d < stones do return crest, true, NO_WATER
 	return math.lerp(crest, h, smoothstep(top, floor, d)), false, NO_WATER

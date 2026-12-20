@@ -196,6 +196,8 @@ Shape :: struct($T: typeid) {
 	skew:                T,   // for a regional range, the share of its width shifted from the outer to the inner flank
 	bend_phase:          T,   // phase of the bend at the island's centre, radians
 	swelling:            T,   // minimum exponent for how the magma's uplift falls away from the vent
+	fork:                T,   // separation of two limbs of a range, in widths, signed along strike
+	ribs:                T,   // share of a flow's directional variation on the scale of individual lobes
 }
 
 // A stretch of the island's history: steps of so many years on cells of a size, with the
@@ -272,7 +274,7 @@ KINDS := [?]Kind{
 		hosts = {{{.Rising, 0.3, 1.2, 0.5}, {.Front, 12, ANY, 4}, {.Depth, -ANY, 4000, 300}}},   // rising steadily, off the volcanic front, on a raised floor: the forearc's flanks
 		shape = {
 			radius = {0.35, 0.39}, xx = {0.85, 1.0}, zz = {1.3, 1.8}, xz = {-0.4, 0.4}, ragged = {0.35, 0.45}, ragged_wave = {2500, 3500},
-			rate = {0.00055, 0.0007}, swell = {0, 360}, silt = {0.1, 0.3}, floor = {0.25, 0.35}, ridge = {0.8, 1.1}, skew = {0.06, 0.16}, bend_phase = {0, 2*math.PI},
+			rate = {0.00065, 0.00075}, swell = {0, 360}, silt = {0.1, 0.3}, floor = {0.25, 0.35}, ridge = {0.93, 1.12}, fork = {-1.9, 1.9}, skew = {0.12, 0.24}, bend_phase = {0, 2*math.PI},
 			axis = {-1100, -600}, bend = {250, 550}, bend_wave = {1400, 2200}, wander = {250, 450}, wander_wave = {2000, 3000}, width = {850, 1200},
 			lumps = {0.3, 0.45}, lumps_wave = {1800, 2600},
 		},
@@ -292,7 +294,7 @@ KINDS := [?]Kind{
 		hosts = {{{.Rising, -ANY, 0.3, 0.3}, {.Age, 1, ANY, 0.5}, {.Front, 12, ANY, 4}, {.Depth, -ANY, 4000, 300}}},   // rising slowly or sinking, so the sea drowned its valleys once they were cut
 		shape = {
 			radius = {0.40, 0.42}, xx = {0.85, 1.0}, zz = {1.15, 1.35}, xz = {-0.4, 0.4}, ragged = {0.35, 0.45}, ragged_wave = {2500, 3500},
-			rate = {0.0004, 0.0005}, swell = {0, 360}, silt = {0.4, 0.8}, floor = {0.25, 0.35}, ridge = {0.8, 1.1}, skew = {0.06, 0.16}, bend_phase = {0, 2*math.PI},
+			rate = {0.0004, 0.0005}, swell = {0, 360}, silt = {0.4, 0.8}, floor = {0.19, 0.29}, ridge = {0.79, 1.01}, fork = {-2.55, 2.55}, skew = {0.10, 0.20}, bend_phase = {0, 2*math.PI},
 			axis = {-1100, -600}, bend = {250, 550}, bend_wave = {1400, 2200}, wander = {250, 450}, wander_wave = {2000, 3000}, width = {850, 1200},
 			lumps = {0.3, 0.45}, lumps_wave = {1800, 2600},
 		},
@@ -309,13 +311,13 @@ KINDS := [?]Kind{
 		// A small late vent builds a second shoulder on the ground those streams left.
 		name = "cone", after = {"Toshima", "Mikurajima"}, weight = 1, story = "lava and ash",
 		hosts = {{{.Front, 0, 6, 4}, {.Vent, -ANY, 1, 0.5}, {.Crust, -ANY, 22, 4}}},   // a young vent on the volcanic front, of runny lava from an arc's thin crust
-		shape = {xx = {0.9, 1.1}, zz = {0.9, 1.1}, xz = {-0.2, 0.2}, rate = {0.00095, 0.0013}, swelling = {2.1, 2.7}, swell = {0, 360}, silt = {0, 0.1}, lumps = {0.05, 0.1}, lumps_wave = {2000, 3000}},
+		shape = {xx = {0.9, 1.1}, zz = {0.9, 1.1}, xz = {-0.2, 0.2}, rate = {0.00095, 0.0013}, swelling = {2.1, 2.7}, swell = {0, 360}, silt = {0, 0.1}, lumps = {0.10, 0.16}, lumps_wave = {2000, 3000}, ribs = {0.45, 0.72}},
 		history = {
 			{cell = 64, years = 2000, steps = {15, 25}, vents = {1, 1}, spread = {0, 400}, build = {665, 940}, form = {1.12, 1.36}, flank = {0.29, 0.38}},
 			{cell = 64, years = 10000, steps = {25, 40}, uplift = {1, 1}},
 			{cell = 32, years = 5000, steps = {30, 30}, uplift = {1, 1}},
 			{cell = 16, years = 3000, steps = {30, 30}, uplift = {1, 1}},
-			{cell = 16, years = 1000, steps = {3, 6}, vents = {1, 1}, spread = {380, 675}, build = {105, 165}, form = {1.6, 2.35}, flank = {0.16, 0.26}},
+			{cell = 16, years = 1000, steps = {3, 6}, vents = {1, 1}, spread = {470, 820}, build = {140, 230}, form = {1.5, 2.2}, flank = {0.19, 0.31}},
 			{cell = 16, years = 1000, steps = {5, 8}, sea = {3, 8}},
 		},
 	},
@@ -325,7 +327,7 @@ KINDS := [?]Kind{
 		// a rim round a closed floor, in which a small cone grows with a crater of its own.
 		name = "crater", after = {"Aogashima"}, weight = 1, story = "lava and ash",
 		hosts = {{{.Front, 0, 6, 4}, {.Vent, 0.6, ANY, 0.3}}},   // a vent on the front long at work, whose top falls in at the end of its life
-		shape = {xx = {0.75, 1}, zz = {1, 1.3}, xz = {-0.3, 0.3}, rate = {0.0011, 0.0015}, swelling = {1.6, 1.8}, swell = {0, 360}, silt = {0, 0.1}, lumps = {0.04, 0.08}, lumps_wave = {1500, 2500}},
+		shape = {xx = {0.75, 1}, zz = {1, 1.3}, xz = {-0.3, 0.3}, rate = {0.0011, 0.0015}, swelling = {1.6, 1.8}, swell = {0, 360}, silt = {0, 0.1}, lumps = {0.07, 0.12}, lumps_wave = {1500, 2500}, ribs = {0.4, 0.65}},
 		history = {
 			{cell = 64, years = 2000, steps = {15, 20}, vents = {1, 1}, build = {880, 980}, form = {1.25, 1.45}, flank = {0.49, 0.58}},
 			{cell = 64, years = 10000, steps = {5, 10}, uplift = {1, 1}},
@@ -472,12 +474,7 @@ SEA_BED :: -200   // metres, the floor of the open sea round a high island
 // out, never more than it erupted. It falls away faster or slower by direction, as flows ran
 // further one way than another.
 vent_top :: proc(v: Vent, x, z: f64) -> (top, thick: f32) {
-	sh, k := region.shape, REFERENCE/region.size
-	dx, dz := x - v.at.x, z - v.at.y
-	r := math.sqrt(dx*dx*sh.xx + dz*dz*sh.zz + dx*dz*sh.xz)
-	out := [2]f64{dx, dz}/max(r, 1)*f64(v.reach)   // the point at the foot of the form in this direction
-	top = v.top - v.build*math.pow(f32(r)/v.reach, v.form)*(1 + f32(sh.lumps)*fbm((v.at.x + out.x)*k, (v.at.y + out.y)*k, sh.lumps_wave, 1, 3, seed + 3))
-	return top, max(top - (v.top - v.build), 0)
+	return vent_top_cached(nil, v, x, z)
 }
 
 fbm4_cached :: #force_inline proc "contextless" (nc: ^[4]Noise_Cache, x, z, wavelength, cell: f64, seed: u32) -> f32 {
@@ -513,7 +510,14 @@ vent_top_cached :: #force_inline proc(l_nc: ^[3]Noise_Cache, v: Vent, x, z: f64)
 	dx, dz := x - v.at.x, z - v.at.y
 	r := math.sqrt(dx*dx*sh.xx + dz*dz*sh.zz + dx*dz*sh.xz)
 	out := [2]f64{dx, dz}/max(r, 1)*f64(v.reach)
-	top = v.top - v.build*math.pow(f32(r)/v.reach, v.form)*(1 + f32(sh.lumps)*fbm3_cached(l_nc, (v.at.x + out.x)*k, (v.at.y + out.y)*k, sh.lumps_wave, 1, seed + 3))
+	// Sample on the rim, so each lobe runs downhill from the vent without a
+	// seam at north. Keep the same bound on reach used to cull distant cells.
+	u, w := (v.at.x + out.x)*k, (v.at.y + out.y)*k
+	lobe := fbm3_cached(l_nc, u, w, sh.lumps_wave, 1, seed + 3) if l_nc != nil else fbm(u, w, sh.lumps_wave, 1, 3, seed + 3)
+	if sh.ribs > 0 && v.swells {
+		lobe = math.lerp(lobe, fbm(u, w, sh.lumps_wave*0.29, 1, 2, seed + 531), f32(sh.ribs))
+	}
+	top = v.top - v.build*math.pow(f32(r)/v.reach, v.form)*(1 + f32(sh.lumps)*lobe)
 	return top, max(top - (v.top - v.build), 0)
 }
 
@@ -974,33 +978,28 @@ grid_make :: proc(n: int, skip_init_z := false) -> ^Grid {
 // more along the range; and wherever magma rising into a vent's cone swells it from within, the
 // more the more it built, most under its top or evenly across the floor of a crater and its rim.
 uplift_at :: proc(x, z: f64, s: f32) -> f32 {
-	sh, k := region.shape, REFERENCE/region.size
-	lift: f32
-	for vent in region.vents do if vent.swells {
-		dx, dz := x - vent.at.x, z - vent.at.y
-		if abs(dx) >= f64(vent.reach) || abs(dz) >= f64(vent.reach) do continue
-		if r := max(f32(math.hypot(dx, dz)), vent.crater); r < vent.reach {
-			lift += vent.build/1000*(1 - math.pow(r/vent.reach, max(vent.form, f32(sh.swelling))))
-		}
-	}
-	u, v: f64
-	have_uv := false
-	if s > 0 {
-		t := smoothstep(0, f32(sh.taper), s) if sh.taper > 0 else 1
-		lift += f32(sh.floor)*t
-		if sh.ridge > 0 {
-			u, v = along_range(x, z)
-			have_uv = true
-			axis := sh.axis + sh.bend*math.sin(u*k/sh.bend_wave + sh.bend_phase) + sh.wander*f64(fbm(u*k, 0, sh.wander_wave, 1, 2, seed + 2))
-			d := v*k - axis
-			width := sh.width*(1 + (sh.skew if d > 0 else -sh.skew))
-			dw := d/width
-			lift += f32(sh.ridge)*t*f32(math.exp(-(dw*dw)))
-		}
-	}
-	if lift <= 0 do return 0
-	if !have_uv do u, v = along_range(x, z)
-	return f32(sh.rate)*lift*(1 + f32(sh.lumps)*fbm(u*k, v*k, sh.lumps_wave, 1, 3, seed + 3))
+	return uplift_at_cached(nil, nil, x, z, s)
+}
+
+// Keep the front of the range steep. A second limb grows into the back
+// slope, taking uplift from the main limb as the two separate. The bend
+// decides where they meet. A small split leaves a single broad shoulder.
+range_profile :: proc(u, d: f64) -> f32 {
+	sh := region.shape
+	width := sh.width*(1 + (sh.skew if d > 0 else -sh.skew))
+	q := d/width
+	if sh.fork == 0 do return f32(math.exp(-(q*q)))
+	along := u/sh.bend_wave + 0.55*math.cos(sh.bend_phase)
+	if sh.fork < 0 do along = -along
+	open := f64(smoothstep(-0.55, 1.25, f32(along)))
+	share := min(abs(sh.fork)*0.65, 1.0)
+	gap := (0.65 + 0.74*abs(sh.fork))*open
+	front := (q + 0.20*gap)/(1 - 0.32*share*open)
+	back := (d/sh.width - 0.85*gap)/0.61
+	a := math.exp(-math.pow(abs(front), 1.5))
+	b := share*(0.34 + 0.67*open)*math.exp(-back*back)
+	meeting := math.exp(-5*along*along - 2.4*front*front)
+	return f32(max(a, b) + 0.16*min(a, b) + (1.22 - 0.42*share)*meeting)
 }
 
 uplift_at_cached :: #force_inline proc(w_nc: ^[2]Noise_Cache, l_nc: ^[3]Noise_Cache, x, z: f64, s: f32) -> f32 {
@@ -1021,16 +1020,15 @@ uplift_at_cached :: #force_inline proc(w_nc: ^[2]Noise_Cache, l_nc: ^[3]Noise_Ca
 		if sh.ridge > 0 {
 			u, v = along_range(x, z)
 			have_uv = true
-			axis := sh.axis + sh.bend*math.sin(u*k/sh.bend_wave + sh.bend_phase) + sh.wander*f64(fbm2_cached(w_nc, u*k, 0, sh.wander_wave, 1, seed + 2))
-			d := v*k - axis
-			width := sh.width*(1 + (sh.skew if d > 0 else -sh.skew))
-			dw := d/width
-			lift += f32(sh.ridge)*t*f32(math.exp(-(dw*dw)))
+			wander := fbm2_cached(w_nc, u*k, 0, sh.wander_wave, 1, seed + 2) if w_nc != nil else fbm(u*k, 0, sh.wander_wave, 1, 2, seed + 2)
+			axis := sh.axis + sh.bend*math.sin(u*k/sh.bend_wave + sh.bend_phase) + sh.wander*f64(wander)
+			lift += f32(sh.ridge)*t*range_profile(u*k, v*k - axis)
 		}
 	}
 	if lift <= 0 do return 0
 	if !have_uv do u, v = along_range(x, z)
-	return f32(sh.rate)*lift*(1 + f32(sh.lumps)*fbm3_cached(l_nc, u*k, v*k, sh.lumps_wave, 1, seed + 3))
+	variation := fbm3_cached(l_nc, u*k, v*k, sh.lumps_wave, 1, seed + 3) if l_nc != nil else fbm(u*k, v*k, sh.lumps_wave, 1, 3, seed + 3)
+	return f32(sh.rate)*lift*(1 + f32(sh.lumps)*variation)
 }
 
 grid_free :: proc(g: ^Grid) {

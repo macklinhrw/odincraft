@@ -905,6 +905,15 @@ Ground :: struct {
 REPOSE     :: 0.67   // loose rock comes to rest at about 34°
 SOIL_HOLDS :: 1.3    // and soil holds on ground up to about 52°, rise over run: forest to 45° and scrub clinging above it
 
+// Convex shoulders lose soil first. Use the same bounds for the fast
+// paths in the surface catalogue, the chunk builder and tree placement.
+SOIL_LOW  :: SOIL_HOLDS - 0.15*1.7 - 0.22
+SOIL_HIGH :: SOIL_HOLDS + 0.15*1.7 + 0.12
+soil_limit :: proc(x, z, cell: f64, variation: f32) -> f32 {
+	hump := land_at(land.hump, land.n, x, z)
+	return SOIL_HOLDS + 0.15*variation + band(160, cell)*(0.12*smoothstep(3, 18, -hump) - 0.22*smoothstep(3, 18, hump))
+}
+
 // How strongly a bed of `lo` under a bed of `hi` stands as a ledge on a hillside this steep:
 // a riser at the foot of `lo` and a tread on its top. Only a stronger bed under a weaker one,
 // and only where the land forming left the stronger near the steepest slope it holds.
@@ -1190,6 +1199,34 @@ shaped :: proc(x, z, cell: f64, back: f32 = 0) -> (l: Ledge, steep: f32, under: 
 	under = rock_base(x, z, cell)
 	l = ledges(land_at(land.z[level], land.n >> uint(level), x, z) - back*steep, steep, under, x, z, cell)
 	return
+}
+
+// Whole groups of joints retreat together. The longer ribs run along
+// strike, with smaller blocks breaking off at the joints inside them.
+// Use island coordinates for the coarse pattern. A local strike rotates
+// rapidly across the flank of a vent and would shear it into stripes.
+jointed_face :: proc(x, z, cell: f64, base, steep: f32, under: Under, l: Ledge, cache: ^Ledge_Cache) -> Ledge {
+	n := bed_at(l.h - 0.5, under)
+	kind := rocks.beds[n].kind if n >= 0 else under.body
+	stone := MATERIALS[kind]
+	bare := smoothstep(0.78, 1.28, steep*l.rise/rocks.law[kind].limit)
+	if bare <= 0 do return l
+	u, v := along_range(x, z)
+	group := fbm(u*0.72, v, 24, cell, 2, seed + 404)
+	back := (abs(group) - 0.29)*(2.5 + 3*stone.strength)
+	if gap := stone.crack; gap >= 1 && cell < 4 {
+		// Joint sets have a fixed direction within a bed. Keep individual
+		// blocks just large enough to resolve at the nearest level.
+		if rocks.ridge != {} || !region.story.drape {
+			strike := rock_strike(x, z)
+			u, v = x*strike.x + z*strike.y, z*strike.x - x*strike.y
+		}
+		step := f64(max(1.8, gap))
+		across, _ := fast_floor_i32(v/step + f64(hash01(i32(n), 1, seed + 401)))
+		along, _ := fast_floor_i32(u/(1.7*step) + f64(hash01(across, i32(n), seed + 402)))
+		back += 2.8*band(6, cell)*(hash01(along, across, seed + 403 + u32(n)) - 0.5)
+	}
+	return ledges_cached(base - back*bare*min(steep, 3.5), steep, under, x, z, cell, cache)
 }
 
 // ---- chunk-level river culling & exact fast river queries ----------------------------------
@@ -1800,45 +1837,12 @@ river_cut_fast :: proc(h: f32, x, z, cell: f64, site: ^Ground) -> (cut: f32, gra
 			r, ok = river_near_culled(chunk_rivers.near_segs, fx, fz, init_nearest)
 		}
 		if !ok do return h, false, NO_WATER
-		bar, undercut := max(r.inside, 0), max(-r.inside, 0)
-		edge := r.half*(1.2 + 0.6*bar)
-		stones_w := edge if r.gorge else max(r.bed*(1 + 0.3*bar), edge)
-		top := stones_w + (0.3 if r.gorge else 1.5)
-		floor := top + (max(1.5, 0.3*(h - r.bank)) if r.gorge else r.half*2 + 5)
-		d := r.d
-		if cell > 1 {
-			d = max(d - 0.71*f32(cell), 0)
-		} else {
-			if d - 0.22*r.half >= floor do return h, false, NO_WATER
-			if !chunk_rivers.bank_nc_init {
-				noise_cache_init(&chunk_rivers.bank_nc[0])
-				noise_cache_init(&chunk_rivers.bank_nc[1])
-				chunk_rivers.bank_nc_init = true
-			}
-			d = max(d + 0.22*r.half*fbm2_cached(&chunk_rivers.bank_nc, x, z, 9, 1, seed + 210), 0)
+		if cell == 1 && !chunk_rivers.bank_nc_init {
+			noise_cache_init(&chunk_rivers.bank_nc[0])
+			noise_cache_init(&chunk_rivers.bank_nc[1])
+			chunk_rivers.bank_nc_init = true
 		}
-		if d >= floor do return h, false, NO_WATER
-		level := r.bank - FREEBOARD
-		bed := level - (0.15 if r.lip else river_depth(r.half) + r.pool)
-		if level <= SEA_SURFACE {
-			if h <= bed do return h, false, NO_WATER
-			core := max(0.6*r.half, 0.71)
-			across := r.d if h < SEA_SURFACE else d
-			return math.lerp(bed, h, smoothstep(core, core + r.half, across)), false, NO_WATER
-		}
-		crest := f32(fast_ceil_f32(level + 0.3))
-		thread := r.d <= 0.71*f32(cell) || r.fall && d <= 0.8*r.half
-		if thread do d = min(d, 0.5*r.half)
-		if d < edge {
-			site.rise = r.rise
-			steep := bed + (crest - bed)*smoothstep(r.half*(0.55 + 0.3*undercut), r.half*1.2, d)
-			ramp := bed + (crest - bed)*d/edge
-			cut = math.lerp(steep, ramp, bar)
-			if thread && f32(fast_round_f32(cut)) >= level - 0.05 do cut = f32(fast_floor_f32(level - 0.05)) + 0.49
-			return cut, !r.fall && (bar > 0.35 || f32(fast_round_f32(cut)) < level - 0.05), level
-		}
-		if d < stones_w do return crest, true, NO_WATER
-		return math.lerp(crest, h, smoothstep(top, floor, d)), false, NO_WATER
+		return river_section(h, x, z, cell, site, r, &chunk_rivers.bank_nc)
 	}
 	return river_cut(h, x, z, cell, site)
 }
@@ -1869,23 +1873,8 @@ ground_core :: proc(x, z, cell: f64, hints: Ground_Hints, p_out: ^Point = nil) -
 	base_z := hints.base_z if hints.has_samples else land_at(land.z[level], land.n >> uint(level), x, z)
 	l := ledges_cached(base_z, steep, under, x, z, cell, hints.ledge_nc)
 	g.under = under
-	near := band(8, cell)   // cracks are gone by 4 m cells
-	// A face that breaks along its cracks: each block between two cracks stands up to a metre
-	// forward of the face or back from it, so the face breaks into prisms. One set of cracks
-	// runs along the strike of the beds and the other across it, each bed with its own.
-	if near > 0 && l.lift == 0 {
-		n := bed_at(l.h - 0.5, under)
-		kind := rocks.beds[n].kind if n >= 0 else under.body
-		if gap := MATERIALS[kind].crack; gap >= 1 {
-			if bare := near*smoothstep(1, 1.5, steep*l.rise/rocks.law[kind].limit); bare > 0 {
-				strike := rock_strike(x, z)
-				u, v := (x*strike.x + z*strike.y)/f64(gap), (z*strike.x - x*strike.y)/f64(2.5*gap)
-				across, _ := fast_floor_i32(v + f64(hash01(i32(n), 1, seed + 401)))
-				along, _ := fast_floor_i32(u + f64(hash01(across, i32(n), seed + 402)))
-				back := 2*bare*(hash01(along, across, seed + 403 + u32(n)) - 0.5)
-				l = ledges_cached(base_z - back*steep, steep, under, x, z, cell, hints.ledge_nc)
-			}
-		}
+	if cell < 12 && l.lift == 0 && steep*l.rise > 0.54 {
+		l = jointed_face(x, z, cell, base_z, steep, under, l, hints.ledge_nc)
 	}
 	if l.lift > 0 do g.cover, g.fallen = MATERIALS[l.face].loose, l.lift
 	// Small rises and hollows the simulation is too coarse to hold: more on slopes, none at
@@ -1954,7 +1943,7 @@ ground_core :: proc(x, z, cell: f64, hints: Ground_Hints, p_out: ^Point = nil) -
 			if f.measured[1].value > BLOCKS_GRADE && land_at(land.inland, land.n, x, z) < 40 {
 				rock_m := mouth_rock(f^)
 				g.cover = FORMS[rock_m].gravel if FORMS[rock_m].gravel != .Air else .Gravel
-				if cell <= 2 do if b := stones(x, z, 0.55*near_f*smoothstep(BLOCKS_GRADE, 3*BLOCKS_GRADE, f.measured[1].value), clamp(0.4*MATERIALS[rock_m].crack, 0.8, 1.8)); b > 0 {
+				if cell <= 2 && g.water == NO_WATER do if b := stones(x, z, 0.55*near_f*smoothstep(BLOCKS_GRADE, 3*BLOCKS_GRADE, f.measured[1].value), clamp(0.4*MATERIALS[rock_m].crack, 0.8, 1.8)); b > 0 {
 					g.h, g.laid, g.cover = g.h + b, g.laid + b, MATERIALS[rock_m].loose if MATERIALS[rock_m].loose != .Air else rock_m
 				}
 			}
@@ -2200,9 +2189,9 @@ surface_row_fast :: proc(p: ^Point, no_fans, no_trails, no_lake, no_scar: bool) 
 	}
 	// Row 9: loose rock.
 	if p.fallen > 0 do return 9
-	// Row 10: bare rock. p.vary is strictly in [-1.7, 1.7], so SOIL_HOLDS + 0.15*vary is in [1.045, 1.555].
-	if p.steep > 1.555 do return 10
-	if p.steep > 1.045 && p.steep - (SOIL_HOLDS + 0.15*point_vary(p)) > 0 do return 10
+	// Row 10: bare rock.
+	if p.steep > SOIL_HIGH do return 10
+	if p.steep > SOIL_LOW && p.steep - soil_limit(p.x, p.z, p.cell, point_vary(p)) > 0 do return 10
 	// Row 11: sea floor.
 	if p.h <= 0.5 do return 11
 	// Row 12: bare scar.
@@ -2642,7 +2631,6 @@ gen_columns :: proc(level, cx, cz: i32, c: ^Columns, flood: f32 = 0) {
 			drape_tu[34], drape_tu[35] = drape_tu[33], drape_tu[33]
 		}
 
-		near_crack := band(8, cell)
 		rl := rock_level(cell)
 		has_rivers := cell <= COARSE && (len(chunk_rivers.cut_segs) > 0 || len(chunk_rivers.moved_segs) > 0)
 		fast_riv_grid := has_rivers && chunk_rivers.has_grid && len(chunk_rivers.moved_segs) == 0
@@ -2751,9 +2739,9 @@ gen_columns :: proc(level, cx, cz: i32, c: ^Columns, flood: f32 = 0) {
 					&ledge_nc, &ledge_oct0, ledge_iy0, ledge_uy0,
 				)
 
-				if near_crack > 0 {
-					// Minimum rock limit is tan(35°) > 0.70, so smoothstep(1, 1.5, steep*rise/limit) == 0 below 0.70.
-					if simd.reduce_or(simd.lanes_gt(steep4*lrise4, F4(0.7)) & simd.lanes_eq(llift4, F4(0))) != 0 {
+				if cell < 12 {
+					// Even the weakest rock has a limit above 0.70.
+					if simd.reduce_or(simd.lanes_gt(steep4*lrise4, F4(0.54)) & simd.lanes_eq(llift4, F4(0))) != 0 {
 						lha := simd.to_array(lh4)
 						lra := simd.to_array(lrise4)
 						lla := simd.to_array(llift4)
@@ -2761,22 +2749,11 @@ gen_columns :: proc(level, cx, cz: i32, c: ^Columns, flood: f32 = 0) {
 						sa  := simd.to_array(steep4)
 						changed := false
 						for m in 0..<lanes {
-							if lla[m] == 0 && sa[m]*lra[m] > 0.7 {
-								n := bed_at(lha[m] - 0.5, u4[m])
-								kind := rocks.beds[n].kind if n >= 0 else u4[m].body
-								if gap := MATERIALS[kind].crack; gap >= 1 {
-									if bare := near_crack*smoothstep(1, 1.5, sa[m]*lra[m]/rocks.law[kind].limit); bare > 0 {
-										xm := x_arr[i + m]
-										strike := rock_strike(xm, z)
-										u, v := (xm*strike.x + z*strike.y)/f64(gap), (z*strike.x - xm*strike.y)/f64(2.5*gap)
-										across, _ := fast_floor_i32(v + f64(hash01(i32(n), 1, seed + 401)))
-										along, _ := fast_floor_i32(u + f64(hash01(across, i32(n), seed + 402)))
-										back := 2*bare*(hash01(along, across, seed + 403 + u32(n)) - 0.5)
-										l := ledges_cached(bza[m] - back*sa[m], sa[m], u4[m], xm, z, cell, &ledge_nc)
-										lha[m], lra[m], lla[m], lface[m] = l.h, l.rise, l.lift, l.face
-										changed = true
-									}
-								}
+							if lla[m] == 0 && sa[m]*lra[m] > 0.54 {
+								l := Ledge{lha[m], lra[m], lla[m], lface[m]}
+								l = jointed_face(x_arr[i + m], z, cell, bza[m], sa[m], u4[m], l, &ledge_nc)
+								lha[m], lra[m], lla[m], lface[m] = l.h, l.rise, l.lift, l.face
+								changed = true
 							}
 						}
 						if changed {
@@ -2878,7 +2855,7 @@ gen_columns :: proc(level, cx, cz: i32, c: ^Columns, flood: f32 = 0) {
 						if fan_feat != nil && fan_feat.measured[1].value > BLOCKS_GRADE && land_at(land.inland, land.n, x, z) < 40 {
 							rock_m := mouth_rock(fan_feat^)
 							g.cover = FORMS[rock_m].gravel if FORMS[rock_m].gravel != .Air else .Gravel
-							if cell <= 2 do if b := stones(x, z, 0.55*fan_near*smoothstep(BLOCKS_GRADE, 3*BLOCKS_GRADE, fan_feat.measured[1].value), clamp(0.4*MATERIALS[rock_m].crack, 0.8, 1.8)); b > 0 {
+							if cell <= 2 && g.water == NO_WATER do if b := stones(x, z, 0.55*fan_near*smoothstep(BLOCKS_GRADE, 3*BLOCKS_GRADE, fan_feat.measured[1].value), clamp(0.4*MATERIALS[rock_m].crack, 0.8, 1.8)); b > 0 {
 								g.h, g.laid, g.cover = g.h + b, g.laid + b, MATERIALS[rock_m].loose if MATERIALS[rock_m].loose != .Air else rock_m
 							}
 						}
@@ -2898,16 +2875,16 @@ gen_columns :: proc(level, cx, cz: i32, c: ^Columns, flood: f32 = 0) {
 							row = 0
 						} else if g.fallen > 0 {
 							row = 9
-						} else if g.steep > 1.555 {
+						} else if g.steep > SOIL_HIGH {
 							row = 10
-						} else if g.steep > 1.045 {
+						} else if g.steep > SOIL_LOW {
 							if !vary_nc_init {
 								noise_cache_init(&vary_nc[0][0]); noise_cache_init(&vary_nc[0][1])
 								noise_cache_init(&vary_nc[1][0]); noise_cache_init(&vary_nc[1][1])
 								vary_nc_init = true
 							}
 							v := fbm2_cached(&vary_nc[0], x, z, 120, cell, seed + 100) + 0.7*fbm2_cached(&vary_nc[1], x, z, 22, cell, seed + 101)
-							if g.steep - (SOIL_HOLDS + 0.15*v) > 0 {
+							if g.steep - soil_limit(x, z, cell, v) > 0 {
 								row = 10
 							} else if g.h <= 0.5 {
 								row = 11

@@ -113,12 +113,14 @@ static float3 sky_ambient(float3 N, constant Frame &f) {
 // Haze that thins with altitude, integrated along the view ray: how much of the sky's colour
 // there is in what lies at `rel`. Past a few kilometres it thickens more slowly than near by, as
 // if the air out over the sea were clearer than the island's own (CLEAR), so land 30 to 60 km off
-// still shows its skyline on a clear day; within 2 km it is as it was.
+// still shows its skyline on a clear day. The denser layer near the viewer
+// separates the nearer spurs, adding little to a long sightline over water.
 constant float CLEAR = 10000.0;
 static float haze_d(float3 rel, float dist, constant Frame &f) {
     float t = 0.0011 * rel.y;
     float through = abs(t) < 0.05 ? (1.0 - t * (0.5 - t * (0.16666667 - t * 0.04166667))) : (1.0 - exp(-t)) / t;
-    return 1.0 - exp(f.sky_misc.x * log(1.0 + dist / CLEAR) * through);
+    float local_air = 1.0 + 1.15 / (1.0 + dist / 2400.0);
+    return 1.0 - exp(f.sky_misc.x * log(1.0 + dist / CLEAR) * through * local_air);
 }
 
 static float haze(float3 rel, constant Frame &f) {
@@ -700,9 +702,25 @@ fragment float4 fs_terrain(TerrainV_NoCut in [[stage_in]], constant Frame &f [[b
     }
     float lit = ndl > 0.0 ? shadow_at(probe, through ? sun : turned ? soft : N, f, shadow_map, shadow_smp, false, false) * shade : 0.0;
     float ao = in.rel_ao.w;
-    float sky = 1.0 - float((info >> 4u) & 15u) * (1.0 / 15.0);
-    sky = open_sky(sky, lighting >> 2u, rel, f);
-    float3 col = albedo * (f.sunlight.xyz * ndl * lit * mix(1.0, ao, 0.45) * (is_near ? 1.0 : sky) + sky_ambient(soft, f) * ao * sky * mix(0.7, 1.0, shade));
+    // The mesher measures the sky in the air beside this face. Under
+    // rock the ground outside contributes less bounce than the stone
+    // around us. Keep the direction of openings and the time of day.
+    float shelter = float((info >> 4u) & 15u) * (1.0 / 15.0);
+    float sky = open_sky(1.0 - shelter, lighting >> 2u, rel, f);
+    float3 ambient = sky_ambient(soft, f) * sky;
+    if (is_near && shelter > 0.0) {
+        if (f.cut.x < 1e8) {
+            // A ledge several blocks below the cut should read below
+            // the cap, even if both are the same pale limestone.
+            float well = shelter * smoothstep(0.0, 7.0, f.cut.x - rel.y);
+            lit *= 1.0 - 0.56 * well;
+            ambient *= 1.0 - 0.42 * well;
+        } else {
+            float3 bounce = f.skylight.xyz * float3(0.63, 0.68, 0.74) * (0.85 + 0.15 * N.y);
+            ambient = mix(ambient, bounce * (sky + 0.11 * shelter), shelter);
+        }
+    }
+    float3 col = albedo * (f.sunlight.xyz * ndl * lit * mix(1.0, ao, 0.45) * (is_near ? 1.0 : sky) + ambient * ao * mix(0.7, 1.0, shade));
 
     if ((lighting & 2u) != 0u && dist < 120.0) {
         float damp = 1.0 - smoothstep(60.0, 120.0, dist);

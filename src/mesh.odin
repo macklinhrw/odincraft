@@ -664,6 +664,7 @@ mesh_volume :: proc(blocks: []Mat, h: i32, c: ^Columns, out, plants: ^[dynamic]Q
 						q.info |= crown_bits
 						if is_wet_mat {
 							wet := c.water[nidx]
+							if c.stage[nidx] > 0 do wet = c.stage[nidx]
 							if f == 2 do wet = max(wet, c.water[k - 1], c.water[k + 1], c.water[k - P], c.water[k + P])
 							if abs(f32(at.y + y + 1) - wet) < 1 do q.info |= WET_FACE
 						}
