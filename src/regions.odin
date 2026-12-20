@@ -1,5 +1,6 @@
 package main
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
 import "core:io"
@@ -34,7 +35,8 @@ Formed :: struct {
 	seconds:    f64,    // how long it took to form
 	ready:      bool,   // formed: set once, by the thread that formed it, and read atomically (is_formed)
 	// Put on the GPU by the frame thread once formed (islands_upload, render.odin).
-	ribbon, falls:             ^sdl.GPUBuffer,   // its rivers' water surface, and its falling water
+	ribbon:                    ^sdl.GPUBuffer,   // its rivers' water surface
+	falls_span:                Page_Span,        // its falling water in Gpu.water_arena
 	ribbon_count, falls_count: u32,
 	lifted:                    ^sdl.GPUTexture,  // the field `lifted`, for the cloud cap
 }
@@ -74,9 +76,15 @@ is_formed :: proc(f: ^Formed) -> bool { return sync.atomic_load_explicit(&f.read
 
 // The island whose region's square holds a point in the world, or nil: the open sea.
 island_at :: proc(x, z: f64) -> ^Formed {
-	for &f in formed {
-		o, h := [2]f64{f64(f.island.origin.x), f64(f.island.origin.y)}, f.island.size/2
-		if x >= o.x - h && x < o.x + h && z >= o.y - h && z < o.y + h do return &f
+	if n := len(formed); n > 0 {
+		if f := here; f != nil && uintptr(f) >= uintptr(&formed[0]) && uintptr(f) <= uintptr(&formed[n - 1]) {
+			o, h := [2]f64{f64(f.island.origin.x), f64(f.island.origin.y)}, f.island.size/2
+			if x >= o.x - h && x < o.x + h && z >= o.y - h && z < o.y + h do return f
+		}
+		for &f in formed {
+			o, h := [2]f64{f64(f.island.origin.x), f64(f.island.origin.y)}, f.island.size/2
+			if x >= o.x - h && x < o.x + h && z >= o.y - h && z < o.y + h do return &f
+		}
 	}
 	return nil
 }
@@ -159,15 +167,23 @@ island_say :: proc(f: ^Formed, how: string) {
 // whichever thread works it, so an island comes out the same alone, beside others and on any
 // number of threads. An island formed beside play is worked by its own thread alone, so that play
 // keeps its cores.
+SHARE_SPINS :: 4096 when ODIN_ARCH == .arm64 else 256
+
 Share :: struct {
 	work:       proc(data: rawptr, lo, hi: int),
 	data:       rawptr,
 	island:     ^Formed,
 	n, part:    int,
-	next, done: int,   // parts taken and parts finished
+	_pad0:      [128]u8,
+	next:       int,   // parts taken (contended by all helpers; isolated on its own 128B Apple Silicon line)
+	_pad1:      [128]u8,
+	done:       int,   // parts finished
+	_pad2:      [128]u8,
 	users:      int,   // helpers holding it
+	_pad3:      [128]u8,
+	closed:     bool,
 }
-helping: struct { mutex: sync.Mutex, wake: sync.Cond, shares: [dynamic]^Share, helpers: int }
+helping: struct { mutex: sync.Mutex, wake: sync.Cond, shares: [dynamic]^Share, helpers: int, active_islands: int, cores: int }
 @(thread_local) alone: bool
 
 // Run `work` over 0..<n in parts of `part`, on this thread and any helper free.
@@ -176,24 +192,46 @@ shared :: proc(n, part: int, data: ^$T, work: proc(data: ^T, lo, hi: int)) {
 		work(data, 0, n)
 		return
 	}
+	cores := sync.atomic_load_explicit(&helping.cores, .Relaxed)
+	if cores == 0 {
+		cores = max(os.get_processor_core_count(), 1)
+		sync.atomic_store_explicit(&helping.cores, cores, .Relaxed)
+	}
+	if sync.atomic_load(&helping.active_islands) >= cores {
+		work(data, 0, n)
+		return
+	}
 	s := Share{work = transmute(proc(rawptr, int, int))work, data = data, island = here, n = n, part = part}
 	sync.lock(&helping.mutex)
 	if helping.helpers == 0 {
-		helping.helpers = max(os.get_processor_core_count() - 1, 1)
+		helping.helpers = max(cores - 1, 1)
 		for _ in 0..<helping.helpers do thread.create_and_start(helper, self_cleanup = true)
 	}
 	append(&helping.shares, &s)
 	sync.unlock(&helping.mutex)
 	sync.cond_broadcast(&helping.wake)
 	parts_work(&s)
+	sync.atomic_store_explicit(&s.closed, true, .Release)
 	unshare(&s)
-	for sync.atomic_load(&s.done) < (n + part - 1)/part || sync.atomic_load(&s.users) > 0 do thread.yield()
+	total := (n + part - 1)/part
+	spins := 0
+	for sync.atomic_load_explicit(&s.done, .Acquire) < total || sync.atomic_load_explicit(&s.users, .Acquire) > 0 {
+		if spins < SHARE_SPINS {
+			intrinsics.cpu_relax()
+			spins += 1
+		} else {
+			thread.yield()
+		}
+	}
 }
 
 parts_work :: proc(s: ^Share) {
 	for {
 		i := sync.atomic_add(&s.next, 1)
-		if i*s.part >= s.n do return
+		if i*s.part >= s.n {
+			sync.atomic_store_explicit(&s.closed, true, .Release)
+			return
+		}
 		s.work(s.data, i*s.part, min(i*s.part + s.part, s.n))
 		sync.atomic_add(&s.done, 1)
 	}
@@ -212,13 +250,25 @@ unshare :: proc(s: ^Share) {
 helper :: proc() {
 	for {
 		sync.lock(&helping.mutex)
-		for len(helping.shares) == 0 do sync.cond_wait(&helping.wake, &helping.mutex)
-		s := helping.shares[0]
+		s: ^Share
+		for {
+			for i := 0; i < len(helping.shares); {
+				cand := helping.shares[i]
+				if sync.atomic_load_explicit(&cand.closed, .Acquire) {
+					ordered_remove(&helping.shares, i)
+					continue
+				}
+				s = cand
+				break
+			}
+			if s != nil do break
+			sync.cond_wait(&helping.wake, &helping.mutex)
+		}
 		sync.atomic_add(&s.users, 1)
 		sync.unlock(&helping.mutex)
-		bind(s.island)
+		if here != s.island do bind(s.island)
 		parts_work(s)
-		unshare(s)
+		free_all(context.temp_allocator)
 		sync.atomic_sub(&s.users, 1)
 	}
 }

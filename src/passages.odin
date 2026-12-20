@@ -105,41 +105,48 @@ lava_run :: proc(c: int, sections: []Section) -> (n: int, age: f32) {
 
 // Count only connected chambers with enough air to stand in. The stream
 // must itself be face connected all the way through each junction.
-passage_check :: proc(h: Hollow, path: []Section) -> (entrance: int, ok: bool) {
+passage_check :: proc(h: Hollow, path: []Section) -> (entrance: int, ok: bool) #no_bounds_check {
 	n := int(h.w)
+	dm := fast_div_make(n)
 	index :: proc(h: Hollow, s: Section) -> int {
 		return (int(math.floor(s.p.y)) - int(h.z0))*int(h.w) + int(math.floor(s.p.x)) - int(h.x0)
 	}
 	start := index(h, path[0])
 	if s := h.span[start]; s[1] <= s[0] do return
-	seen := make([]bool, n*n)
-	queue: [dynamic]int
-	defer { delete(seen); delete(queue) }
-	head :: proc(s: [3]i16) -> i16 { return max(i16) if s[1] == s[2] else s[1] }
+	seen := make([]bool, n*n, context.temp_allocator)
+	queue := make([dynamic]int, 0, min(n*n, 4096), context.temp_allocator)
+	head :: #force_inline proc(s: [3]i16) -> i16 { return max(i16) if s[1] == s[2] else s[1] }
+	span := raw_data(h.span)
+	stage := raw_data(h.stage)
+	seen_raw := raw_data(seen)
 	for wet in ([2]bool{true, false}) {
 		if wet && h.stage == nil do continue
-		if wet && h.stage[start] <= 0 do return
+		if wet && stage[start] <= 0 do return
 		clear(&queue)
 		slice.fill(seen, false)
-		seen[start] = true
+		seen_raw[start] = true
 		append(&queue, start)
 		for i := 0; i < len(queue); i += 1 {
 			k := queue[i]
-			a := h.span[k]
+			a := span[k]
+			kx, _ := fast_divmod(k, dm)
 			for j in ([4]int{k - n, k + n, k - 1, k + 1}) {
-				if j < 0 || j >= n*n || abs(j%n - k%n) > 1 || seen[j] || wet && h.stage[j] <= 0 do continue
-				b := h.span[j]
+				if j < 0 || j >= n*n || seen_raw[j] || (wet && stage[j] <= 0) do continue
+				jx, _ := fast_divmod(j, dm)
+				if abs(jx - kx) > 1 do continue
+				b := span[j]
 				if b[1] <= b[0] || abs(a[0] - b[0]) > 1 || min(head(a), head(b)) < max(a[0], b[0]) + 2 do continue
-				seen[j] = true
+				seen_raw[j] = true
 				append(&queue, j)
 			}
 		}
-		for p in path do if !seen[index(h, p)] do return
-		if wet do for &stage, i in h.stage do if !seen[i] do stage = 0
+		for p in path do if !seen_raw[index(h, p)] do return
+		if wet do for &st, i in h.stage do if !seen_raw[i] do st = 0
 	}
+	sx, sy := fast_divmod(start, dm)
 	roofed, open, nearest := 0, 0, max(int)
 	for &s, k in h.span do if s[1] > s[0] {
-		if !seen[k] {
+		if !seen_raw[k] {
 			s[0], s[1] = 0, 0
 			continue
 		}
@@ -148,10 +155,11 @@ passage_check :: proc(h: Hollow, path: []Section) -> (entrance: int, ok: bool) {
 		} else {
 			open += 1
 			// A way back to the hillside in single steps.
+			kx, ky := fast_divmod(k, dm)
 			for j in ([4]int{k - n, k + n, k - 1, k + 1}) {
-				b := h.span[j]
+				b := span[j]
 				if b[1] > b[0] || b[2] == 0 || abs(b[2] - s[0]) > 1 do continue
-				if d := abs(k/n - start/n) + abs(k%n - start%n); d < nearest do entrance, nearest = k, d
+				if d := abs(ky - sy) + abs(kx - sx); d < nearest do entrance, nearest = k, d
 			}
 		}
 	}
@@ -183,52 +191,71 @@ passage_carve :: proc(kind: Feature_Kind, path: []Section, age: f32) -> bool {
 	}
 	// Store the rock beside the cut too. Outside this strip an unset
 	// top means the ordinary land must answer a query for the sky.
-	for k in 0..<n*n {
-		x, z := f64(h.x0) + f64(k%n) + 0.5, f64(h.z0) + f64(k/n) + 0.5
-		p := [2]f64{x, z}
-		near, y, q := f64(1e6), f32(0), f32(0)
-		for b in path[1:] {
-			a := path[b.parent]
-			d := b.p - a.p
-			t := clamp(linalg.dot(p - a.p, d)/linalg.dot(d, d), 0, 1)
-			if r := linalg.length2(p - a.p - t*d); r < near do near, y, q = r, math.lerp(a.y, b.y, f32(t)), math.lerp(a.flow, b.flow, f32(t))
-		}
-		if near > 121 do continue
-		gr := ground(x, z, 1)
-		top := math.round(gr.h)
-		h.span[k][2] = i16(top)
-		if gr.water > top || top < y + 1 do continue
-		r := f32(math.sqrt(near))
-		worn := fbm(x, z, 18, 1, 3, seed + 757)
-		bay := smoothstep(0.1, 0.75, fbm(x, z, 39, 1, 2, seed + 758))
-		width := (3.5 + min(24*math.sqrt(q), 1.8) + 2.8*bay if wet else 3.6 + 1.4*bay) + 1.3*worn
-		if r >= width do continue
-		u := r/width
-		head := (4.8 + bay*4 if wet else 4 + bay*1.6) + 1.4*fbm(x, z, 10, 1, 2, seed + 759)
-		floor := math.round(y + 1.5*u*u)
-		roof := math.round(y + head*(1 - u*u*0.75))
-		channel := wet && r <= 0.85 + min(10*math.sqrt(q), 1)
-		if channel do floor = math.floor(y - 0.15)
-		else if wet do floor = max(floor, math.ceil(y))
-		// A thin lid fails. A talus apron climbs away from the channel.
-		if top - roof < 2 || top - y < (4 if wet else 5) {
-			roof = top
-			if !channel do floor = min(top - 1, max(floor, math.round(y + max(0, r - (1.4 if wet else 0.35)))))
-		}
-		if roof <= floor || roof < top && roof - floor < 2 do continue
-		// Test the rock through the full thickness of the opening. A
-		// crossing dike can stop a tube or leave a rib dividing it.
-		for j := floor; j < roof; j += 1 {
-			m := rock_in(j + 0.5, gr.under, 0)
-			if !(m == .Reef || m == .Limestone if wet else m == .Basalt) {
-				roof = j
-				break
+	P_Ctx :: struct {
+		h:    ^Hollow,
+		path: []Section,
+		n:    int,
+		wet:  bool,
+	}
+	pctx := P_Ctx{&h, path, n, wet}
+	shared(n, max(n/16, 4), &pctx, proc(pc: ^P_Ctx, lo, hi: int) {
+		h := pc.h
+		path := pc.path
+		n, wet := pc.n, pc.wet
+		span := raw_data(h.span)
+		stage := raw_data(h.stage)
+		#no_bounds_check for py in lo..<hi {
+			z := f64(h.z0) + f64(py) + 0.5
+			row := py*n
+			for px in 0..<n {
+				k := row + px
+				x := f64(h.x0) + f64(px) + 0.5
+				p := [2]f64{x, z}
+				near, y, q := f64(1e6), f32(0), f32(0)
+				for b in path[1:] {
+					a := path[b.parent]
+					d := b.p - a.p
+					t := clamp(linalg.dot(p - a.p, d)/linalg.dot(d, d), 0, 1)
+					if r := linalg.length2(p - a.p - t*d); r < near do near, y, q = r, math.lerp(a.y, b.y, f32(t)), math.lerp(a.flow, b.flow, f32(t))
+				}
+				if near > 121 do continue
+				gr := ground(x, z, 1)
+				top := math.round(gr.h)
+				span[k][2] = i16(top)
+				if gr.water > top || top < y + 1 do continue
+				r := f32(math.sqrt(near))
+				worn := fbm(x, z, 18, 1, 3, seed + 757)
+				bay := smoothstep(0.1, 0.75, fbm(x, z, 39, 1, 2, seed + 758))
+				width := (3.5 + min(24*math.sqrt(q), 1.8) + 2.8*bay if wet else 3.6 + 1.4*bay) + 1.3*worn
+				if r >= width do continue
+				u := r/width
+				head := (4.8 + bay*4 if wet else 4 + bay*1.6) + 1.4*fbm(x, z, 10, 1, 2, seed + 759)
+				floor := math.round(y + 1.5*u*u)
+				roof := math.round(y + head*(1 - u*u*0.75))
+				channel := wet && r <= 0.85 + min(10*math.sqrt(q), 1)
+				if channel do floor = math.floor(y - 0.15)
+				else if wet do floor = max(floor, math.ceil(y))
+				// A thin lid fails. A talus apron climbs away from the channel.
+				if top - roof < 2 || top - y < (4 if wet else 5) {
+					roof = top
+					if !channel do floor = min(top - 1, max(floor, math.round(y + max(0, r - (1.4 if wet else 0.35)))))
+				}
+				if roof <= floor || roof < top && roof - floor < 2 do continue
+				// Test the rock through the full thickness of the opening. A
+				// crossing dike can stop a tube or leave a rib dividing it.
+				for j := floor; j < roof; j += 1 {
+					m := rock_in(j + 0.5, gr.under, 0)
+					if !(m == .Reef || m == .Limestone if wet else m == .Basalt) {
+						roof = j
+						break
+					}
+				}
+				if roof <= floor || roof < top && (roof - floor < 2 || top - roof == 1) do continue
+				span[k] = {i16(floor), i16(roof), i16(top)}
+				if channel do stage[k] = y
 			}
 		}
-		if roof <= floor || roof < top && (roof - floor < 2 || top - roof == 1) do continue
-		h.span[k] = {i16(floor), i16(roof), i16(top)}
-		if channel do h.stage[k] = y
-	}
+	})
 	entrance, ok := passage_check(h, path)
 	if !ok do return false
 	at := [2]f64{f64(h.x0) + f64(entrance%n), f64(h.z0) + f64(entrance/n)}

@@ -5,6 +5,7 @@ import "core:math"
 import "core:math/linalg"
 import "core:mem"
 import "core:os"
+import "core:simd"
 import "core:time"
 
 // What the game keeps of the world's history (plates.odin): the known world as the history left it,
@@ -73,39 +74,182 @@ known_read :: proc() {
 	r := &regional
 	k := &known
 	k^ = {seed = world_seed, centre = r.window, east = r.east, north = r.north, samples = make([]Known_Sample, KNOWN_N*KNOWN_N), past = regional_past()}
+	// Materialize 1e9 into unstamped regional Front/Slab cells once before sampling.
+	fvis_sh, svis_sh := u32(r.exp_gen[.Front]*4) << SPREAD_SHIFT, u32(r.exp_gen[.Slab]*4) << SPREAD_SHIFT
+	for c in 0..<r.n_cells {
+		if r.df[.Front][c].tag < fvis_sh do r.df[.Front][c].dist = 1e9
+		if r.df[.Slab][c].tag < svis_sh do r.df[.Slab][c].dist = 1e9
+	}
 	globe = r
 	defer globe = &planet
-	crew_run(KNOWN_N*KNOWN_N, proc(id, lo, hi: int) {
+	crew_run_dyn(KNOWN_N*KNOWN_N, proc(id, lo, hi: int) {
 		r := &regional
-		for i in lo..<hi {
-			e, s := (f32(i%KNOWN_N) + 0.5)*KNOWN_STEP - WINDOW/2, (f32(i/KNOWN_N) + 0.5)*KNOWN_STEP - WINDOW/2
-			p := window_point(e, s)
-			cells, share := square(e, s)
-			// A field blended over the cells that have it: a distance to a boundary is had only on its own plate.
-			blend :: proc(cells: [4]i32, share: [4]f32, v: []f32, f: proc(c: i32) -> f32 = nil) -> f32 {
+		fdf := r.df[.Front]
+		sdf := r.df[.Slab]
+		setbacks := r.setback
+		roses := r.rose
+		hs := r.h
+		sea := r.sea
+		rt := r.t
+		qs_arr := r.q
+		conts := r.cont
+		thicks := r.thick
+		borns := r.born
+		plates := r.plate
+		noise_seed := world_seed + 31
+		blend :: #force_inline proc(cells: [4]i32, share: [4]f32, v: []f32) -> f32 {
+			sum, total: f32
+			for c, j in cells do if v[c] < 1e8 {
+				sum += share[j]*v[c]
+				total += share[j]
+			}
+			return sum/total if total > 0 else 1e4
+		}
+		blend_df :: #force_inline proc(cells: [4]i32, share: [4]f32, v: []Spread_Val) -> f32 {
+			sum, total: f32
+			for c, j in cells do if v[c].dist < 1e8 {
+				sum += share[j]*v[c].dist
+				total += share[j]
+			}
+			return sum/total if total > 0 else 1e4
+		}
+		row := lo/KNOWN_N
+		col := lo - row*KNOWN_N
+		fill_common :: #force_inline proc(
+			o: ^Known_Sample, cells: [4]i32, share: [4]f32,
+			fdf, sdf: []Spread_Val, setbacks, roses: []f32,
+		) {
+			o.front = blend_df(cells, share, fdf)
+			{
 				sum, total: f32
-				for c, j in cells do if v[c] < 1e8 {
-					sum += share[j]*(f(c) if f != nil else v[c])
+				for c, j in cells do if sv := fdf[c]; sv.dist < 1e8 {
+					sum += share[j]*setbacks[sv.tag & SPREAD_FROM_MASK]
 					total += share[j]
 				}
-				return sum/total if total > 0 else 1e4
+				o.setback = sum/total if total > 0 else 1e4
 			}
+			o.slab = blend_df(cells, share, sdf)
+			o.rising = blend(cells, share, roses)/1000
+		}
+		for i := lo; i < hi; {
+			if col + 4 <= KNOWN_N && i + 4 <= hi {
+				s_y := (f32(row) + 0.5)*KNOWN_STEP - WINDOW/2
+				p4: [4][3]f32
+				cells4: [4][4]i32
+				share4: [4][4]f32
+				uq: [4]quaternion128
+				all_uni := true
+				for m in 0..<4 {
+					e := (f32(col + m) + 0.5)*KNOWN_STEP - WINDOW/2
+					p4[m] = window_point(e, s_y)
+					cells4[m], share4[m] = square(e, s_y)
+					cm := cells4[m]
+					q0 := qs_arr[cm[0]]
+					uq[m] = q0
+					if all_uni && (qs_arr[cm[1]] != q0 || qs_arr[cm[2]] != q0 || qs_arr[cm[3]] != q0) {
+						all_uni = false
+					}
+				}
+				if all_uni {
+					rx, ry, rz: [4]f32
+					for m in 0..<4 {
+						v := linalg.quaternion_mul_vector3(conj(uq[m]), p4[m])
+						rx[m], ry[m], rz[m] = v.x, v.y, v.z
+					}
+					nv4 := simd.to_array(noise3_4(
+						simd.f32x4{rx[0], rx[1], rx[2], rx[3]},
+						simd.f32x4{ry[0], ry[1], ry[2], ry[3]},
+						simd.f32x4{rz[0], rz[1], rz[2], rz[3]},
+						160, 6, noise_seed,
+					))
+					for m in 0..<4 {
+						cells := cells4[m]
+						share := share4[m]
+						o := &known.samples[i + m]
+						fill_common(o, cells, share, fdf, sdf, setbacks, roses)
+						nv := nv4[m]
+						most := 0
+						for c, j in cells {
+							cont := conts[c]
+							thick := thicks[c]
+							amp: f32 = 350 if cont else 260 if thick > 12 else 150
+							o.h += share[j]*(hs[c] - sea + amp*nv)
+							o.age += share[j]*(rt - borns[c])
+							o.thick += share[j]*thick
+							if share[j] > share[most] do most = j
+						}
+						mc := int(cells[most])
+						o.row, o.cont, o.plate = u8(setting_row(mc)), conts[mc], plates[mc]
+					}
+				} else {
+					for m in 0..<4 {
+						cells := cells4[m]
+						share := share4[m]
+						o := &known.samples[i + m]
+						fill_common(o, cells, share, fdf, sdf, setbacks, roses)
+						most := 0
+						cached_q: [4]quaternion128
+						cached_n: [4]f32
+						n_cached := 0
+						for c, j in cells {
+							cq := qs_arr[c]
+							nv: f32
+							hit := false
+							for k_c in 0..<n_cached do if cached_q[k_c] == cq { nv, hit = cached_n[k_c], true; break }
+							if !hit {
+								nv = noise3(linalg.quaternion_mul_vector3(conj(cq), p4[m]), 160, 6, noise_seed)
+								cached_q[n_cached], cached_n[n_cached] = cq, nv
+								n_cached += 1
+							}
+							cont := conts[c]
+							thick := thicks[c]
+							amp: f32 = 350 if cont else 260 if thick > 12 else 150
+							o.h += share[j]*(hs[c] - sea + amp*nv)
+							o.age += share[j]*(rt - borns[c])
+							o.thick += share[j]*thick
+							if share[j] > share[most] do most = j
+						}
+						mc := int(cells[most])
+						o.row, o.cont, o.plate = u8(setting_row(mc)), conts[mc], plates[mc]
+					}
+				}
+				col += 4
+				if col == KNOWN_N { col = 0; row += 1 }
+				i += 4
+				continue
+			}
+			e, s := (f32(col) + 0.5)*KNOWN_STEP - WINDOW/2, (f32(row) + 0.5)*KNOWN_STEP - WINDOW/2
+			col += 1
+			if col == KNOWN_N { col = 0; row += 1 }
+			p := window_point(e, s)
+			cells, share := square(e, s)
 			o := &known.samples[i]
-			o.front = blend(cells, share, r.dist[.Front][:])
-			o.setback = blend(cells, share, r.dist[.Front][:], proc(c: i32) -> f32 { return arc_front(regional.from[.Front][c]) })
-			o.slab = blend(cells, share, r.dist[.Slab][:])
-			o.rising = blend(cells, share, r.rose)/1000
+			fill_common(o, cells, share, fdf, sdf, setbacks, roses)
 			most := 0
+			cached_q: [4]quaternion128
+			cached_n: [4]f32
+			n_cached := 0
 			for c, j in cells {
-				// The ground and its relief, read where the crust formed so that it moves with it.
-				cr := r.crust[c]
-				amp: f32 = 350 if cr.cont else 260 if cr.thick > 12 else 150
-				o.h += share[j]*(r.h[c] - r.sea + amp*noise3(linalg.quaternion_mul_vector3(conj(cr.q), p), 160, 6, world_seed + 31))
-				o.age += share[j]*(r.t - cr.born)
-				o.thick += share[j]*cr.thick
+				cq := qs_arr[c]
+				nv: f32
+				hit := false
+				for m in 0..<n_cached do if cached_q[m] == cq { nv, hit = cached_n[m], true; break }
+				if !hit {
+					nv = noise3(linalg.quaternion_mul_vector3(conj(cq), p), 160, 6, noise_seed)
+					cached_q[n_cached], cached_n[n_cached] = cq, nv
+					n_cached += 1
+				}
+				cont := conts[c]
+				thick := thicks[c]
+				amp: f32 = 350 if cont else 260 if thick > 12 else 150
+				o.h += share[j]*(hs[c] - sea + amp*nv)
+				o.age += share[j]*(rt - borns[c])
+				o.thick += share[j]*thick
 				if share[j] > share[most] do most = j
 			}
-			o.row, o.cont, o.plate = u8(setting_row(int(cells[most]))), r.crust[cells[most]].cont, r.crust[cells[most]].plate
+			mc := int(cells[most])
+			o.row, o.cont, o.plate = u8(setting_row(mc)), conts[mc], plates[mc]
+			i += 1
 		}
 	})
 	for v in r.volcanoes do if !v.gone && v.built > 0 && km(v.at, r.window) < WINDOW {
@@ -116,9 +260,11 @@ known_read :: proc() {
 
 // The four cells of the regional history round a point of the known world, km east and south of
 // its middle, and their shares.
-square :: proc(e, s: f32) -> (cells: [4]i32, share: [4]f32) {
+square :: #force_inline proc(e, s: f32) -> (cells: [4]i32, share: [4]f32) {
 	u, v := (e + REGION_SIDE/2)/REGION_KM - 0.5, (s + REGION_SIDE/2)/REGION_KM - 0.5
-	i, j := clamp(int(math.floor(u)), 0, REGION_N - 2), clamp(int(math.floor(v)), 0, REGION_N - 2)
+	iu, _ := fast_floor(u)
+	iv, _ := fast_floor(v)
+	i, j := clamp(int(iu), 0, REGION_N - 2), clamp(int(iv), 0, REGION_N - 2)
 	fx, fy := clamp(u - f32(i), 0, 1), clamp(v - f32(j), 0, 1)
 	c := i32(j*REGION_N + i)
 	return {c, c + 1, c + REGION_N, c + REGION_N + 1}, {(1 - fx)*(1 - fy), fx*(1 - fy), (1 - fx)*fy, fx*fy}
@@ -138,57 +284,116 @@ known_finish :: proc() {
 	k := &known
 	N :: KNOWN_N
 	k.mass, k.inland = make([]i32, N*N), make([]f32, N*N)
-	stack := make([dynamic]int, context.temp_allocator)
-	for start in 0..<N*N do if k.samples[start].h > 0 && k.mass[start] == 0 {
+	samples := k.samples
+	mass := k.mass
+	stack := make([dynamic][2]i16, 0, 4096, context.temp_allocator)
+	for sy in 0..<N do for sx in 0..<N {
+		start := sy*N + sx
+		if samples[start].h <= 0 || mass[start] != 0 do continue
 		append(&k.masses, Known_Mass{top = start})
 		id := i32(len(k.masses))
 		m := &k.masses[id - 1]
-		k.mass[start] = id
-		append(&stack, start)
+		top_h := samples[start].h
+		mass[start] = id
+		append(&stack, [2]i16{i16(sx), i16(sy)})
 		for len(stack) > 0 {
-			c := pop(&stack)
+			pt := pop(&stack)
+			x, y := int(pt.x), int(pt.y)
+			c := y*N + x
 			m.area += KNOWN_STEP*KNOWN_STEP
-			if k.samples[c].h > k.samples[m.top].h do m.top = c
-			x, y := c%N, c/N
+			if ch := samples[c].h; ch > top_h { m.top = c; top_h = ch }
 			if x == 0 || y == 0 || x == N - 1 || y == N - 1 do m.large = true
-			for d in ([4][2]int{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}) {
-				nx, ny := x + d.x, y + d.y
-				if nx < 0 || ny < 0 || nx >= N || ny >= N do continue
-				if n := ny*N + nx; k.samples[n].h > 0 && k.mass[n] == 0 { k.mass[n] = id; append(&stack, n) }
+			if x + 1 < N {
+				n := c + 1
+				if samples[n].h > 0 && mass[n] == 0 { mass[n] = id; append(&stack, [2]i16{i16(x + 1), i16(y)}) }
+			}
+			if x > 0 {
+				n := c - 1
+				if samples[n].h > 0 && mass[n] == 0 { mass[n] = id; append(&stack, [2]i16{i16(x - 1), i16(y)}) }
+			}
+			if y + 1 < N {
+				n := c + N
+				if samples[n].h > 0 && mass[n] == 0 { mass[n] = id; append(&stack, [2]i16{i16(x), i16(y + 1)}) }
+			}
+			if y > 0 {
+				n := c - N
+				if samples[n].h > 0 && mass[n] == 0 { mass[n] = id; append(&stack, [2]i16{i16(x), i16(y - 1)}) }
 			}
 		}
 		m.large ||= m.area > LARGE
 	}
 	// km to the coast of large land, by two sweeps of the grid, then signed: over 0 on that land.
-	on := proc(k: ^Known, c: int) -> bool { return k.mass[c] > 0 && k.masses[k.mass[c] - 1].large }
-	for c in 0..<N*N {
-		k.inland[c] = 1e4
-		x, y := c%N, c/N
-		for d in ([4][2]int{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}) do if nx, ny := x + d.x, y + d.y; nx >= 0 && ny >= 0 && nx < N && ny < N && on(k, ny*N + nx) != on(k, c) do k.inland[c] = 0.5*KNOWN_STEP
-	}
-	steps := [4][3]f32{{-1, 0, 1}, {0, -1, 1}, {-1, -1, math.SQRT_TWO}, {1, -1, math.SQRT_TWO}}
-	for pass in 0..<2 {
-		for i in 0..<N*N {
-			c := i if pass == 0 else N*N - 1 - i
-			x, y := c%N, c/N
-			for s in steps {
-				dx, dy := int(s.x) if pass == 0 else -int(s.x), int(s.y) if pass == 0 else -int(s.y)
-				if nx, ny := x + dx, y + dy; nx >= 0 && ny >= 0 && nx < N do if ny < N do k.inland[c] = min(k.inland[c], k.inland[ny*N + nx] + s.z*KNOWN_STEP)
+	is_large := make([]bool, N*N, context.temp_allocator)
+	#no_bounds_check {
+	il := raw_data(is_large)
+	inland := raw_data(k.inland)
+	mass_p := raw_data(mass)
+	for c in 0..<N*N do if m := mass_p[c]; m > 0 do il[c] = k.masses[m - 1].large
+	half_step := f32(0.5*KNOWN_STEP)
+	for y in 0..<N {
+		row := y*N
+		for x in 0..<N {
+			c := row + x
+			mine := il[c]
+			if (x + 1 < N && il[c + 1] != mine) ||
+			   (x > 0     && il[c - 1] != mine) ||
+			   (y + 1 < N && il[c + N] != mine) ||
+			   (y > 0     && il[c - N] != mine) {
+				inland[c] = half_step
+			} else {
+				inland[c] = 1e4
 			}
 		}
 	}
-	for c in 0..<N*N do if !on(k, c) do k.inland[c] = -k.inland[c]
+	ortho := f32(KNOWN_STEP)
+	diag := f32(math.SQRT_TWO)*KNOWN_STEP
+	// Forward sweep: (-1, 0), (0, -1), (-1, -1), (1, -1)
+	for y in 0..<N {
+		row := y*N
+		for x in 0..<N {
+			c := row + x
+			v := inland[c]
+			if x > 0 do v = min(v, inland[c - 1] + ortho)
+			if y > 0 {
+				up := c - N
+				v = min(v, inland[up] + ortho)
+				if x > 0 do v = min(v, inland[up - 1] + diag)
+				if x + 1 < N do v = min(v, inland[up + 1] + diag)
+			}
+			inland[c] = v
+		}
+	}
+	// Backward sweep: (1, 0), (0, 1), (1, 1), (-1, 1)
+	for y := N - 1; y >= 0; y -= 1 {
+		row := y*N
+		for x := N - 1; x >= 0; x -= 1 {
+			c := row + x
+			v := inland[c]
+			if x + 1 < N do v = min(v, inland[c + 1] + ortho)
+			if y + 1 < N {
+				dn := c + N
+				v = min(v, inland[dn] + ortho)
+				if x + 1 < N do v = min(v, inland[dn + 1] + diag)
+				if x > 0 do v = min(v, inland[dn - 1] + diag)
+			}
+			inland[c] = v
+		}
+	}
+	for c in 0..<N*N do if !il[c] do inland[c] = -inland[c]
+	}
 	// Each volcano filed in every square its foot reaches.
 	for v, i in k.vents {
 		lo, hi := vent_square(v.at - foot(v)), vent_square(v.at + foot(v))
 		for y in max(lo.y, 0)..=min(hi.y, VENT_N - 1) do for x in max(lo.x, 0)..=min(hi.x, VENT_N - 1) do append(&k.feet[y*VENT_N + x], i32(i))
 	}
 	// Each hotspot's volcanoes, youngest first from the hotspot itself, joined where they lie close
-	// enough to be one track.
-	for spot in i16(0)..<i16(64) {
-		chain := make([dynamic]Known_Vent, context.temp_allocator)
-		for h in k.hotspots do if h.spot == spot do append(&chain, Known_Vent{at = h.at, born = -1})
-		for v in k.vents do if !v.arc && v.spot == spot do append(&chain, v)
+	// enough to be one track. Bucketed once by spot id instead of scanning 64 times.
+	chains_by_spot: [64][dynamic]Known_Vent
+	for &ch in chains_by_spot do ch = make([dynamic]Known_Vent, context.temp_allocator)
+	for h in k.hotspots do if h.spot >= 0 && h.spot < 64 do append(&chains_by_spot[h.spot], Known_Vent{at = h.at, born = -1})
+	for v in k.vents do if !v.arc && v.spot >= 0 && v.spot < 64 do append(&chains_by_spot[v.spot], v)
+	for spot in 0..<64 {
+		chain := chains_by_spot[spot]
 		for i in 1..<len(chain) do for j := i; j > 0 && chain[j].born < chain[j - 1].born; j -= 1 do chain[j], chain[j - 1] = chain[j - 1], chain[j]
 		for i in 1..<len(chain) do if linalg.length(chain[i].at - chain[i - 1].at) < 150 do append(&k.chains, [2][2]f32{chain[i - 1].at, chain[i].at})
 	}
@@ -196,6 +401,40 @@ known_finish :: proc() {
 		lo, hi := vent_square(linalg.min(c[0], c[1])) - 2, vent_square(linalg.max(c[0], c[1])) + 2
 		for y in max(lo.y, 0)..=min(hi.y, VENT_N - 1) do for x in max(lo.x, 0)..=min(hi.x, VENT_N - 1) do append(&k.tracks[y*VENT_N + x], i32(i))
 	}
+}
+
+// Fast depth-only bilinear read of `known.samples[c].h` at km point `at`, bit-identical to max(-known_at(at).h, 0).
+known_depth_at :: #force_inline proc(at: [2]f32) -> f32 {
+	u, v := (at.x + WINDOW/2)/KNOWN_STEP - 0.5, (at.y + WINDOW/2)/KNOWN_STEP - 0.5
+	if !(u >= 0 && v >= 0 && u <= KNOWN_N - 1 && v <= KNOWN_N - 1) do return 5000
+	i, j := min(int(u), KNOWN_N - 2), min(int(v), KNOWN_N - 2)
+	fx, fy := u - f32(i), v - f32(j)
+	row0 := j*KNOWN_N + i
+	row1 := row0 + KNOWN_N
+	samples := known.samples
+	h: f32
+	h += ((1 - fx)*(1 - fy))*samples[row0].h
+	h += (fx*(1 - fy))*samples[row0 + 1].h
+	h += ((1 - fx)*fy)*samples[row1].h
+	h += (fx*fy)*samples[row1 + 1].h
+	return max(-h, 0)
+}
+
+// Fast inland-only bilinear read of `known.inland` at km point `at`, bit-identical to known_at(at).inland.
+known_inland_at :: #force_inline proc(at: [2]f32) -> f32 {
+	u, v := (at.x + WINDOW/2)/KNOWN_STEP - 0.5, (at.y + WINDOW/2)/KNOWN_STEP - 0.5
+	if !(u >= 0 && v >= 0 && u <= KNOWN_N - 1 && v <= KNOWN_N - 1) do return -1e4
+	i, j := min(int(u), KNOWN_N - 2), min(int(v), KNOWN_N - 2)
+	fx, fy := u - f32(i), v - f32(j)
+	row0 := j*KNOWN_N + i
+	row1 := row0 + KNOWN_N
+	inlands := known.inland
+	inland: f32
+	inland += ((1 - fx)*(1 - fy))*inlands[row0]
+	inland += (fx*(1 - fy))*inlands[row0 + 1]
+	inland += ((1 - fx)*fy)*inlands[row1]
+	inland += (fx*fy)*inlands[row1 + 1]
+	return inland
 }
 
 // The known world's samples at a point, km east and south of its middle, blended between the four
@@ -206,9 +445,9 @@ known_at :: proc(at: [2]f32) -> (o: Known_Sample, inland: f32) {
 	i, j := min(int(u), KNOWN_N - 2), min(int(v), KNOWN_N - 2)
 	fx, fy := u - f32(i), v - f32(j)
 	share := [4]f32{(1 - fx)*(1 - fy), fx*(1 - fy), (1 - fx)*fy, fx*fy}
-	at := [4]int{j*KNOWN_N + i, j*KNOWN_N + i + 1, (j + 1)*KNOWN_N + i, (j + 1)*KNOWN_N + i + 1}
+	at_idx := [4]int{j*KNOWN_N + i, j*KNOWN_N + i + 1, (j + 1)*KNOWN_N + i, (j + 1)*KNOWN_N + i + 1}
 	over, slab: [3]f32   // front, setback and weight, where the plate is over a slab; slab and weight before a trench
-	for c, q in at {
+	for c, q in at_idx {
 		s := known.samples[c]
 		o.h += share[q]*s.h
 		o.age += share[q]*s.age
@@ -221,7 +460,7 @@ known_at :: proc(at: [2]f32) -> (o: Known_Sample, inland: f32) {
 	o.front, o.setback = 1e4, 200
 	if over.z > 0.5 do o.front, o.setback = over.x/over.z, over.y/over.z
 	o.slab = slab.x/slab.z if slab.z > 0.5 else 1e4
-	near := known.samples[at[int(fx > 0.5) + 2*int(fy > 0.5)]]
+	near := known.samples[at_idx[int(fx > 0.5) + 2*int(fy > 0.5)]]
 	o.row, o.cont, o.plate = near.row, near.cont, near.plate
 	return
 }
@@ -274,7 +513,8 @@ KNOWN_MAGIC :: 0x4b4e5730   // "0WNK"
 known_save :: proc(path: string) {
 	k := &known
 	h := Known_Header{KNOWN_MAGIC, k.seed, i32(len(k.samples)), i32(len(k.vents)), i32(len(k.hotspots)), i32(len(k.past)), k.centre, k.east, k.north}
-	out := make([dynamic]u8, context.temp_allocator)
+	total_bytes := size_of(Known_Header) + len(k.samples)*size_of(Known_Sample) + len(k.vents)*size_of(Known_Vent) + len(k.hotspots)*size_of(Known_Hotspot) + len(k.past)*size_of([PAST]f32)
+	out := make([dynamic]u8, 0, total_bytes, context.temp_allocator)
 	append(&out, ..mem.ptr_to_bytes(&h))
 	append(&out, ..mem.slice_to_bytes(k.samples))
 	append(&out, ..mem.slice_to_bytes(k.vents[:]))
@@ -324,18 +564,22 @@ known_make :: proc() {
 		known_save(known_path())   // made again: the history frees the temporary memory as it runs
 	}
 	known_finish()
+	free_all(context.temp_allocator)
 }
 
 // Let the histories' grids go once the known world is read from them.
 globe_free :: proc() {
 	for g in ([2]^Globe{&planet, &regional}) {
-		delete(g.centre); delete(g.area); delete(g.nbr); delete(g.block); delete(g.near); delete(g.masks)
+		delete(g.centre); delete(g.cx); delete(g.cy); delete(g.cz); delete(g.cell_xyza); delete(g.area); delete(g.nbr); delete(g.block); delete(g.near); delete(g.block_cx); delete(g.block_cy); delete(g.block_cz); delete(g.masks); delete(g.block_reach); delete(g.window_cells)
+		delete(g.plate); delete(g.cont); delete(g.thick); delete(g.born); delete(g.q)
+		delete(g.q_id); delete(g.next_q_id); delete(g.q_table); delete(g.q_owner)
+		delete(g.next_plate); delete(g.next_cont); delete(g.next_thick); delete(g.next_born); delete(g.next_q)
+		delete(g.lift); delete(g.next_lift); delete(g.went); delete(g.next_went)
 		delete(g.crust); delete(g.next); delete(g.h); delete(g.sank); delete(g.src); delete(g.before); delete(g.setback)
-		delete(g.bound); delete(g.collide); delete(g.fresh); delete(g.worn); delete(g.flow); delete(g.incoming); delete(g.rose)
-		for f in Globe_Field { delete(g.dist[f]); delete(g.from[f]) }
+		delete(g.bound); delete(g.collide); delete(g.fresh); delete(g.worn); delete(g.flow); delete(g.incoming); delete(g.rose); delete(g.active_stamp); delete(g.slab_blk); delete(g.spot_blk); delete(g.sea_bits)
+		for f in Globe_Field do delete(g.df[f])
 		delete(g.volcanoes); delete(g.hotspots); delete(g.events)
 		g^ = {}
 	}
-	for &f in spread_buckets do for &b in f { delete(b); b = nil }
 	globe = &planet
 }

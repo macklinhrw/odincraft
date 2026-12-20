@@ -88,38 +88,61 @@ Fauna :: struct {
 creatures_make :: proc() {
 	started := time.now()
 	g, n := land.grid, land.n
-	fauna.barrier, fauna.over = make([]f32, n*n), make([]i32, n*n)
+	fauna.barrier = make([]f32, len(g.order) + 1)
+	over := make([]i32, len(g.order) + 1)
+	defer delete(over)
 	tall, foot := make([]f32, n*n, context.temp_allocator), make([]i32, n*n, context.temp_allocator)
 	for f, i in region.features do if c := land_cell(f.at.x, f.at.y); f.kind == .Fall && f.measured[0].value > tall[c] do tall[c], foot[c] = f.measured[0].value, i32(i)
 	for ci in g.order {   // from the shore up, so the cell below is done first
 		c, r := int(ci), int(g.next[ci])
-		fauna.over[c] = -1
-		if r == SINK do fauna.barrier[c] = 1e4   // a crater floor: no stream joins it to the sea
+		li := land_idx(c)
+		over[li] = -1
+		if r == SINK do fauna.barrier[li] = 1e4   // a crater floor: no stream joins it to the sea
 		if r < 0 do continue
-		fauna.barrier[c], fauna.over[c] = fauna.barrier[r], fauna.over[r]
-		if tall[r] > fauna.barrier[c] do fauna.barrier[c], fauna.over[c] = tall[r], foot[r]
+		ri := land_idx(r)
+		fauna.barrier[li], over[li] = fauna.barrier[ri], over[ri]
+		if tall[r] > fauna.barrier[li] do fauna.barrier[li], over[li] = tall[r], foot[r]
 	}
-	lives :: proc(k: int, x, z: f64) -> bool {   // whether a fish of row k lives in the stream or lake at a point
-		row, c := CREATURES[k], land_cell(x, z)
+	reached: [len(CREATURES)]bool
+	for row, k in CREATURES do reached[k] = came(row.name).reached
+	lives :: proc(over: []i32, k: int, x, z: f64, c: int, reached: bool) -> bool #no_bounds_check {   // whether a fish of row k lives in the stream or lake at a point
+		if !reached do return false
+		row := CREATURES[k]
+		li := land_idx(c)
+		if !(fauna.barrier[li] <= row.climb || over[li] >= 0 && fauna.barrier[li] < 1e4 && hash01(over[li], i32(k), seed + 801) < row.reached) do return false
+		if len(row.host) == 0 do return true
 		p := Point{x = x, z = z, cell = LAND_CELL}
-		return came(row.name).reached && host(row.host, &p) > 0 && (fauna.barrier[c] <= row.climb || fauna.over[c] >= 0 && fauna.barrier[c] < 1e4 && hash01(fauna.over[c], i32(k), seed + 801) < row.reached)
+		return host(row.host, &p) > 0
 	}
 	fauna.fish = make([]u8, len(rivers.segments))
 	metres: [len(CREATURES)]f32
-	for s, id in rivers.segments do for row, k in CREATURES do if row.home == .Water {
-		mid := (s.a + s.b)/2
-		if land.lake[land_cell(f64(mid.x), f64(mid.y))] == 0 && lives(k, f64(mid.x), f64(mid.y)) do fauna.fish[id], metres[k] = fauna.fish[id] | 1 << uint(k), metres[k] + linalg.length(s.b - s.a)
+	#no_bounds_check for s, id in rivers.segments {
+		mid := (s.a + s.b)*0.5
+		mx, mz := f64(mid.x), f64(mid.y)
+		c := land_cell(mx, mz)
+		if land.lake[c] != 0 do continue
+		bits: u8
+		seg_len: f32 = -1
+		for row, k in CREATURES do if row.home == .Water && lives(over, k, mx, mz, c, reached[k]) {
+			if seg_len < 0 do seg_len = linalg.length(s.b - s.a)
+			bits |= 1 << uint(k)
+			metres[k] += seg_len
+		}
+		fauna.fish[id] = bits
 	}
 	ponds: int
 	for f, i in region.features {
 		ponds += int(f.kind == .Pond)
-		if f.kind == .Lake do for row, k in CREATURES do if row.lakes && lives(k, f.at.x, f.at.y) do fauna.lakes[i] |= 1 << uint(k)
+		if f.kind == .Lake {
+			c := land_cell(f.at.x, f.at.y)
+			for row, k in CREATURES do if row.lakes && lives(over, k, f.at.x, f.at.y, c, reached[k]) do fauna.lakes[i] |= 1 << uint(k)
+		}
 	}
 
 	fmt.printf("creatures in %.0f ms on the %s island:", time.duration_milliseconds(time.since(started)), region.kind)
 	for row, k in CREATURES {
 		first := len(fauna.haunts)
-		if !came(row.name).reached {
+		if !reached[k] {
 			fmt.printf("\n  no %s: it did not reach the island: %s", row.name, arrival_words(row.name))
 			continue
 		}
@@ -158,15 +181,17 @@ creatures_make :: proc() {
 	}
 	best := -1   // the pool under the tallest fall that has fish in it
 	for f, i in region.features do if f.kind == .Fall && f.level - f.measured[0].value > SEA_SURFACE + 0.5 && (best < 0 || f.measured[0].value > region.features[best].measured[0].value) {
-		for row, k in CREATURES do if row.home == .Water && lives(k, f.at.x, f.at.y) {
+		c := land_cell(f.at.x, f.at.y)
+		for row, k in CREATURES do if row.home == .Water && lives(over, k, f.at.x, f.at.y, c, reached[k]) {
 			best = i
 			break
 		}
 	}
 	if best >= 0 {
 		f := region.features[best]
+		c := land_cell(f.at.x, f.at.y)
 		fmt.printf("\n  the best pool: under the %.0f m fall at %.0f, %.0f, %.1f m deep, with", f.measured[0].value, f.at.x + f64(region.origin.x), f.at.y + f64(region.origin.y), f.measured[2].value)
-		for row, k in CREATURES do if row.home == .Water && lives(k, f.at.x, f.at.y) do fmt.printf(" %s", row.name)
+		for row, k in CREATURES do if row.home == .Water && lives(over, k, f.at.x, f.at.y, c, reached[k]) do fmt.printf(" %s", row.name)
 	}
 	if ponds > 0 do fmt.printf("\n  no fish in the %d pond%s: no stream joins %s to the sea", ponds, "" if ponds == 1 else "s", "it" if ponds == 1 else "them")
 	fmt.printfln("\n  no gulls, no shearwaters and no fish in the rock pools: see interesting-world/notes/real-creatures.md")
@@ -213,13 +238,52 @@ water_at :: proc(wt: ^Water, x, z: f64) -> (floor, depth: f32, ok: bool) {
 	return wt.floor[i], wt.depth[i], wt.floor[i] < WALL/2
 }
 
+Creature_Pose_Cache :: struct {
+	valid:        bool,
+	eye:          [3]f64,
+	clock:        f64,
+	hour, day:    f32,
+	water_ver:    int,
+	formed_count: int,
+	boxes:        [dynamic]Box,
+}
+creature_pose_cache: Creature_Pose_Cache
+
 // The boxes of every animal near enough to see, posed for the clock, from the eye: those of each
 // formed island whose region lies within a bird's reach.
 creatures_pose :: proc(eye: [3]f64, clock: f64, dt, hour, day: f32, wt: ^Water) -> []Box {
+	fc := 0
+	for &f in formed do if is_formed(&f) do fc += 1
+	if creature_pose_cache.valid &&
+	   creature_pose_cache.eye == eye &&
+	   creature_pose_cache.clock == clock &&
+	   creature_pose_cache.hour == hour &&
+	   creature_pose_cache.day == day &&
+	   creature_pose_cache.water_ver == wt.ver &&
+	   creature_pose_cache.formed_count == fc {
+		out := make([]Box, len(creature_pose_cache.boxes), context.temp_allocator)
+		copy(out, creature_pose_cache.boxes[:])
+		return out
+	}
 	out := make([dynamic]Box, 0, 512, context.temp_allocator)
+	any_fled := false
 	for &f in formed do if is_formed(&f) && off_island(&f, eye.x, eye.z) < BIRD_FAR {
 		bound(&f)
 		island_pose(&out, eye, clock, dt, hour, day, wt)
+		if len(fauna.fled) > 0 do any_fled = true
+	}
+	if !any_fled {
+		clear(&creature_pose_cache.boxes)
+		append(&creature_pose_cache.boxes, ..out[:])
+		creature_pose_cache.valid = true
+		creature_pose_cache.eye = eye
+		creature_pose_cache.clock = clock
+		creature_pose_cache.hour = hour
+		creature_pose_cache.day = day
+		creature_pose_cache.water_ver = wt.ver
+		creature_pose_cache.formed_count = fc
+	} else {
+		creature_pose_cache.valid = false
 	}
 	return out[:]
 }
@@ -234,7 +298,8 @@ island_pose :: proc(out: ^[dynamic]Box, eye: [3]f64, clock: f64, dt, hour, day: 
 	wind := math.to_radians(f32(region.shape.swell))
 	for h, i in fauna.haunts {
 		row := CREATURES[h.row]
-		if math.hypot(h.at.x - e.x, h.at.y - e.z) > BIRD_FAR do continue
+		dx, dz := h.at.x - e.x, h.at.y - e.z
+		if dx*dx + dz*dz > BIRD_FAR*BIRD_FAR do continue
 		along := [2]f64{-h.out.y, h.out.x}
 		if row.home == .Stack {   // the nest: a heap of sticks with a rim
 			at := rel(h.at, h.nest, e)
@@ -279,28 +344,39 @@ island_pose :: proc(out: ^[dynamic]Box, eye: [3]f64, clock: f64, dt, hour, day: 
 	rim := region.size/2
 	bx, bz := int(e.x + rim)/BUCKET, int(e.z + rim)/BUCKET
 	if bx < 0 || bz < 0 || bx >= rivers.side || bz >= rivers.side do return
-	for id in rivers.buckets[bz*rivers.side + bx] do if bits := fauna.fish[id]; bits != 0 {
-		s := rivers.segments[id]
-		ab, ae := s.b - s.a, [2]f32{f32(e.x), f32(e.z)} - s.a
-		if linalg.length(ae - ab*clamp(linalg.dot(ae, ab)/linalg.dot(ab, ab), 0, 1)) > FISH_FAR do continue
-		flow, side := linalg.normalize0([2]f64{f64(ab.x), f64(ab.y)}), [2]f64{-f64(ab.y), f64(ab.x)}/max(f64(linalg.length(ab)), 1e-3)
-		for k in 0..<len(CREATURES) do if bits >> uint(k) & 1 != 0 {
-			row := CREATURES[k]
-			many := linalg.length(ab)*(s.half_a + s.half_b)*row.number[0]*(3 if s.pool > 0 else 1)
-			for j in 0..<int(many + hash01(i32(id), i32(k), seed + 804)) {
-				r := draws(i32(id), i32(j) + 1000*i32(k))
-				u := r[0]*r[0] if s.pool > 0 else r[0]   // crowded into a fall's pool, at the segment's head
-				at := [2]f64{f64(s.a.x + ab.x*u), f64(s.a.y + ab.y*u)} + side*f64((r[1] - 0.5)*1.4*math.lerp(s.half_a, s.half_b, u))
-				fish(out, k, u64(id) << 24 | u64(j) << 4 | u64(k), at, flow, e, o, clock, dt, day, wt)
+	bidx := bz*rivers.side + bx
+	if len(rivers.fast_off) > bidx + 1 {
+		for ei in rivers.fast_off[bidx]..<rivers.fast_off[bidx + 1] {
+			id := rivers.fast_ids[ei]
+			bits := fauna.fish[id]
+			if bits == 0 do continue
+			s := rivers.segments[id]
+			ex, ez := f32(e.x), f32(e.z)
+			if ex < min(s.a.x, s.b.x) - FISH_FAR || ex > max(s.a.x, s.b.x) + FISH_FAR || ez < min(s.a.y, s.b.y) - FISH_FAR || ez > max(s.a.y, s.b.y) + FISH_FAR do continue
+			ab, ae := s.b - s.a, [2]f32{ex, ez} - s.a
+			dv := ae - ab*clamp(linalg.dot(ae, ab)/linalg.dot(ab, ab), 0, 1)
+			if dv.x*dv.x + dv.y*dv.y > FISH_FAR*FISH_FAR do continue
+			flow, side := linalg.normalize0([2]f64{f64(ab.x), f64(ab.y)}), [2]f64{-f64(ab.y), f64(ab.x)}/max(f64(linalg.length(ab)), 1e-3)
+			for k in 0..<len(CREATURES) do if bits >> uint(k) & 1 != 0 {
+				row := CREATURES[k]
+				many := linalg.length(ab)*(s.half_a + s.half_b)*row.number[0]*(3 if s.pool > 0 else 1)
+				for j in 0..<int(many + hash01(i32(id), i32(k), seed + 804)) {
+					r := draws(i32(id), i32(j) + 1000*i32(k))
+					u := r[0]*r[0] if s.pool > 0 else r[0]   // crowded into a fall's pool, at the segment's head
+					at := [2]f64{f64(s.a.x + ab.x*u), f64(s.a.y + ab.y*u)} + side*f64((r[1] - 0.5)*1.4*math.lerp(s.half_a, s.half_b, u))
+					fish(out, k, u64(id) << 24 | u64(j) << 4 | u64(k), at, flow, e, o, clock, dt, day, wt)
+				}
 			}
 		}
 	}
-	c0, n := land_cell(e.x, e.z), land.n
-	for dy in -3..=3 do for dx in -3..=3 do if c := c0 + dy*n + dx; c >= 0 && c < n*n && land.lake[c] > 0 && linalg.length(middle_of(land.grid, c) - e.xz) < FISH_FAR + 12 {
-		bits := fauna.lakes[int(land.lake[c]) - 1] or_else 0
-		for k in 0..<len(CREATURES) do if bits >> uint(k) & 1 != 0 do for j in 0..<int(LAND_CELL*LAND_CELL*CREATURES[k].number[0]) {
-			r := draws(i32(c), i32(j) + 1000*i32(k))
-			fish(out, k, u64(c) << 24 | u64(j) << 4 | u64(k) | 1 << 63, middle_of(land.grid, c) + {f64(r[0] - 0.5), f64(r[1] - 0.5)}*LAND_CELL, {}, e, o, clock, dt, day, wt)
+	if len(fauna.lakes) > 0 {
+		c0, n := land_cell(e.x, e.z), land.n
+		for dy in -3..=3 do for dx in -3..=3 do if c := c0 + dy*n + dx; c >= 0 && c < n*n && land.lake[c] > 0 && linalg.length(middle_of(land.grid, c) - e.xz) < FISH_FAR + 12 {
+			bits := fauna.lakes[int(land.lake[c]) - 1] or_else 0
+			for k in 0..<len(CREATURES) do if bits >> uint(k) & 1 != 0 do for j in 0..<int(LAND_CELL*LAND_CELL*CREATURES[k].number[0]) {
+				r := draws(i32(c), i32(j) + 1000*i32(k))
+				fish(out, k, u64(c) << 24 | u64(j) << 4 | u64(k) | 1 << 63, middle_of(land.grid, c) + {f64(r[0] - 0.5), f64(r[1] - 0.5)}*LAND_CELL, {}, e, o, clock, dt, day, wt)
+			}
 		}
 	}
 	spray(out, e, clock)
@@ -360,30 +436,47 @@ fish :: proc(out: ^[dynamic]Box, k: int, key: u64, at, flow: [2]f64, e: [3]f64, 
 // `sweep`, its tail turned, its size against full grown, and whether it stands.
 Pose :: struct { at: [3]f32, bearing, pitch, bank, flap, bend, sweep, tail, scale, wet: f32, stand: bool }
 body :: proc(out: ^[dynamic]Box, row: Creature, q: Pose) {
-	f, r, u := [3]f32{math.sin(q.bearing), 0, -math.cos(q.bearing)}, [3]f32{math.cos(q.bearing), 0, math.sin(q.bearing)}, [3]f32{0, 1, 0}
-	f, u = f*math.cos(q.pitch) + u*math.sin(q.pitch), u*math.cos(q.pitch) - f*math.sin(q.pitch)
-	r, u = r*math.cos(q.bank) - u*math.sin(q.bank), u*math.cos(q.bank) + r*math.sin(q.bank)
+	sb, cb := math.sin(q.bearing), math.cos(q.bearing)
+	f, r, u := [3]f32{sb, 0, -cb}, [3]f32{cb, 0, sb}, [3]f32{0, 1, 0}
+	if q.pitch != 0 {
+		sp, cp := math.sin(q.pitch), math.cos(q.pitch)
+		f, u = f*cp + u*sp, u*cp - f*sp
+	}
+	if q.bank != 0 {
+		sk, ck := math.sin(q.bank), math.cos(q.bank)
+		r, u = r*ck - u*sk, u*ck + r*sk
+	}
 	r, u, f = r*q.scale, u*q.scale, f*q.scale
 	R := matrix[3, 3]f32{r.x, u.x, f.x, r.y, u.y, f.y, r.z, u.z, f.z}
-	turn :: proc(c: [3]f32, m: matrix[3, 3]f32, pivot: [3]f32, axis: int, a: f32) -> ([3]f32, matrix[3, 3]f32) {
-		axes := [3][3]f32{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}
-		t := linalg.matrix3_rotate_f32(a, axes[axis])
+	rot_x :: #force_inline proc(a: f32) -> matrix[3, 3]f32 {
+		s, c := math.sin(a), math.cos(a)
+		return {1, 0, 0, 0, c, -s, 0, s, c}
+	}
+	rot_y :: #force_inline proc(a: f32) -> matrix[3, 3]f32 {
+		s, c := math.sin(a), math.cos(a)
+		return {c, 0, s, 0, 1, 0, -s, 0, c}
+	}
+	rot_z :: #force_inline proc(a: f32) -> matrix[3, 3]f32 {
+		s, c := math.sin(a), math.cos(a)
+		return {c, -s, 0, s, c, 0, 0, 0, 1}
+	}
+	turn :: #force_inline proc(c: [3]f32, m: matrix[3, 3]f32, pivot: [3]f32, t: matrix[3, 3]f32) -> ([3]f32, matrix[3, 3]f32) {
 		return pivot + t*(c - pivot), t*m
 	}
 	shoulder: f32
-	for p in row.parts do if p.hinge == .Wing do shoulder = p.at.x - p.half.x
+	for p in row.parts do if p.hinge == .Wing { shoulder = p.at.x - p.half.x; break }
 	for p in row.parts {
 		if p.hinge == .Leg && !q.stand || p.hinge == .Tip && q.stand do continue
 		for side in ([2]f32{1, -1}) {
 			if side < 0 && p.hinge < .Pair do break
 			c, m := p.at*{side, 1, 1}, linalg.MATRIX3F32_IDENTITY
 			#partial switch p.hinge {
-			case .Tail: c, m = turn(c, m, {0, 0, p.at.z + p.half.z}, 0, q.tail)
-			case .Fin:  c, m = turn(c, m, {0, 0, p.at.z + p.half.z}, 1, q.tail)
+			case .Tail: if q.tail != 0 do c, m = turn(c, m, {0, 0, p.at.z + p.half.z}, rot_x(q.tail))
+			case .Fin:  if q.tail != 0 do c, m = turn(c, m, {0, 0, p.at.z + p.half.z}, rot_y(q.tail))
 			case .Tip, .Wing:
-				if p.hinge == .Tip do c, m = turn(c, m, {side*(p.at.x - p.half.x), 0, 0}, 2, side*q.bend)
-				c, m = turn(c, m, {side*shoulder, 0, 0}, 1, side*q.sweep)
-				c, m = turn(c, m, {side*shoulder, 0, 0}, 2, side*q.flap)
+				if p.hinge == .Tip && q.bend != 0 do c, m = turn(c, m, {side*(p.at.x - p.half.x), 0, 0}, rot_z(side*q.bend))
+				if q.sweep != 0 do c, m = turn(c, m, {side*shoulder, 0, 0}, rot_y(side*q.sweep))
+				if q.flap != 0 do c, m = turn(c, m, {side*shoulder, 0, 0}, rot_z(side*q.flap))
 			}
 			a := R*m
 			append(out, Box{q.at + R*c, f32(p.upper), a*[3]f32{p.half.x, 0, 0}, f32(p.under), a*[3]f32{0, p.half.y, 0}, q.wet, a*[3]f32{0, 0, p.half.z}, 0})
@@ -401,10 +494,14 @@ creature_words :: proc(x, z: f64) {
 	near, by := -1, f32(30)
 	if r, ok := river_near(f32(x), f32(z)); ok && r.d - r.half < 20 {
 		rim := region.size/2
-		for id in rivers.buckets[int(z + rim)/BUCKET*rivers.side + int(x + rim)/BUCKET] {
-			s := rivers.segments[id]
-			ab, ap := s.b - s.a, [2]f32{f32(x), f32(z)} - s.a
-			if d := linalg.length(ap - ab*clamp(linalg.dot(ap, ab)/linalg.dot(ab, ab), 0, 1)); d < by do near, by = int(id), d
+		bidx := int(z + rim)/BUCKET*rivers.side + int(x + rim)/BUCKET
+		if len(rivers.fast_off) > bidx + 1 {
+			for ei in rivers.fast_off[bidx]..<rivers.fast_off[bidx + 1] {
+				id := rivers.fast_ids[ei]
+				s := rivers.segments[id]
+				ab, ap := s.b - s.a, [2]f32{f32(x), f32(z)} - s.a
+				if d := linalg.length(ap - ab*clamp(linalg.dot(ap, ab)/linalg.dot(ab, ab), 0, 1)); d < by do near, by = int(id), d
+			}
 		}
 	}
 	lake := int(land.lake[c]) - 1
@@ -412,13 +509,14 @@ creature_words :: proc(x, z: f64) {
 	bits, what := u8(0), "stream"
 	if near >= 0 do bits = fauna.fish[near]
 	else do bits, what = fauna.lakes[lake] or_else 0, "lake" if region.features[lake].kind == .Lake else "pond"
-	fmt.printf("in the %s here, the tallest fall between it and the sea is %.0f m (barrier)", what, fauna.barrier[c])
+	bar := fauna.barrier[land_idx(c)] if len(fauna.barrier) > 0 else 0
+	fmt.printf("in the %s here, the tallest fall between it and the sea is %.0f m (barrier)", what, bar)
 	for row, k in CREATURES do if row.home == .Water {
 		if !came(row.name).reached do fmt.printf("; no %s: it did not reach the island", row.name)
 		else if bits >> uint(k) & 1 != 0 do fmt.printf("; %s live in it%s: %s", row.name, fmt.tprintf(" from day %.0f to %.0f", row.season[0], row.season[1]) if row.season[0] > 0 else "", row.why)
 		else if what == "pond" do fmt.printf("; no %s: no stream joins the pond to the sea", row.name)
 		else if what == "lake" && !row.lakes do fmt.printf("; no %s: it lives in running water", row.name)
-		else if fauna.barrier[c] > row.climb do fmt.printf("; no %s: it gets past no fall over %.1f m%s", row.name, row.climb, ", and did not get up this stream first" if row.reached > 0 else "")
+		else if bar > row.climb do fmt.printf("; no %s: it gets past no fall over %.1f m%s", row.name, row.climb, ", and did not get up this stream first" if row.reached > 0 else "")
 		else do fmt.printf("; no %s: the stream runs %.3f m³/s, under what it needs", row.name, stream_flow(c))
 	}
 	fmt.println(".")

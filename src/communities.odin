@@ -1,6 +1,7 @@
 package main
 
 import "core:fmt"
+import "core:math"
 import "core:time"
 
 // Soil and the plant communities, as ordered catalogues over the land's fields: the first row whose
@@ -35,13 +36,52 @@ SOILS := [?]Soil{
 	{"brown forest soil", "fallen leaves rot into loam over the weathered rock", .Loam, .Dirt, .Dirt, 0, {}, {0.42, 0.34, 0.26}},
 }
 
-soil_at :: proc(p: ^Point) -> (row: int, depth: f32) {
-	for r, i in SOILS do if host(r.host, p) > 0 {
-		if p.former > 0.25 do return i, 2
-		if r.top == .Peat do return i, FIELDS[.Peat_Depth].at(p)
-		return i, FIELDS[.Soil_Depth].at(p)
+Soil_Hints :: struct {
+	any_peat:         bool,
+	any_salt:         bool,
+	any_alluv:        bool,
+	maybe_above25:    bool,
+	maybe_shore_sand: bool,
+	maybe_red_soil:   bool,
+}
+
+soil_row_hints :: #force_inline proc(p: ^Point, sh: Soil_Hints) -> int {
+	if p.former > 0.25 do return 0
+	if sh.any_peat || sh.any_salt || sh.any_alluv {
+		h := land.hydro[point_cell(p)]
+		if sh.any_peat && h.peat > 0.4 do return 1
+		if sh.any_salt && h.salt > 0.12 && point_slope(p) <= 0.05 do return 2
+		if sh.any_alluv && h.deposit > 0.035 && h.flood > 0 do return 3
 	}
-	return len(SOILS) - 1, FIELDS[.Soil_Depth].at(p)
+	slope := point_slope(p)
+	if sh.maybe_above25 && slope <= 0.15 && grid_le(land.above, p, 2.5) do return 4
+	if sh.maybe_shore_sand && grid_le(land.inland, p, 120) && grid_le(land.above, p, 10) do return 5
+	if slope > 0.65 do return 6
+	if region.story.drape do return 7
+	if sh.maybe_red_soil && grid_gt(land.hump, p, 3) && grid_le(land.wet, p, 0.3) && point_warmth(p) > 180 do return 8
+	return 9
+}
+
+soil_row :: proc(p: ^Point) -> int {
+	if p.former > 0.25 do return 0
+	h := land.hydro[point_cell(p)]
+	if h.peat > 0.4 do return 1
+	if h.salt > 0.12 && point_slope(p) <= 0.05 do return 2
+	if h.deposit > 0.035 && h.flood > 0 do return 3
+	slope := point_slope(p)
+	if slope <= 0.15 && grid_le(land.above, p, 2.5) do return 4
+	if grid_le(land.inland, p, 120) && grid_le(land.above, p, 10) do return 5
+	if slope > 0.65 do return 6
+	if region.story.drape do return 7
+	if grid_gt(land.hump, p, 3) && grid_le(land.wet, p, 0.3) && point_warmth(p) > 180 do return 8
+	return 9
+}
+
+soil_at :: proc(p: ^Point) -> (row: int, depth: f32) {
+	row = soil_row(p)
+	if row == 0 do return 0, 2
+	if row == 1 do return 1, land.hydro[point_cell(p)].peat
+	return row, grid_at(land.soil, p)
 }
 
 // A species: its bark and leaf blocks, the envelope its crown fills, its height to the crown's
@@ -199,7 +239,7 @@ island_mix :: proc(shares: Shares, missing: bit_set[Tree_Kind]) -> Mix {
 	return mix_of(left)
 }
 
-wood_at :: proc(k: Community_Kind, c: int) -> Mix {
+wood_at :: #force_inline proc(k: Community_Kind, c: int) -> Mix {
 	if f := land.flora[c]; f != 0 do return land.mix[f]
 	return local_mix[k]
 }
@@ -207,6 +247,38 @@ wood_at :: proc(k: Community_Kind, c: int) -> Mix {
 flora_at :: proc(p: ^Point, k: Community_Kind, draw: f32) -> u8 {
 	for f, i in FLORAS do if k in f.within && host(f.host, p) > draw do return u8(i)
 	return 0
+}
+
+// Fast community kind lookup when only the kind (not the dithered cell index) is needed:
+// if every land cell within the ±24 m noise reach has the same community, skip both 2-octave fbm calls.
+community_kind_cached :: proc(x, z, cell: f64, nc: ^[2][2]Noise_Cache = nil) -> Community_Kind {
+	n := land.n
+	half := region.size/2
+	ix0 := clamp(int((x - 24 + half)/LAND_CELL), 0, n - 1)
+	ix1 := clamp(int((x + 24 + half)/LAND_CELL), 0, n - 1)
+	iz0 := clamp(int((z - 24 + half)/LAND_CELL), 0, n - 1)
+	iz1 := clamp(int((z + 24 + half)/LAND_CELL), 0, n - 1)
+	k0 := land.community[iz0*n + ix0]
+	if k0 != 255 {
+		same := true
+		outer: for iz in iz0..=iz1 {
+			row := iz*n
+			for ix in ix0..=ix1 do if land.community[row + ix] != k0 {
+				same = false
+				break outer
+			}
+		}
+		if same do return Community_Kind(k0)
+	}
+	nx := fbm2_cached(&nc[0], x, z, 40, cell, seed + 600) if nc != nil else fbm(x, z, 40, cell, 2, seed + 600)
+	nz := fbm2_cached(&nc[1], x, z, 40, cell, seed + 601) if nc != nil else fbm(x, z, 40, cell, 2, seed + 601)
+	c := land_cell(x + 24*f64(nx), z + 24*f64(nz))
+	if land.community[c] == 255 do c = land_cell(x, z)
+	return Community_Kind(land.community[c]) if land.community[c] != 255 else .Coast
+}
+
+community_kind_at :: proc(x, z, cell: f64) -> Community_Kind {
+	return community_kind_cached(x, z, cell, nil)
 }
 
 // The community at a point: the race's winner on the land's grid, read a little way off by
@@ -221,32 +293,133 @@ community_at :: proc(x, z, cell: f64) -> (Community_Kind, int) {
 plants_init :: proc() {
 	started := time.now()
 	n := land.n
-	land.community, land.age = make([]u8, n*n), make([]f32, n*n)
-	land.flora = make([]u8, n*n)
+	land.community = make([]u8, n*n)
+	if len(land.age) != n*n do land.age = sparse_make(f32, n*n)
+	if len(land.flora) != n*n do land.flora = sparse_make(u8, n*n)
 	missing: bit_set[Tree_Kind]
 	for sp, s in SPECIES do if dispersal_of(sp.name) >= 0 && !came(sp.name).reached do missing += {s}
 	for f, i in FLORAS do if i > 0 do land.mix[i] = island_mix(f.trees, missing)
-	soil := make([]u8, n*n, context.temp_allocator)   // each cell's row in SOILS
-	shared(n, rows(n), &soil, proc(soil: ^[]u8, lo, hi: int) {
+
+	// Precompute the island's Voronoi stand tiles and horizontal rain rows once for all workers.
+	st := stand_table_make()
+	rn := n >> 2
+	rain_hrows := make([]f32, rn*n, context.temp_allocator)
+	{
+		cubic_slope :: #force_inline proc "contextless" (a, b: f32) -> f32 {
+			if a*b <= 0 do return 0
+			return math.sign(a)*min(abs(a), abs(b), 0.25*abs(a + b))*2
+		}
+		rd := region.size/f64(rn)
+		half := region.size/2
+		iu_arr := make([]int, n, context.temp_allocator)
+		tu_arr := make([]f32, n, context.temp_allocator)
+		for x in 0..<n {
+			px := (f64(x) + 0.5)*LAND_CELL - half
+			u := (px + half)/rd - 0.5
+			iu32, fu := fast_floor_i32(u)
+			iu_arr[x], tu_arr[x] = int(iu32), f32(u - fu)
+		}
+		for r in 0..<rn {
+			row := land.rain[r*rn:]
+			dst := rain_hrows[r*n:]
+			last_iu := min(int)
+			a0, a1, a2, a3: f32
+			for x in 0..<n {
+				iu := iu_arr[x]
+				if iu != last_iu {
+					last_iu = iu
+					p0 := row[clamp(iu - 1, 0, rn - 1)]
+					p1 := row[clamp(iu, 0, rn - 1)]
+					p2 := row[clamp(iu + 1, 0, rn - 1)]
+					p3 := row[clamp(iu + 2, 0, rn - 1)]
+					s0, s1, s2 := p1 - p0, p2 - p1, p3 - p2
+					m1, m2 := cubic_slope(s0, s1), cubic_slope(s1, s2)
+					a0, a1, a2, a3 = p1, m1, 3*s1 - 2*m1 - m2, m1 + m2 - 2*s1
+				}
+				t := tu_arr[x]
+				dst[x] = a0 + t*(a1 + t*(a2 + t*a3))
+			}
+		}
+	}
+
+	Plants_Work :: struct {
+		soil:       []u8,
+		report:     bool,
+		st:         Stand_Table,
+		rain_hrows: []f32,
+	}
+	report := !quiet
+	work := Plants_Work{
+		soil       = make([]u8, n*n, context.temp_allocator) if report else nil,
+		report     = report,
+		st         = st,
+		rain_hrows = rain_hrows,
+	}
+	shared(n, rows(n), &work, proc(w: ^Plants_Work, lo, hi: int) {
+		cubic_slope :: #force_inline proc "contextless" (a, b: f32) -> f32 {
+			if a*b <= 0 do return 0
+			return math.sign(a)*min(abs(a), abs(b), 0.25*abs(a + b))*2
+		}
+		cubic_eval :: #force_inline proc "contextless" (p: [4]f32, t: f32) -> f32 {
+			s0, s1, s2 := p[1] - p[0], p[2] - p[1], p[3] - p[2]
+			m1, m2 := cubic_slope(s0, s1), cubic_slope(s1, s2)
+			return p[1] + t*(m1 + t*(3*s1 - 2*m1 - m2 + t*(m1 + m2 - 2*s1)))
+		}
 		n := land.n
-		for c in lo*n..<hi*n {
-			land.community[c] = 255
-			if land.grid.sea[c] do continue
-			p := Point{x = (f64(c%n) + 0.5)*LAND_CELL - region.size/2, z = (f64(c/n) + 0.5)*LAND_CELL - region.size/2, cell = LAND_CELL}
-			k, _, _ := race(&p)
-			land.community[c] = u8(k)
-			land.flora[c] = flora_at(&p, k, hash01(i32(c%n), i32(c/n), seed + 602))
-			land.age[c] = stand_draw(p.x, p.z, c)
-			row, _ := soil_at(&p)
-			soil[c] = u8(row)
+		rn := n >> 2
+		rd := region.size/f64(rn)
+		half := region.size/2
+		stand_nc: [2][2]Noise_Cache
+		noise_cache_init(&stand_nc[0][0]); noise_cache_init(&stand_nc[0][1])
+		noise_cache_init(&stand_nc[1][0]); noise_cache_init(&stand_nc[1][1])
+		race_nc: [Community_Kind][2]Noise_Cache
+		for k in Community_Kind {
+			noise_cache_init(&race_nc[k][0])
+			noise_cache_init(&race_nc[k][1])
+		}
+		for y in lo..<hi {
+			pz := (f64(y) + 0.5)*LAND_CELL - half
+			wf := (pz + half)/rd - 0.5
+			iw32, fw := fast_floor_i32(wf)
+			iw, tw := int(iw32), f32(wf - fw)
+			r0 := clamp(iw - 1, 0, rn - 1)*n
+			r1 := clamp(iw, 0, rn - 1)*n
+			r2 := clamp(iw + 1, 0, rn - 1)*n
+			r3 := clamp(iw + 2, 0, rn - 1)*n
+			row_base := y*n
+			for x in 0..<n {
+				c := row_base + x
+				land.community[c] = 255
+				if land.grid.sea[c] do continue
+				px := (f64(x) + 0.5)*LAND_CELL - half
+				rain_v := cubic_eval({w.rain_hrows[r0 + x], w.rain_hrows[r1 + x], w.rain_hrows[r2 + x], w.rain_hrows[r3 + x]}, tw)
+				p := Point{
+					x        = px,
+					z        = pz,
+					cell     = LAND_CELL,
+					land_c   = c,
+					rain_val = rain_v,
+					cached   = {.Cell, .Rain},
+				}
+				k := race_first(&p, &race_nc)
+				land.community[c] = u8(k)
+				if fl := flora_at(&p, k, hash01(i32(x), i32(y), seed + 602)); fl != 0 do land.flora[c] = fl
+				land.age[c] = stand_draw_fast(&w.st, px, pz, c, &stand_nc)
+				if w.report do w.soil[c] = u8(soil_row(&p))
+			}
 		}
 	})
+	if !report {
+		for ci in land.grid.order do land.flora_count[land.flora[ci]] += 1
+		return
+	}
 	count, soils, ages := [Community_Kind]int{}, [len(SOILS)]int{}, [3]int{}
-	for c in 0..<n*n do if !land.grid.sea[c] {
+	for ci in land.grid.order {
+		c := int(ci)
 		ages[0 if land.age[c] < 50 else 1 if land.age[c] < 200 else 2] += 1
 		count[Community_Kind(land.community[c])] += 1
 		land.flora_count[land.flora[c]] += 1
-		soils[soil[c]] += 1
+		soils[work.soil[c]] += 1
 	}
 	fmt.printf("plants in %.0f ms:", time.duration_milliseconds(time.since(started)))
 	for k, i in count do fmt.printf(" %s %.2f%% (%d)", COMMUNITIES[i].name, 100*f32(k)/f32(len(land.grid.order)), k)

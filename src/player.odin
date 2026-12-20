@@ -105,6 +105,7 @@ player_update :: proc(p: ^Player, w: ^World, dt: f64, wish: [3]f32, jump, fast: 
 		p.vel.y = 0
 	}
 	p.eye += (EYE - p.eye)*min(1, 12*dt)
+	if abs(EYE - p.eye) < 1e-6 do p.eye = EYE
 }
 
 // First block along a ray: the block hit and the empty cell in front of it.
