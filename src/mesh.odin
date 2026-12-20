@@ -269,6 +269,11 @@ mesh_columns :: proc(c: ^Columns, s, y_base: i32, out: ^[dynamic]Quad, ranges: ^
 		return
 	}
 	level := rock_level(f64(s))   // which merging of the beds this cell size reads
+	// At s >= 8 (no hung trees), store horizontal coordinates & extents in cell units (0..32) so
+	// 16-bit Quad coordinates never overflow even at s = 2048 m (quad_corner multiplies xz by cell).
+	hs := i32(1) if s >= 8 else s
+	max_run := u16(max(4096/s, 1)) if s >= 8 else u16(4096)   // cap merged top length to <= 4,096 m (ADR 0006 sagitta <= 0.28 m)
+	skirt := min(2*s, 2048)
 
 	for q in 0..<4 {
 		x0, z0 := i32(q & 1)*HALF, i32(q >> 1)*HALF
@@ -285,18 +290,18 @@ mesh_columns :: proc(c: ^Columns, s, y_base: i32, out: ^[dynamic]Quad, ranges: ^
 				// one, which draws the same: open sea floor and flat ground cost a face a row, not one a cell.
 				ground := c.ground[(j + 1)*P + i + 1]
 				canopy := u16(min(t - ground, 63)) << CANOPY   // none on a column with no canopy
-				q := quad(i*s, t - y_base, j*s, s, s, 2, m, corners(c, i, j, t, s, false), slope)
+				q := quad(i*hs, t - y_base, j*hs, hs, hs, 2, m, corners(c, i, j, t, s, false), slope)
 				q.info |= canopy
 				if canopy != 0 do q.floor = c.floor[(j + 1)*P + i + 1]
-				if l := last; l >= 0 && q.ao == 0xFFFF && out[l].ao == q.ao && out[l].y == q.y && out[l].info == q.info && out[l].mat == q.mat && out[l].slope == q.slope && out[l].floor == q.floor {
-					out[l].b += u16(s)
+				if l := last; l >= 0 && out[l].b < max_run && q.ao == 0xFFFF && out[l].ao == q.ao && out[l].y == q.y && out[l].info == q.info && out[l].mat == q.mat && out[l].slope == q.slope && out[l].floor == q.floor {
+					out[l].b += u16(hs)
 				} else {
 					last = len(out)
 					append(out, q)
 				}
 
 				// Risers down to each lower neighbour. On the edge of a quarter the riser runs
-				// to two cells below the ground, because what lies beyond may be drawn at another
+				// to two cells (capped at 2048 m) below the ground, because what lies beyond may be drawn at another
 				// level: lower ground, or open air around a trunk where this level has a
 				// solid crown.
 				sides := [4][3]i32{{1, 0, 0}, {-1, 0, 1}, {0, 1, 4}, {0, -1, 5}}
@@ -305,7 +310,9 @@ mesh_columns :: proc(c: ^Columns, s, y_base: i32, out: ^[dynamic]Quad, ranges: ^
 					bottom := n
 					edge := (side.x == 1 && i == x0 + HALF - 1) || (side.x == -1 && i == x0) ||
 					        (side.y == 1 && j == z0 + HALF - 1) || (side.y == -1 && j == z0)
-					if edge do bottom = min(c.ground[(j + side.y + 1)*P + i + side.x + 1], c.ground[(j + 1)*P + i + 1]) - 2*s
+					if edge do bottom = min(c.ground[(j + side.y + 1)*P + i + side.x + 1], c.ground[(j + 1)*P + i + 1]) - skirt
+					// Under opaque far sea (s > COARSE), clamp submerged wall skirts cleanly beneath sea level.
+					if s > COARSE && n < SEA_LEVEL - 256 && bottom < SEA_LEVEL - 256 do bottom = SEA_LEVEL - 256
 					// A riser too steep to hold soil, or cut in bare rock, shows the beds at
 					// their heights, as the blocks of a face do near by. Under a canopy that is
 					// the riser of the ground it stands on: a face below a wood is rock, not leaves.
@@ -313,13 +320,20 @@ mesh_columns :: proc(c: ^Columns, s, y_base: i32, out: ^[dynamic]Quad, ranges: ^
 					for at := bottom; at < t; {
 						wall_of, drop := m, t - at
 						if bare && at < ground {
-							wall_of, drop = rock_in(f32(at) + 0.5, c.under[(j + 1)*P + i + 1], level), 1
-							for at + drop < ground && rock_in(f32(at + drop) + 0.5, c.under[(j + 1)*P + i + 1], level) == wall_of do drop += 1
+							u := c.under[(j + 1)*P + i + 1]
+							if u.roof >= 1e8 && u.body != .Air {
+								wall_of, drop = u.body, ground - at
+							} else if rocks != nil {
+								wall_of, drop = rock_in(f32(at) + 0.5, u, level), 1
+								for at + drop < ground && rock_in(f32(at + drop) + 0.5, u, level) == wall_of do drop += 1
+							} else {
+								wall_of, drop = m, ground - at
+							}
 						}
 						// A hollow's mouth on the face is drawn dark from afar (events.odin).
 						mouth := c.hollow[(j + 1)*P + i + 1]
 						if mouth[1] > mouth[0] && at < mouth[1] do drop = min(drop, mouth[0] - at if at < mouth[0] else mouth[1] - at)
-						wall(out, i*s, j*s, s, at - y_base, drop, int(side.z), wall_of, slope)
+						wall(out, i*hs, j*hs, hs, at - y_base, drop, int(side.z), wall_of, slope)
 						if canopy != 0 && at + drop == t do out[len(out) - 1].info, out[len(out) - 1].floor = out[len(out) - 1].info | canopy, c.floor[(j + 1)*P + i + 1]   // the leaf of its side
 						if mouth[1] > mouth[0] && at >= mouth[0] && at < mouth[1] do out[len(out) - 1].info |= 11 << 4
 						at += drop

@@ -91,9 +91,13 @@ constant float CLEAR = 10000.0;
 static float haze(float3 rel, constant Frame &f) {
     float dist = length(rel);
     float falloff = 0.0011;
-    float t = falloff * rel.y;
-    float through = abs(t) < 1e-3 ? 1.0 : (1.0 - exp(-t)) / t;
-    return 1.0 - exp(-0.00006 * exp(-falloff * max(f.cam.y - f.cam.w, 0.0)) * CLEAR * log(1.0 + dist / CLEAR) * through);
+    float y0 = max(f.cam.y - f.cam.w, 0.0);
+    float y1 = max(f.cam.y + rel.y - f.cam.w, 0.0);
+    float a = falloff * y0;
+    float b = falloff * y1;
+    float dy = b - a;
+    float density = abs(dy) < 1e-3 ? exp(-0.5 * (a + b)) : (exp(-a) - exp(-b)) / dy;
+    return 1.0 - exp(-0.00006 * density * CLEAR * log(1.0 + dist / CLEAR));
 }
 
 // ---- clouds -------------------------------------------------------------------------------
@@ -145,7 +149,7 @@ static float2 cloud_span(float3 rd, constant Frame &f) {
         }
         t1 = b < 0.0 && dlo >= 0.0 ? 2.0 * lo / (b - sqrt(dlo)) : hi >= 0.0 ? 2.0 * hi / (b + sqrt(dhi)) : (sqrt(dhi) - b) / (2.0 * a);   // out through the base, or the top
     }
-    return t0 > 60000.0 ? float2(0.0) : float2(t0, min(t1, t0 + 20000.0));
+    return t0 > 150000.0 ? float2(0.0) : float2(t0, min(t1, t0 + 25000.0));
 }
 
 // The cloud along a ray from the camera out to `far`, a few steps through the layer it can fill:
@@ -215,13 +219,17 @@ struct Corner { float3 pos; float ao; };
 
 // One quad per instance; the four strip vertices are its corners. Bit 3 of the info word
 // turns the diagonal so occlusion interpolates the same way on every face.
-static Corner quad_corner(QuadIn q, uint vid) {
+// At cell >= 8.0, horizontal coordinates and extents are stored in cell units (mesh.odin)
+// so 16-bit Quad fields never overflow up to 2,048 m cells.
+static Corner quad_corner(QuadIn q, uint vid, float cell) {
     uint info = q.b.z;
     uint face = info & 7u;
     uint c = vid;
     if ((info & 8u) != 0u) { c = vid == 0u ? 1u : vid == 1u ? 3u : vid == 2u ? 0u : 2u; }
+    float hscale = cell >= 8.0 ? cell : 1.0;
+    float3 sc = float3(hscale, 1.0, hscale);
     Corner r;
-    r.pos = float3(q.a.xyz) + FACE_U[face] * (float(c & 1u) * float(q.a.w)) + FACE_V[face] * (float(c >> 1u) * float(q.b.x));
+    r.pos = (float3(q.a.xyz) + FACE_U[face] * (float(c & 1u) * float(q.a.w)) + FACE_V[face] * (float(c >> 1u) * float(q.b.x))) * sc;
     r.ao = float((uint(q.b.y) >> (4u * c)) & 15u) / 15.0;
     return r;
 }
@@ -270,7 +278,7 @@ struct TerrainV {
 
 vertex TerrainV vs_terrain(QuadIn q [[stage_in]], uint vid [[vertex_id]],
                            constant Frame &f [[buffer(0)]], constant Draw &d [[buffer(1)]]) {
-    Corner c = quad_corner(q, vid);
+    Corner c = quad_corner(q, vid, d.origin.w);
     TerrainV o;
     o.rel = d.origin.xyz + c.pos;
     Cut k = cut_corner(q, o.rel.y, d.origin.y, d.origin.w, f.cut);
@@ -283,11 +291,14 @@ vertex TerrainV vs_terrain(QuadIn q [[stage_in]], uint vid [[vertex_id]],
     uint lighting = d.origin.w == 1.0 ? (uint(q.b.z) >> 8u) & 31u : 0u;
     o.info = (uint(q.b.z) & 255u) | uint(k.mark == 2u ? q.m.y : q.m.x) << 8u | k.mark << 24u | lighting << 27u;
     // Light a face partly by the slope of the hill it is cut from: half its own direction,
-    // half the smooth ground's. Faces with no ground slope (trees) keep their own.
+    // half the smooth ground's near by, blending smoothly to the full ground slope on far
+    // terrain tops (cell >= 64 m) so distant continental ranges show crisp relief with no LOD seam.
     float3 N = FACE_N[q.b.z & 7u];
     uint packed = q.b.w;
     float2 g = (float2(packed & 255u, packed >> 8u) - 128.0) / 127.0;
-    o.soft = packed == 0u || k.mark == 1u ? N : normalize(N + float3(g.x, sqrt(max(1.0 - dot(g, g), 0.0)), g.y));
+    float3 G = float3(g.x, sqrt(max(1.0 - dot(g, g), 0.0)), g.y);
+    float far_n = smoothstep(16.0, 64.0, d.origin.w);
+    o.soft = packed == 0u || k.mark == 1u ? N : ((q.b.z & 7u) == 2u ? normalize(mix(N + G, G, far_n)) : normalize(N + G));
     return o;
 }
 
@@ -298,7 +309,7 @@ struct ShadowV { float4 position [[position]]; float clip [[clip_distance]]; };
 // What the cut takes away casts no shadow.
 vertex ShadowV vs_shadow(QuadIn q [[stage_in]], uint vid [[vertex_id]],
                          constant ShadowU &s [[buffer(0)]], constant Draw &d [[buffer(1)]]) {
-    float3 rel = d.origin.xyz + quad_corner(q, vid).pos;
+    float3 rel = d.origin.xyz + quad_corner(q, vid, d.origin.w).pos;
     Cut k = cut_corner(q, rel.y, d.origin.y, d.origin.w, s.cut);
     ShadowV o;
     o.position = s.vp * float4(rel.x, k.y, rel.z, 1.0);
@@ -666,7 +677,7 @@ struct WaterV {
 // The sea beyond the simulated water: a sheet at sea level round the eye, as a grid of SEA_GRID
 // squared quads (one an instance) that widen with distance, so it bends with the world out to past
 // the horizon.
-constant uint SEA_GRID = 64;   // as in render.odin
+constant uint SEA_GRID = 96;   // as in render.odin
 vertex WaterV vs_water(uint vid [[vertex_id]], uint cell [[instance_id]], constant Frame &f [[buffer(0)]]) {
     float reach = max(80000.0, 1.3 * sqrt(2.0 * EARTH * max(f.cam.y - f.cam.w, 1.0)));
     float2 u = float2(cell % SEA_GRID + (vid & 1u), cell / SEA_GRID + (vid >> 1u)) / float(SEA_GRID) * 2.0 - 1.0;
@@ -816,7 +827,7 @@ fragment float4 fs_water(WaterV in [[stage_in]], constant Frame &f [[buffer(0)]]
     float3 body = mix(float3(0.010, 0.045, 0.060), float3(0.022, 0.070, 0.058), in.river.y);
     float3 mirrored = sky_color(float3(r.x, max(abs(r.y), 2.0 * rough), r.z), f) * (1.0 - 0.35 * in.river.y);   // banks and trees dim a river's sky
     float above = (f.weather.y - f.cam.y - in.rel.y) / max(abs(r.y), 0.02);   // the cloud base over the reflected ray
-    if (above > 0.0) mirrored = mix(mirrored, f.skylight.xyz * 0.9 + f.sunlight.xyz * 0.3,
+    if (above > 0.0 && f.focus.w < 0.5) mirrored = mix(mirrored, f.skylight.xyz * 0.9 + f.sunlight.xyz * 0.3,
                                     0.7 * smoothstep(0.0, 200.0, cloud_top(in.rel.xz + r.xz * above, f, lifted, smp, 0.0)) * (1.0 - haze(r * above, f)));
     mirrored *= 1.0 - 0.9 * in.roof;   // under a roof it mirrors the dark rock
     float3 col = mix(body * (0.15 + 0.85 * daylight(sun)) * (0.5 + 0.5 * cloud * mix(1.0, direct, f.sunlight.x / 1.7)) * (1.0 - 0.7 * in.roof), mirrored, fresnel);

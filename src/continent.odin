@@ -312,8 +312,9 @@ macro_init_stage0 :: proc(g: ^Macro_Grid) {
 	@(static) init_ctx: Init
 	init_ctx = {g, base_h, base_thick, base_up, island_h, g.strike_x, g.strike_y}
 
-	// Pass 1: Sample Known through a smooth multi-scale organic domain warp so coarse 39 km/6 km
-	// plate grid edges become flowing natural coastlines, arcs and ranges.
+	// Pass 1: Sample Known directly (Milestone 1A already warps/smooths Known and aligns vents &
+	// offshore archipelago islands), adding at most a tiny <=1 km micro-ripple so coastlines, vents,
+	// provinces and offshore islands stay accurately aligned.
 	crew_run(n, proc(id, lo, hi: int) {
 		ctx := &init_ctx
 		n := ctx.g.n
@@ -321,9 +322,8 @@ macro_init_stage0 :: proc(g: ^Macro_Grid) {
 			c := y*n + x
 			at := macro_km(x, y, n)
 			wx, wz := f64(at.x)*1000, f64(at.y)*1000
-			// Multi-scale organic warp: breaks up any axis-aligned plate grid steps.
-			dx := 18.0*fbm(wx, wz, 115_000, 2048, 3, world_seed + 5101) + 7.0*fbm(wx, wz, 36_000, 2048, 3, world_seed + 5102)
-			dy := 18.0*fbm(wx, wz, 115_000, 2048, 3, world_seed + 5103) + 7.0*fbm(wx, wz, 36_000, 2048, 3, world_seed + 5104)
+			dx := 1.0*fbm(wx, wz, 16_000, 2048, 2, world_seed + 5101)
+			dy := 1.0*fbm(wx, wz, 16_000, 2048, 2, world_seed + 5103)
 			we, ws := clamp(at.x + dx, -WINDOW/2 + 1, WINDOW/2 - 1), clamp(at.y + dy, -WINDOW/2 + 1, WINDOW/2 - 1)
 			k, inl := known_clamped(we, ws)
 			ctx.base_h[c] = k.h
@@ -344,13 +344,13 @@ macro_init_stage0 :: proc(g: ^Macro_Grid) {
 		}
 	})
 
-	// Smooth base plate fields (~10 km Gaussian via 3-pass box blur) to remove 39 km/6 km plate corners.
-	box_blur(base_h, g.scratch, n, 5, 3)
-	box_blur(base_thick, g.scratch, n, 5, 3)
-	box_blur(base_up, g.scratch, n, 4, 2)
-	box_blur(g.strike_x, g.scratch, n, 8, 2)
-	box_blur(g.strike_y, g.scratch, n, 8, 2)
-	box_blur(island_h, g.scratch, n, 2, 3)
+	// Light smoothing on base plate fields (~2.5-4 km) now that Known is already smooth & warped.
+	box_blur(base_h, g.scratch, n, 1, 2)
+	box_blur(base_thick, g.scratch, n, 2, 2)
+	box_blur(base_up, g.scratch, n, 2, 2)
+	box_blur(g.strike_x, g.scratch, n, 6, 2)
+	box_blur(g.strike_y, g.scratch, n, 6, 2)
+	box_blur(island_h, g.scratch, n, 1, 1)
 
 	// Pass 2: Synthesize strike-aligned tectonic mountain ranges, structural rift basins, coastal
 	// sinuosity and broad continental shelves on top of the smoothed plate foundation.

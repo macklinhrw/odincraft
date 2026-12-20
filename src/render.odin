@@ -25,7 +25,7 @@ TILE_LEVELS :: 5     // 16, 8, 4, 2, 1. SDL clamps sampling to level zero unless
 SHADOW_RES :: 2048
 LEAF_FAR   :: 72     // metres within which leaves are seen through
 EARTH      :: 7.4e6  // metres: the world is drawn round (drawn, shaders.metal), on the Earth's radius lengthened for refraction
-SEA_GRID   :: 64     // the sea is drawn as this many quads squared, as in shaders.metal
+SEA_GRID   :: 96     // the sea is drawn as this many quads squared, as in shaders.metal
 BOX_MAX    :: 8192   // creatures' boxes drawn a frame at most
 FOV        :: 70.0   // vertical, degrees, in first person
 NO_CUT     :: 1e9    // the cut's level when the world is not cut (above.odin)
@@ -117,6 +117,10 @@ Gpu :: struct {
 	unseen:         bool,  // no window is shown: frames are drawn in full and paced as a 120 Hz display would
 	shown_at:       u64,   // the refresh the last unseen frame was shown at
 	drawing:        ^sdl.GPUFence,   // the unseen frame the GPU may still be drawing
+	continent_ribbon:       ^sdl.GPUBuffer,
+	continent_ribbon_count: u32,
+	continent_lifted:       ^sdl.GPUTexture,
+	continent_uploaded:     bool,
 }
 
 // What to draw.
@@ -508,6 +512,21 @@ islands_upload :: proc(g: ^Gpu, flood: f32) {
 		for &v, i in lifted do v = f16(f.land.lifted[i])
 		upload(g, raw_data(lifted), len(lifted)*2, f.lifted, n)
 	}
+	if !g.continent_uploaded && continent_world.ready {
+		g.continent_uploaded = true
+		ribbon := continent_ribbon_build()
+		defer delete(ribbon)
+		if len(ribbon) > 0 {
+			g.continent_ribbon = upload(g, raw_data(ribbon), len(ribbon)*size_of([4]f32))
+			g.continent_ribbon_count = u32(len(ribbon))
+		}
+		lifted_n, lifted_data := continent_lifted_grid()
+		defer delete(lifted_data)
+		if lifted_n > 0 {
+			g.continent_lifted = sdl.CreateGPUTexture(g.dev, {type = .D2, format = .R16_FLOAT, usage = {.SAMPLER}, width = u32(lifted_n), height = u32(lifted_n), layer_count_or_depth = 1, num_levels = 1})
+			upload(g, raw_data(lifted_data), len(lifted_data)*2, g.continent_lifted, u32(lifted_n))
+		}
+	}
 }
 
 resize :: proc(g: ^Gpu, w, h: u32) {
@@ -526,11 +545,12 @@ resize :: proc(g: ^Gpu, w, h: u32) {
 	g.clouds = sdl.CreateGPUTexture(g.dev, {type = .D2, format = .R16G16B16A16_FLOAT, usage = {.COLOR_TARGET, .SAMPLER}, width = (w + 1)/2, height = (h + 1)/2, layer_count_or_depth = 1, num_levels = 1})
 }
 
-// The direction to the sun at an hour of solar time on a day of the year, at the region's latitude:
-// x east, y up, z south. The declination is Cooper's (1969). The land's sunlight reads it too.
-sun_dir :: proc(hour, day: f32) -> [3]f32 {
+// The direction to the sun at an hour of solar time on a day of the year, at a latitude (defaulting
+// to the bound region's latitude): x east, y up, z south. The declination is Cooper's (1969).
+sun_dir :: proc(hour, day: f32, latitude: f32 = -1e9) -> [3]f32 {
 	dec := math.to_radians(f32(23.44))*math.sin(2*math.PI*(day - 80)/365)
-	h, lat := (hour - 12)*math.PI/12, math.to_radians(f32(region.latitude))
+	deg := latitude if latitude > -1e8 else f32(region.latitude)
+	h, lat := (hour - 12)*math.PI/12, math.to_radians(deg)
 	return {-math.cos(dec)*math.sin(h), math.sin(dec)*math.sin(lat) + math.cos(dec)*math.cos(lat)*math.cos(h), math.cos(dec)*math.sin(lat)*math.cos(h) - math.sin(dec)*math.cos(lat)}
 }
 
@@ -666,7 +686,9 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	fwd := look_dir(v.yaw, v.pitch)
 	right := [3]f32{math.cos(v.yaw), 0, math.sin(v.yaw)}
 	up := linalg.cross(right, fwd)
-	sun := sun_dir(v.hour, v.day)
+	cam_at := known_point(v.focus.x, v.focus.z)
+	cam_lat, _ := climate_latitude_km(cam_at.x, cam_at.y)
+	sun := sun_dir(v.hour, v.day, cam_lat)
 
 	f: Frame
 	f.view_proj = {
@@ -682,15 +704,32 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	f.cam_u = {up.x*tan_y, up.y*tan_y, up.z*tan_y, 0}
 	f.cam_f = {fwd.x, fwd.y, fwd.z, 0}
 	f.screen = {f32(sw), f32(sh), 1 if v.crosshair else 0, math.mod(v.day + (v.hour + v.seconds/3600)/24, 365)}
-	// The camera in the cloud field, which drifts downwind from the start island's swell, and on the
-	// land's grid of the island nearest, whose `lifted` alone raises a cap.
+	// The camera in the cloud field, which drifts downwind from the world wind, and in the lifted-air
+	// texture: the nearest formed island's high-resolution cap when right on it, or the 1,048 km
+	// continental lifted field everywhere across the mainland and horizon.
 	cover, base := weather_at(v.day, v.hour)
 	if v.weather.x >= 0 do cover, base = v.weather.x, v.weather.y
-	from := math.to_radians(home.region.shape.swell)
+	from := math.to_radians(world_frame.wind)
 	drift := f64(SKY.wind)*((f64(v.day)*24 + f64(v.hour))*3600 + f64(v.seconds))
 	near := island_near(v.eye.x, v.eye.z)
-	f.cloud = {f32(math.mod(v.eye.x + math.sin(from)*drift, 65536)), f32(math.mod(v.eye.z - math.cos(from)*drift, 65536)), f32(v.eye.x - f64(near.region.origin.x) + near.region.size/2), f32(v.eye.z - f64(near.region.origin.y) + near.region.size/2)}
-	f.weather = {cover, base, SKY.deck, f32(near.region.size)}
+	lifted_tex: ^sdl.GPUTexture
+	if near != nil && near.lifted != nil && !v.above && off_island(near, v.eye.x, v.eye.z) <= 0 && v.eye.y < 2500 {
+		f.cloud = {f32(math.mod(v.eye.x + math.sin(from)*drift, 65536)), f32(math.mod(v.eye.z - math.cos(from)*drift, 65536)), f32(v.eye.x - f64(near.region.origin.x) + near.region.size/2), f32(v.eye.z - f64(near.region.origin.y) + near.region.size/2)}
+		f.weather = {cover, base, SKY.deck, f32(near.region.size)}
+		lifted_tex = near.lifted
+	} else if g.continent_lifted != nil {
+		corner := continent_corner_world()
+		f.cloud = {f32(math.mod(v.eye.x + math.sin(from)*drift, 65536)), f32(math.mod(v.eye.z - math.cos(from)*drift, 65536)), f32(v.eye.x - corner.x), f32(v.eye.z - corner.y)}
+		f.weather = {cover, base, SKY.deck, f32(CONTINENT_SIDE)}
+		lifted_tex = g.continent_lifted
+	} else if near != nil && near.lifted != nil {
+		f.cloud = {f32(math.mod(v.eye.x + math.sin(from)*drift, 65536)), f32(math.mod(v.eye.z - math.cos(from)*drift, 65536)), f32(v.eye.x - f64(near.region.origin.x) + near.region.size/2), f32(v.eye.z - f64(near.region.origin.y) + near.region.size/2)}
+		f.weather = {cover, base, SKY.deck, f32(near.region.size)}
+		lifted_tex = near.lifted
+	} else {
+		f.cloud = {f32(math.mod(v.eye.x + math.sin(from)*drift, 65536)), f32(math.mod(v.eye.z - math.cos(from)*drift, 65536)), 0, 0}
+		f.weather = {cover, base, SKY.deck, f32(CONTINENT_SIDE)}
+	}
 	daylight_colours(&f)
 	if v.has_target {
 		f.target = {f32(f64(v.target.x) - v.eye.x), f32(f64(v.target.y) - v.eye.y), f32(f64(v.target.z) - v.eye.z), 2 if v.above else 1}
@@ -795,7 +834,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 			sdl.PushGPUVertexUniformData(cmd, 0, &shadow, size_of(shadow))
 			cascade := Caster{r = r, offset = offset[i], l_right = l_right, l_up = l_up, light = light, lowest = lowest, wide = wide}
 			for &it in items {
-				if it.level < min_level[i] || f64(it.hi.y) + v.eye.y < SEA_SURFACE - DARK || !shades(cascade, it.lo, it.hi) do continue   // light falls downward, so what lies wholly in the dark shades only the dark
+				if it.level < min_level[i] || (it.level >= 9 && w.finest <= 6) || f64(it.hi.y) + v.eye.y < SEA_SURFACE - DARK || !shades(cascade, it.lo, it.hi) do continue   // light falls downward, so what lies wholly in the dark shades only the dark; levels 9+ lie well past the 4 km shadow cascades whenever finer rings exist
 				faces: [4]u8
 				if it.level == 0 {
 					faces = {lit_faces, 0 if v.bare else lit_faces, 0, 0}   // the blocks and their leaves, which cast shadows whole
@@ -816,9 +855,9 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 
 	// The cloud layer along each line of sight, once for the frame at half size: the sky reads it,
 	// and so does whatever is seen through the layer (fs_clouds, shaders.metal).
-	lifted := sdl.GPUTextureSamplerBinding{near.lifted, g.linear}
+	lifted := sdl.GPUTextureSamplerBinding{lifted_tex, g.linear}
 	seen := sdl.GPUTextureSamplerBinding{g.clouds, g.linear}
-	if !v.above {
+	if !v.above && lifted_tex != nil {
 		sdl.PushGPUFragmentUniformData(cmd, 0, &f, size_of(f))
 		// This target and the scene's are drawn whole on the GPU every frame, so none is cycled: SDL would
 		// keep spare copies, and a copy that has stood idle is wired again by the driver when it comes back,
@@ -949,6 +988,17 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 			sdl.BindGPUVertexBuffers(pass, 0, &binding, 1)
 			sdl.DrawGPUPrimitives(pass, 4, island.falls_count, 0, 0)
 		}
+	}
+
+	if g.continent_ribbon != nil && g.continent_ribbon_count > 0 {
+		sdl.BindGPUGraphicsPipeline(pass, g.river)
+		sdl.BindGPUFragmentSamplers(pass, 0, &water_bindings[0], 4)
+		centre := continent_centre_world()
+		from_eye := [4]f32{f32(centre.x - v.eye.x), f32(-v.eye.y), f32(centre.y - v.eye.z), 0}
+		sdl.PushGPUVertexUniformData(cmd, 1, &from_eye, size_of(from_eye))
+		binding := sdl.GPUBufferBinding{buffer = g.continent_ribbon}
+		sdl.BindGPUVertexBuffers(pass, 0, &binding, 1)
+		sdl.DrawGPUPrimitives(pass, g.continent_ribbon_count, 1, 0, 0)
 	}
 
 	sdl.BindGPUGraphicsPipeline(pass, g.water)

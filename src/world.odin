@@ -10,10 +10,10 @@ import sdl "vendor:sdl3"
 // level of detail. A chunk at level L has cells of 2^L metres, so each ring reaches twice
 // as far as the one inside it with the same number of chunks. Chunks are built on worker
 // threads from the generator and the player's edits; the frame thread only uploads them.
-// The rings reach about 256 m at the nearest level and 65 km at the farthest, where the round
-// world has taken land of a few hundred metres under the horizon (drawn, shaders.metal).
+// The rings reach about 256 m at the nearest level and 524 km at the farthest, where the round
+// world has taken distant continental peaks under the horizon (drawn, shaders.metal).
 
-LEVELS :: 9   // cells of 1 m to 256 m
+LEVELS :: 12  // cells of 1 m to 2,048 m (524 km reach)
 RADIUS :: 8   // chunks kept on each side of the camera, per level
 
 Key :: struct { level, x, z: i32 }
@@ -166,7 +166,8 @@ build :: proc(job: Job) -> (b: Built) {
 		}
 	} else {
 		s := i32(1) << u32(job.key.level)
-		b.y_base = c.lo - 2*s - 1
+		skirt := min(2*s, 2048)
+		b.y_base = c.lo - skirt - 1
 		mesh_columns(c, s, b.y_base, &quads, &parts)
 		b.y_lo, b.y_hi = b.y_base, c.hi
 	}
@@ -198,10 +199,11 @@ in_ring :: proc(w: ^World, key: Key, radius: i32) -> bool {
 }
 
 // How far it is from a point to the nearest ground or sea, crowns and all: the land tried at eighty-one
-// points round it at each of five spacings, the wider ones allowed more relief between points.
+// points round it at each of eight spacings (out to 32 km), the wider ones allowed more relief between points.
 clearance :: proc(p: [3]f64) -> (clear: f64) {
 	clear = max(f64)
-	for l in 0..<5 {
+	max_l := 8 if p.y >= 2000 else 5
+	for l in 0..<max_l {
 		step := f64(i32(CHUNK*2) << u32(l))
 		for j in -4..=4 do for i in -4..=4 {
 			d := [2]f64{f64(i), f64(j)}*step
