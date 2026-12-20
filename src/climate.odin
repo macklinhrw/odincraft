@@ -226,3 +226,138 @@ climate_words :: proc(p: ^Point) {
 	fmt.printfln("the climate: %s, %s; here %.1f °C a year (%.1f in the coldest month, %.1f in the warmest), warmth %.0f, and %.0f mm of rain, the sea's %.0f at %.1f° N and the wind from %.0f°",
 		z.name, z.why, t, t - region.climate.swing, t + region.climate.swing, warmth(t, region.climate.swing), rain_at(p), region.climate.rain, region.latitude, region.shape.swell)
 }
+
+// ---- Continental climate & biome zones (1,000 km world) -------------------------------------
+
+// Continuous biome zones across the 1,000 km world, extending ZONES with alpine snow/tundra,
+// continental dry steppe/arid rain shadows, alluvial wetlands and coastal margins.
+Biome_Kind :: enum u8 {
+	Ocean,
+	Lake,
+	Glacier_Snow,
+	Alpine_Tundra,
+	Subalpine_Boreal,
+	Cool_Temperate,
+	Temperate_Rainforest,
+	Warm_Temperate,
+	Subtropical_Forest,
+	Dry_Woodland_Steppe,
+	Arid_Desert,
+	Wetland_Alluvial,
+	Coast_Beach,
+}
+
+Biome_Info :: struct {
+	name:      string,
+	colour:    [3]f32,   // biome classification map colour (--overlay=biomes / climate)
+	natural:   [3]f32,   // realistic satellite-style surface albedo (--continent default)
+}
+
+BIOMES := [Biome_Kind]Biome_Info{
+	.Ocean                = {"ocean",                {0.12, 0.28, 0.52}, {0.10, 0.25, 0.45}},
+	.Lake                 = {"lake",                 {0.14, 0.46, 0.78}, {0.12, 0.40, 0.68}},
+	.Glacier_Snow         = {"alpine snow/ice",      {0.94, 0.96, 0.99}, {0.92, 0.94, 0.97}},
+	.Alpine_Tundra        = {"alpine tundra",        {0.66, 0.64, 0.60}, {0.56, 0.54, 0.49}},
+	.Subalpine_Boreal     = {"subalpine/boreal",     {0.22, 0.42, 0.36}, {0.24, 0.36, 0.27}},
+	.Cool_Temperate       = {"cool temperate wood",  {0.44, 0.62, 0.32}, {0.34, 0.48, 0.26}},
+	.Temperate_Rainforest = {"temperate rainforest", {0.06, 0.46, 0.38}, {0.14, 0.36, 0.24}},
+	.Warm_Temperate       = {"warm evergreen wood",  {0.24, 0.56, 0.24}, {0.24, 0.44, 0.21}},
+	.Subtropical_Forest   = {"subtropical forest",   {0.16, 0.52, 0.16}, {0.19, 0.41, 0.16}},
+	.Dry_Woodland_Steppe  = {"dry steppe/scrub",     {0.78, 0.70, 0.40}, {0.62, 0.56, 0.36}},
+	.Arid_Desert          = {"arid rain shadow",     {0.88, 0.76, 0.50}, {0.74, 0.64, 0.44}},
+	.Wetland_Alluvial     = {"alluvial plain/fen",   {0.42, 0.68, 0.46}, {0.35, 0.52, 0.29}},
+	.Coast_Beach          = {"coastal strand",       {0.90, 0.84, 0.62}, {0.72, 0.67, 0.48}},
+}
+
+Climate_Point :: struct {
+	latitude, truly:     f32,   // stretched climate latitude and true planetary latitude, °N
+	mean, sea_mean_temp: f32,   // mean annual temperature at elevation and at sea level, °C
+	swing:               f32,   // seasonal half-swing, °C
+	rain:                f32,   // annual precipitation with continental rain shadows, mm/yr
+	warmth:              f32,   // Kira's warmth index, °C·months
+	dryness:             f32,   // Holdridge PET/P ratio
+	inland:              f32,   // signed km from ocean (>0 inland, <0 offshore)
+	zone:                int,   // row in ZONES
+	biome:               Biome_Kind,
+}
+
+// Stretched climate latitude at known-world km coordinates (e, s).
+climate_latitude_km :: proc(e, s: f32) -> (climate, truly: f32) {
+	truly = math.to_degrees(math.asin(linalg.normalize(known.centre + (e*known.east - s*known.north)/PLANET).z))
+	return world_frame.latitude + (truly - world_frame.latitude)*CLIMATE_DEGREES/math.to_degrees(f32(1000/PLANET)), truly
+}
+
+// Seasonal temperature half-swing (°C), continuous across the coast (inland == 0):
+// offshore matches sea_swing; inland grows with distance from the ocean (continentality).
+continent_swing :: proc(latitude, inland_km: f32) -> f32 {
+	if inland_km <= 0 do return sea_swing(latitude, -inland_km)
+	coast := sea_swing(latitude, 0)
+	continental := (8.5 + 0.18*max(abs(latitude) - 20, 0))*(1 - math.exp(-inland_km/220))
+	return coast + continental
+}
+
+// Classify a continental macro point into its Biome_Kind using Kira's warmth index, Holdridge's
+// dryness ratio, elevation/slope, alluvial wetness and water bodies.
+continent_biome :: proc(h, slope, lake_level, river_flow, sediment, mean, swing, rain, inland_km: f32) -> Biome_Kind {
+	if lake_level > h && lake_level > NO_LAKE*0.5 do return .Lake
+	if h <= 0 do return .Ocean
+	w := warmth(mean, swing)
+	d := dryness(mean, swing, rain)
+	// High alpine snow/glacier line and treeless tundra.
+	if w < 10 || mean < -2.5 do return .Glacier_Snow
+	if w < 26 do return .Alpine_Tundra
+	// Narrow coastal beaches/dunes on gentle shorelines.
+	if h < 12 && inland_km < 1.2 && slope < 0.04 && d > 0.35 do return .Coast_Beach
+	// Broad fertile alluvial plains, deltas and riverine wetlands (including major river valleys in dry interiors).
+	if ((slope < 0.016 && sediment > 8 && d < 1.55) || (slope < 0.024 && river_flow > 22 && d < 2.2)) && w >= 40 do return .Wetland_Alluvial
+	// Arid & semi-arid continental rain shadows (Holdridge dryness ratio).
+	if d >= 1.85 do return .Arid_Desert
+	if d >= 0.98 do return .Dry_Woodland_Steppe
+	// Forest belts by thermal warmth and moisture.
+	if w < 50 do return .Subalpine_Boreal
+	if w < 85 do return .Cool_Temperate
+	if d < 0.32 do return .Temperate_Rainforest
+	if w >= 180 do return .Subtropical_Forest
+	return .Warm_Temperate
+}
+
+// Continuous world-space climate query at game world metres (wx, wz).
+// If `elevation` is omitted (< -1e8), reads the formed continent's ground elevation (or Known).
+// Thread-safe and read-only once continent_form() has run.
+climate_at :: proc(wx, wz: f64, elevation: f32 = -1e9) -> (cp: Climate_Point) {
+	at := known_point(wx, wz)
+	cp.latitude, cp.truly = climate_latitude_km(at.x, at.y)
+	cp.sea_mean_temp = sea_mean(cp.latitude)
+	h: f32
+	if continent_world.ready {
+		s := continent_ground(wx, wz)
+		h = s.h if elevation < -1e8 else elevation
+		cp.inland = s.inland
+		cp.rain = s.rain
+		cp.swing = s.swing
+		cp.mean = cp.sea_mean_temp - LAPSE*max(h, 0)
+		cp.warmth = warmth(cp.mean, cp.swing)
+		cp.dryness = dryness(cp.mean, cp.swing, cp.rain)
+		cp.biome = continent_biome(h, s.slope, s.lake_level, s.river_flow, s.sediment, cp.mean, cp.swing, cp.rain, cp.inland)
+	} else {
+		k, inl := known_at(at)
+		h = k.h if elevation < -1e8 else elevation
+		cp.inland = inl
+		cp.swing = continent_swing(cp.latitude, cp.inland)
+		cp.mean = cp.sea_mean_temp - LAPSE*max(h, 0)
+		cp.rain = sea_rain(cp.latitude)*(1 + RAIN_RISE*min(max(h, 0), RAIN_TOP)/1000)*math.exp(-max(cp.inland, 0)/550)
+		cp.warmth = warmth(cp.mean, cp.swing)
+		cp.dryness = dryness(cp.mean, cp.swing, cp.rain)
+		cp.biome = continent_biome(h, 0.05, NO_LAKE, 0, 0, cp.mean, cp.swing, cp.rain, cp.inland)
+	}
+	// Map to the nearest island ZONES row for interoperability with existing catalogues.
+	switch {
+	case cp.warmth < 45:   cp.zone = 0
+	case cp.warmth < 85:   cp.zone = 1
+	case cp.dryness >= 1:  cp.zone = 2
+	case cp.warmth >= 180: cp.zone = 3
+	case cp.dryness < 0.25: cp.zone = 4
+	case:                  cp.zone = 5
+	}
+	return
+}

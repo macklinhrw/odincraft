@@ -56,7 +56,10 @@ import "core:strings"
 //   archipelago=file.png   form every island near the start side by side, save a map of them and the
 //                   continent they lie off, and exit
 //   known=file.png  save a map of the known world as its regional history of the plates left it, and exit
-//   overlay=name    with map: paint one field over the relief (names in FIELDS, fields.odin)
+//   continent=file.png   form the 1,000 km continent macro world (or load its cache), print stats, save a map and exit
+//   continent-info  form the 1,000 km continent macro world (or load its cache), print world stats and exit
+//   overlay=name    with map: paint one field over the relief (names in FIELDS, fields.odin);
+//                   with continent: all (default), relief, rivers, rain, climate, biomes, rock, lakes
 //   why=x,z         print what the ground is at this point in the world and why, and exit
 //   survey          print what the island holds and the ranked candidates for named places, and exit
 //   plates=dir      run the world's history of moving plates, write its frames through time, the known
@@ -92,6 +95,8 @@ Options :: struct {
 	map_path:      string,
 	archipelago:   string,
 	known:         string,
+	continent:     string,
+	continent_info: bool,
 	overlay:       string,
 	above:         bool,
 	bench, speed:  f64,
@@ -155,6 +160,8 @@ options :: proc(args: []string) -> Options {
 		case "bench": ok = numbers(value, ",", v[:1]); o.bench = v.x
 		case "speed": ok = numbers(value, ",", v[:1]); o.speed, has_speed = v.x, true
 		case "known": o.known = value
+		case "continent": o.continent = value; ok = value != ""
+		case "continent-info": o.continent_info = true; ok = value == ""
 		case "shot":  o.shot = value
 		case "video": o.video = value; ok = value != ""
 		case "compact", "h264", "lossless":
