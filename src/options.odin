@@ -25,6 +25,7 @@ import "core:strings"
 //                   box of blocks between two points
 //   why             with cursor: print what the block under the pointer is and why its ground is so
 //   pace=N          how fast the world's clock runs: 0 paused, or 1, 2 or 4 times (default 1)
+//   surf / no-surf  enable or disable coastal swash and breaking surf foam (default enabled)
 //   first           first person, at the start
 //   pos=x,y,z  above=x,height,z (over the ground)  look=yaw,pitch (degrees)  hour=0..24  fly  size=WxH
 //   day=N           day of the year, 0 on 1 January (default: the first fair day from 80, the March
@@ -120,12 +121,13 @@ Options :: struct {
 	cursor_box:    bool,
 	why_cursor:    bool,
 	pace:          int,
+	surf:          bool,
 	}
 
 options :: proc(args: []string) -> Options {
 	has_speed, has_size := false, false
 	format_flag := ""
-	o := Options{duration = 6, hour = 9.5, day = 80, weather = {-1, -1}, width = 1280, height = 720, speed = 60, near = 64, span = 160, tilt = 50, pace = 1}
+	o := Options{duration = 6, hour = 9.5, day = 80, weather = {-1, -1}, width = 1280, height = 720, speed = 60, near = 64, span = 160, tilt = 50, pace = 1, surf = true}
 	numbers :: proc(s, sep: string, out: []f64) -> bool {
 		parts := strings.split(s, sep, context.temp_allocator)
 		if len(parts) != len(out) do return false
@@ -200,6 +202,8 @@ options :: proc(args: []string) -> Options {
 			o.has_cursor, o.cursor_box = true, numbers(value, ",", o.cursor[:])
 			ok = o.cursor_box || numbers(value, ",", o.cursor[:2])
 		case "fly":   o.fly = true
+		case "surf":    o.surf, ok = true, value == ""
+		case "no-surf": o.surf, ok = false, value == ""
 		case "survey": o.survey = true
 		case "place": ok = numbers(value, ",", v[:1]); o.place = int(v.x)
 		case "show":  o.show = true

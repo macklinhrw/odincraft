@@ -51,6 +51,10 @@ Built :: struct {
 	under:              []Under,
 	floor, hold:        []f32,         // level 0 only, per column: top of the ground, and the land's water level
 	sea, still, roof:   []bool,        // the sea; a lake or pond, whose water is all there is of it; under a roof
+	init_vel:           [][2]f32,      // level 0 only: steady-state river velocity computed on worker (zero-surge panning)
+	q_caps:             []f32,         // level 0 only: unit discharge caps from river_steady_velocity
+	extra_spans:        []Extra_Span,  // level 0 only: pre-scanned subterranean spans for roofed/cave/bridge chunks
+	has_spans:          bool,
 }
 
 World :: struct {
@@ -68,6 +72,9 @@ World :: struct {
 	meshes:  int,                     // every mesh arrival, replacement or removal, at every level (sun shadows)
 	volume:  int,                     // counts every change to the block volume: a chunk of it come or gone, a block set
 	water:   Water,
+	upload_dev:     ^sdl.GPUDevice,
+	upload_staging: ^sdl.GPUTransferBuffer,
+	upload_room:    u32,
 
 	// The frame thread only tries this lock: a worker holds it for moments, but a worker that other
 	// programs' threads hold off the processor while it has it must not hold up a frame. What finds
@@ -95,6 +102,10 @@ world_destroy :: proc(w: ^World) {
 	sync.unlock(&w.mutex)
 	sync.cond_broadcast(&w.wake)
 	for t in w.threads do thread.join(t)
+	if w.upload_dev != nil && w.upload_staging != nil {
+		sdl.ReleaseGPUTransferBuffer(w.upload_dev, w.upload_staging)
+		w.upload_staging, w.upload_room = nil, 0
+	}
 }
 
 // ---- building, on worker threads ----------------------------------------------------------
@@ -152,6 +163,14 @@ build :: proc(job: Job) -> (b: Built) {
 		b.y_lo, b.y_hi = b.y_base, b.y_base + b.h
 		// What the water needs to know about each column.
 		b.floor, b.hold, b.sea, b.still, b.roof = make([]f32, CHUNK*CHUNK), make([]f32, CHUNK*CHUNK), make([]bool, CHUNK*CHUNK), make([]bool, CHUNK*CHUNK), make([]bool, CHUNK*CHUNK)
+		b.init_vel = make([][2]f32, CHUNK*CHUNK)
+		b.q_caps = make([]f32, CHUNK*CHUNK)
+		spans := make([dynamic]Extra_Span, 0, 16)
+		wx0, wz0 := job.key.x*CHUNK, job.key.z*CHUNK
+		was_island := here
+		defer bind(was_island)
+		has_island := bind_at(f64(wx0 + CHUNK/2), f64(wz0 + CHUNK/2))
+		has_edits := len(job.edits) > 0
 		for z in 0..<i32(CHUNK) {
 			for x in 0..<i32(CHUNK) {
 				i, k := z*CHUNK + x, (z + 1)*P + x + 1
@@ -162,8 +181,33 @@ build :: proc(job: Job) -> (b: Built) {
 				b.hold[i] = SEA_SURFACE if b.sea[i] else c.stage[k] if c.stage[k] > 0 else c.water[k] if f32(c.top[k]) < c.water[k] else NO_WATER
 				b.still[i] = c.still[k] && !b.sea[i] && c.stage[k] <= 0 && b.hold[i] != NO_WATER
 				b.y_hi = max(b.y_hi, i32(math.ceil(b.hold[i])))   // so the chunk is drawn, and its water, wherever its water is in view
+
+				// Steady-state river velocity computed off-thread for zero-surge 120 m/s panning.
+				d0 := max(b.hold[i] - b.floor[i], 0)
+				if d0 > 0 && !b.sea[i] && !b.still[i] && has_island && rivers != nil && len(rivers.segments) > 0 {
+					rx := f32(wx0 + x - region.origin.x) + 0.5
+					rz := f32(wz0 + z - region.origin.y) + 0.5
+					if vel, qu, ok := river_steady_velocity(rx, rz, d0, job.flood); ok {
+						b.init_vel[i] = vel
+						b.q_caps[i] = qu
+					}
+				}
+				// Scan subterranean multi-layer air spans for roofed/cave/bridge/edited columns off-thread.
+				if b.h > 2 && (b.roof[i] || c.hollow[k][1] > c.hollow[k][0] || has_edits) {
+					wt_y := f32(NO_WATER)
+					if has_island && land != nil && len(land.table) > 0 {
+						rx := f64(wx0 + x - region.origin.x) + 0.5
+						rz := f64(wz0 + z - region.origin.y) + 0.5
+						if tbl := land_at(land.table, land.n, rx, rz); tbl < 500 {
+							wt_y = land_at(land.z[0], land.n, rx, rz) - tbl
+						}
+					}
+					water_scan_column_extra_spans(b.blocks, b.h, b.y_base, x, z, b.floor[i], wt_y, &spans)
+				}
 			}
 		}
+		b.extra_spans = spans[:]
+		b.has_spans = true
 	} else {
 		s := i32(1) << u32(job.key.level)
 		b.y_base = c.lo - 2*s - 1
@@ -316,8 +360,16 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 	staging: ^sdl.GPUTransferBuffer
 	mapped: [^]u8
 	if bytes > 0 {
-		staging = sdl.CreateGPUTransferBuffer(dev, {usage = .UPLOAD, size = u32(bytes)})
-		mapped = cast([^]u8)sdl.MapGPUTransferBuffer(dev, staging, false)
+		w.upload_dev = dev
+		if u32(bytes) > w.upload_room {
+			if w.upload_staging != nil do sdl.ReleaseGPUTransferBuffer(dev, w.upload_staging)
+			room := max(u32(4 << 20), w.upload_room)
+			for room < u32(bytes) do room *= 2
+			w.upload_staging = sdl.CreateGPUTransferBuffer(dev, {usage = .UPLOAD, size = room})
+			w.upload_room = room
+		}
+		staging = w.upload_staging
+		mapped = cast([^]u8)sdl.MapGPUTransferBuffer(dev, staging, true)
 		at := 0
 		for b in batch {
 			for list in ([2][]Quad{b.quads, b.plants}) {
@@ -339,6 +391,9 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 			delete(b.sea)
 			delete(b.still)
 			delete(b.roof)
+			delete(b.init_vel)
+			delete(b.q_caps)
+			delete(b.extra_spans)
 		}
 		if c == nil {   // left the ring while it was being built
 			delete(b.blocks)
@@ -362,7 +417,7 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 			if b.key.level == 0 {
 				// All its plants, as the generator left them clear of its water. If the simulated water
 				// has risen over any, the next rebuild of its surface takes them out (plants_drowned).
-				water_load(&w.water, c, &b)
+				water_load_with_vel(&w.water, c, &b, b.init_vel, b.q_caps)
 				if c.plant_buf != nil do sdl.ReleaseGPUBuffer(dev, c.plant_buf)
 				delete(c.plants)
 				c.plants, c.plant_buf, c.plant_count, c.drowned = b.plants, nil, u32(len(b.plants)), 0
@@ -377,7 +432,6 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 	}
 	sdl.EndGPUCopyPass(pass)
 	_ = sdl.SubmitGPUCommandBuffer(cmd)
-	if staging != nil do sdl.ReleaseGPUTransferBuffer(dev, staging)
 }
 
 // Whether a chunk, with its border and the trees reaching into it, lies over an island not yet

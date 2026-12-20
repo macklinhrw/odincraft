@@ -952,7 +952,12 @@ water_load :: proc(wt: ^Water, c: ^Chunk, b: ^Built) {
 
 	if fresh {
 		clear(&rb.extra_spans[s])
+		if b.has_spans && len(b.extra_spans) > 0 {
+			append(&rb.extra_spans[s], ..b.extra_spans)
+		}
 	}
+	has_pre_vel := len(b.init_vel) >= WATER_CELLS
+	has_pre_qcap := len(b.q_caps) >= WATER_CELLS
 
 	for lz in 0..<i32(CHUNK) {
 		for lx in 0..<i32(CHUNK) {
@@ -979,7 +984,10 @@ water_load :: proc(wt: ^Water, c: ^Chunk, b: ^Built) {
 				if d0 > 0 && !b.sea[k] && !b.still[k] && has_island && rivers != nil && len(rivers.segments) > 0 {
 					rx := f32(wx - region.origin.x) + 0.5
 					rz := f32(wz - region.origin.y) + 0.5
-					if vel, qu, ok := river_steady_velocity(rx, rz, d0, wt.flood_pulse); ok {
+					if has_pre_vel {
+						vx, vz = b.init_vel[k].x, b.init_vel[k].y
+						if has_pre_qcap do q_unit = b.q_caps[k]
+					} else if vel, qu, ok := river_steady_velocity(rx, rz, d0, wt.flood_pulse); ok {
 						vx, vz, q_unit = vel.x, vel.y, qu
 					}
 					// Mark spring source columns near island spring features
@@ -1023,8 +1031,8 @@ water_load :: proc(wt: ^Water, c: ^Chunk, b: ^Built) {
 				else do st.flags[k] &= ~WF_ROOF
 			}
 
-			// Scan for subterranean multi-layer spans (caves, bridges, mines) on fresh or edited chunks.
-			if len(c.blocks) > 0 && c.h > 2 {
+			// Scan for subterranean multi-layer spans (caves, bridges, mines) on fresh chunks if not pre-scanned off-thread.
+			if !b.has_spans && len(c.blocks) > 0 && c.h > 2 {
 				wt_y := f32(NO_WATER)
 				if has_island && land != nil && len(land.table) > 0 {
 					rx := f64(wx - region.origin.x) + 0.5
@@ -1938,7 +1946,7 @@ water_step_chunk_simd :: proc(wt: ^Water, src, _dst: ^Water_Bank, work_idx: int,
 						sigma := 0.35 * frac * frac
 						c_eff := math.sqrt(WATER_GRAVITY * min(max(h_v, h0), WATER_H_EFF_MAX))
 						h_target := h0
-						if wt.coastal_swash_enabled && h0 >= 2.0 {
+						if wt.coastal_swash_enabled && h0 >= 2.0 && h0 <= 6.0 {
 							wx_f, wz_f := f32(cx*CHUNK + i32(col)), f32(cz*CHUNK + i32(lz))
 							proj := wx_f*wt.swell_dir.x + wz_f*wt.swell_dir.y
 							h_target = max(h0 + wt.swell_amp*math.sin(swell_k*proj - swell_phase1), 0)
@@ -2047,7 +2055,7 @@ water_step_chunk_simd :: proc(wt: ^Water, src, _dst: ^Water_Bank, work_idx: int,
 				max_dq = max(max_dq, max(abs(qx_v - qx_old), abs(qz_v - qz_old)))
 				if h_v > 0 do any_wet = true
 				if all_calm {
-					if (flags & WF_SEA == 0) || (flags & WF_ROOF != 0) || h_v < 1.5 ||
+					if (flags & WF_SEA == 0) || (flags & WF_ROOF != 0) || h_v < 5.0 ||
 					   abs(fl + h_v - SEA_SURFACE) > 0.001 || max(abs(qx_v), abs(qz_v)) > 1e-4 {
 						all_calm = false
 					}
@@ -3142,7 +3150,7 @@ calm_at :: proc(wt: ^Water, x, z: i32) -> bool {
 	dt := rb.tiles[s]
 	if dt == nil do return false
 	k := water_local(x & (CHUNK - 1), z & (CHUNK - 1))
-	if (st.flags[k] & WF_SEA) == 0 || dt.h[k] < 1.5 do return false
+	if (st.flags[k] & WF_SEA) == 0 || dt.h[k] < 5.0 do return false
 	for dz in i32(-1)..=1 do for dx in i32(-1)..=1 {
 		wx, wz := x + dx, z + dz
 		ncx, ncz := wx >> CHUNK_SHIFT, wz >> CHUNK_SHIFT

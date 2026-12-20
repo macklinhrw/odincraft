@@ -1,6 +1,8 @@
 package main
 
+import "core:os"
 import "core:testing"
+import sdl "vendor:sdl3"
 
 @(test)
 video_capture_defaults :: proc(t: ^testing.T) {
@@ -139,4 +141,142 @@ movie_camera :: proc(t: ^testing.T) {
 		movie_move(&m, &at, &yaw, 0, -90)
 	}
 	testing.expect(t, abs(yaw + 1.5707963) < 1e-5)
+}
+
+@(test)
+surf_option_toggle :: proc(t: ^testing.T) {
+	def := options({})
+	testing.expect(t, def.surf)
+	off := options({"--no-surf"})
+	testing.expect(t, !off.surf)
+	on := options({"--no-surf", "--surf"})
+	testing.expect(t, on.surf)
+}
+
+@(test)
+water_caps_and_meniscus :: proc(t: ^testing.T) {
+	// Synthetic 32x32 chunk with a stone basin at y=0..6 and standing water from floor=2 to surface=7.
+	w: World
+	water_init(&w.water, nil)
+	defer water_destroy(&w.water)
+
+	c := new(Chunk)
+	defer {
+		delete(c.blocks)
+		free(c)
+	}
+	c.key = {0, 0, 0}
+	c.ready = true
+	c.y_base = 0
+	c.h = 10
+	c.blocks = make([]Mat, P*P*int(c.h))
+	// Stone floor y=0..1 and basin walls at x=3, x=8, z=3, z=8 up to y=7.
+	for y in i32(0)..<c.h {
+		for z in i32(0)..<P {
+			for x in i32(0)..<P {
+				wx, wz := x - 1, z - 1
+				wall := (wx == 3 || wx == 8 || wz == 3 || wz == 8) && wx >= 3 && wx <= 8 && wz >= 3 && wz <= 8 && y <= 7
+				floor_b := y < 2
+				c.blocks[int(x) + int(z)*P + int(y)*P*P] = .Stone if (floor_b || wall) else .Air
+			}
+		}
+	}
+	w.chunks[c.key] = c
+	defer delete(w.chunks)
+
+	b: Built
+	b.key = c.key
+	b.floor = make([]f32, WATER_CELLS)
+	b.hold  = make([]f32, WATER_CELLS)
+	b.sea   = make([]bool, WATER_CELLS)
+	b.still = make([]bool, WATER_CELLS)
+	b.roof  = make([]bool, WATER_CELLS)
+	defer {
+		delete(b.floor); delete(b.hold); delete(b.sea); delete(b.still); delete(b.roof)
+	}
+	for z in i32(0)..<CHUNK {
+		for x in i32(0)..<CHUNK {
+			k := int(z*CHUNK + x)
+			in_basin := x >= 4 && x <= 7 && z >= 4 && z <= 7
+			b.floor[k] = 2 if in_basin else 8
+			b.hold[k]  = 7 if in_basin else NO_WATER
+			b.still[k] = in_basin
+		}
+	}
+	water_load(&w.water, c, &b)
+
+	// Cut plane at y=5 slices cleanly through the 5 m deep basin (floor=2, surface=7 -> sub_depth=2).
+	g: Gpu
+	g.water_caps_level = min(i32)
+	quads := make([dynamic]Water_Cap_Quad, context.temp_allocator)
+	rebuilt := water_caps_build(&g, &w, 5, true, &quads)
+	defer delete(g.water_cap_list)
+	testing.expect(t, rebuilt)
+	testing.expect(t, len(g.water_cap_list) == 1)
+	testing.expect(t, len(quads) > 0)
+
+	// Verify total covered area is exactly 4x4 = 16 cells and edge cells carry solid meniscus bits.
+	total_area := f32(0)
+	saw_north, saw_south, saw_west, saw_east := false, false, false, false
+	for q in quads {
+		total_area += q.meta.w
+		testing.expect(t, abs(q.pos_depth.y - 5.0) < 1e-4)
+		testing.expect(t, abs(q.pos_depth.w - 2.0) < 1e-4)
+		mask := u32(q.meta.y)
+		if (mask & 1) != 0 do saw_east = true
+		if (mask & 2) != 0 do saw_west = true
+		if (mask & 4) != 0 do saw_south = true
+		if (mask & 8) != 0 do saw_north = true
+	}
+	testing.expect(t, abs(total_area - 16.0) < 1e-4)
+	testing.expect(t, saw_north && saw_south && saw_west && saw_east)
+}
+
+@(test)
+gpu_pipelines_and_compute_init :: proc(t: ^testing.T) {
+	// Verify all Tier 0-2 graphics pipelines, linear HDR RGBA16F + g.sdr, water optical textures,
+	// toroidal 1024^2 textures, and compute pipelines (FFT + ripple + secondary + spray) initialize cleanly.
+	when ODIN_OS == .Linux {
+		spv_probe := os.exists("build/spirv/cs_fft_vert.spv")
+		if !spv_probe do return
+		sdl.SetHint(sdl.HINT_VIDEO_DRIVER, "offscreen")
+	}
+	if !sdl.Init({.VIDEO}) do return
+	defer sdl.Quit()
+
+	win := sdl.CreateWindow("OdinCraft Test", 256, 256, {.HIDDEN})
+	testing.expect(t, win != nil)
+	if win == nil do return
+	defer sdl.DestroyWindow(win)
+
+	g: Gpu
+	gpu_init(&g, win)
+	resize(&g, 256, 256)
+
+	testing.expect(t, g.color != nil && g.scene != nil && g.sdr != nil && g.depth != nil)
+	testing.expect(t, g.wave_atlas != nil && g.caustic_tex != nil && g.foam_atlas != nil && g.porosity_lut != nil)
+	testing.expect(t, g.water_floor != nil && g.water_dyn != nil && g.water_flags != nil)
+	testing.expect(t, g.water_sub_floor != nil && g.water_sub_depth != nil)
+	testing.expect(t, g.pool != nil && g.river != nil && g.water != nil && g.water_cap != nil && g.falls != nil && g.mist != nil)
+	testing.expect(t, g.cs_fft_spectrum != nil && g.cs_fft_horiz != nil && g.cs_fft_vert != nil)
+	testing.expect(t, g.cs_ripple_step != nil && g.cs_secondary_advect != nil && g.cs_spray_particles != nil)
+
+	// Smoke-dispatch all Tier 2 compute kernels (3-cascade FFT, 512^2 ripple & secondary) and wait on fence.
+	cmd := sdl.AcquireGPUCommandBuffer(g.dev)
+	testing.expect(t, cmd != nil)
+	v := View{dt = 1.0/60.0, surf = true}
+	run_water_compute(&g, cmd, v, water_clock_phases(1.0), {0.7071, -0.7071}, 0.25, 0, 0)
+	fence := sdl.SubmitGPUCommandBufferAndAcquireFence(cmd)
+	testing.expect(t, fence != nil)
+	if fence != nil {
+		testing.expect(t, sdl.WaitForGPUFences(g.dev, true, &fence, 1))
+		sdl.ReleaseGPUFence(g.dev, fence)
+	}
+	testing.expect(t, g.fft_ready && g.ripple_inited)
+
+	delete(g.clear_floor)
+	delete(g.clear_dyn)
+	delete(g.clear_flags)
+	delete(g.clear_sub_depth)
+	sdl.DestroyGPUDevice(g.dev)
 }

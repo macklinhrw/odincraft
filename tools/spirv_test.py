@@ -516,25 +516,49 @@ kernel void cs_spray_particles(
 
 
 def test_f_existing_shaders_metal_regression():
-    """(f) All 16 existing entry points in src/shaders.metal compile cleanly with exact bindings."""
+    """(f) All 30 entry points in src/shaders.metal compile cleanly with exact bindings."""
     repo_root = Path(__file__).resolve().parent.parent
     metal_src = (repo_root / "src/shaders.metal").read_text()
     res = compile_and_inspect(metal_src)
     expected_entries = {
         "vs_terrain", "vs_shadow", "fs_shadow", "fs_terrain",
         "vs_plant", "fs_plant", "vs_box", "fs_box",
-        "vs_screen", "fs_sky", "fs_clouds",
-        "vs_water", "vs_river", "vs_pool", "fs_water", "fs_present",
+        "vs_screen", "fs_sky", "fs_clouds", "fs_present",
+        "vs_pool", "fs_pool", "vs_river", "fs_river",
+        "vs_water", "fs_sea", "vs_water_cap", "fs_water_cap",
+        "vs_falls", "fs_falls", "vs_mist", "fs_mist",
+        "cs_fft_spectrum", "cs_fft_horiz", "cs_fft_vert",
+        "cs_ripple_step", "cs_secondary_advect", "cs_spray_particles",
     }
     assert set(res.keys()) == expected_entries, f"Entry mismatch: {set(res.keys())}"
     assert res["vs_terrain"][2]["bindings"] == {"f": (1, 0), "d": (1, 1)}
+    assert res["vs_pool"][2]["bindings"] == {
+        "water_floor": (0, 0), "water_dyn": (0, 1), "water_flags": (0, 2),
+        "fft_disp": (0, 3), "lifted": (0, 4), "f": (1, 0), "d": (1, 1),
+    }
+    assert res["vs_mist"][2]["bindings"] == {"particles": (0, 0), "f": (1, 0), "d": (1, 1)}
     assert res["fs_terrain"][2]["bindings"] == {
         "f": (3, 0), "shadow_map": (2, 0), "blocks": (2, 1), "lifted": (2, 2), "seen": (2, 3),
+        "water_floor": (2, 4), "water_dyn": (2, 5), "water_flags": (2, 6),
+        "water_sub_floor": (2, 7), "water_sub_depth": (2, 8), "caustics": (2, 9),
+        "porosity_lut": (2, 10), "secondary": (2, 11),
     }
-    assert res["fs_water"][2]["bindings"] == {
-        "f": (3, 0), "simulated": (2, 0), "lifted": (2, 1), "seen": (2, 2), "shadow_map": (2, 3),
+    assert res["fs_pool"][2]["bindings"] == {
+        "f": (3, 0), "lifted": (2, 0), "seen": (2, 1), "shadow_map": (2, 2),
+        "wave_atlas": (2, 3), "foam_atlas": (2, 4), "water_floor": (2, 5),
+        "fft_disp": (2, 6), "fft_grad": (2, 7), "ripple_cur": (2, 8), "secondary": (2, 9),
     }
     assert res["fs_present"][2]["bindings"] == {"f": (3, 0), "scene": (2, 0)}
+    assert res["cs_fft_horiz"][2]["local_size"] == (256, 1, 1)
+    assert res["cs_fft_vert"][2]["local_size"] == (256, 1, 1)
+    assert res["cs_ripple_step"][2]["bindings"] == {
+        "ripple_prev": (0, 0), "water_floor": (0, 1), "water_dyn": (0, 2), "water_flags": (0, 3),
+        "impulses": (0, 4), "ripple_out": (1, 0), "u": (2, 0),
+    }
+    assert res["cs_spray_particles"][2]["bindings"] == {
+        "water_floor": (0, 0), "water_dyn": (0, 1), "emitters": (0, 2),
+        "particles": (1, 0), "u": (2, 0),
+    }
 
 
 def test_g_combined_multistage_file():

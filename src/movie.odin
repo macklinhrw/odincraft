@@ -85,7 +85,7 @@ movie_submit :: proc(m: ^Movie, g: ^Gpu, cmd: ^sdl.GPUCommandBuffer) {
 	if m.started && m.frame >= 0 {
 		buffer = m.staging[m.frame % 2]
 		pass := sdl.BeginGPUCopyPass(cmd)
-		sdl.DownloadFromGPUTexture(pass, {texture = g.scene, w = m.width, h = m.height, d = 1}, {transfer_buffer = buffer})
+		sdl.DownloadFromGPUTexture(pass, {texture = g.sdr, w = m.width, h = m.height, d = 1}, {transfer_buffer = buffer})
 		sdl.EndGPUCopyPass(pass)
 	}
 	fence := sdl.SubmitGPUCommandBufferAndAcquireFence(cmd)
