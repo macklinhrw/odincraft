@@ -135,8 +135,8 @@ plant_quad :: proc(x, y, z: i32, kind: Plant_Kind, wx, wz: i32, light: u16, slop
 
 // A flooded passage can lie under an intact forest floor.
 plant_drowned :: #force_inline proc(wt: ^Water, c: ^Chunk, q: Quad) -> bool {
-	i := water_cell(c.key.x*CHUNK + i32(q.x), c.key.z*CHUNK + i32(q.z))
-	return !wt.roof[i] && wt.depth[i] > GROUND_PLANTS[Plant_Kind(q.a & 0xFF)].wet + 0.1
+	depth, roof := water_plant_sample(wt, c.key.x*CHUNK + i32(q.x), c.key.z*CHUNK + i32(q.z))
+	return !roof && depth > GROUND_PLANTS[Plant_Kind(q.a & 0xFF)].wet + 0.1
 }
 
 // How many of a chunk's plants stand in more water than their row can.
@@ -145,28 +145,92 @@ plants_drowned :: proc(wt: ^Water, c: ^Chunk) -> (n: int) {
 	return
 }
 
-// Upload a chunk's plants, leaving out any standing in more water than its row can, so a plant
-// the simulated water has flooded goes. Returns how many were left out.
-plants_upload :: proc(dev: ^sdl.GPUDevice, c: ^Chunk, wt: ^Water) -> (drowned: int) {
-	kept := make([dynamic]Quad, 0, len(c.plants), context.temp_allocator)
-	for q in c.plants {
-		if plant_drowned(wt, c, q) do drowned += 1
-		else do append(&kept, q)
+Plant_Upload_Item :: struct {
+	chunk:   ^Chunk,
+	first:   int,
+	count:   int,
+	drowned: int,
+}
+
+Plant_Upload_Batch :: struct {
+	items: [dynamic]Plant_Upload_Item,
+	quads: [dynamic]Quad,
+}
+
+// Collect a chunk's surviving plants into `batch` if its drowned count changed.
+// Avoids allocating a GPU transfer buffer and submitting a separate command buffer per chunk.
+plants_collect_dirty :: proc(batch: ^Plant_Upload_Batch, wt: ^Water, c: ^Chunk) -> bool {
+	if len(c.plants) == 0 && c.drowned == 0 do return false
+	drowned := plants_drowned(wt, c)
+	if drowned == c.drowned do return false
+	first := len(batch.quads)
+	for q in c.plants do if !plant_drowned(wt, c, q) do append(&batch.quads, q)
+	append(&batch.items, Plant_Upload_Item{chunk = c, first = first, count = len(batch.quads) - first, drowned = drowned})
+	return true
+}
+
+plants_batch_bytes :: #force_inline proc(batch: ^Plant_Upload_Batch) -> u32 {
+	return u32(len(batch.quads)*size_of(Quad))
+}
+
+// Stage all collected plant quads contiguously into a caller-mapped transfer buffer at `offset`.
+plants_stage_batched :: proc(mapped: [^]u8, offset: u32, batch: ^Plant_Upload_Batch) -> u32 {
+	bytes := plants_batch_bytes(batch)
+	if bytes > 0 do copy(mapped[offset:offset + bytes], (cast([^]u8)raw_data(batch.quads))[:bytes])
+	return bytes
+}
+
+// Upload all collected dirty chunks' plant buffers inside an existing GPU copy pass.
+plants_upload_batched :: proc(dev: ^sdl.GPUDevice, pass: ^sdl.GPUCopyPass, staging: ^sdl.GPUTransferBuffer, offset: u32, batch: ^Plant_Upload_Batch) {
+	for item in batch.items {
+		c := item.chunk
+		if c.plant_buf != nil do sdl.ReleaseGPUBuffer(dev, c.plant_buf)
+		c.plant_buf, c.plant_count, c.drowned = nil, u32(item.count), item.drowned
+		if item.count == 0 do continue
+		size := u32(item.count*size_of(Quad))
+		c.plant_buf = sdl.CreateGPUBuffer(dev, {usage = {.VERTEX}, size = size})
+		sdl.UploadToGPUBuffer(pass, {staging, offset + u32(item.first*size_of(Quad))}, {c.plant_buf, 0, size}, false)
 	}
-	if c.plant_buf != nil do sdl.ReleaseGPUBuffer(dev, c.plant_buf)
-	c.plant_buf, c.plant_count = nil, u32(len(kept))
-	if len(kept) == 0 do return
-	n := u32(len(kept)*size_of(Quad))
-	c.plant_buf = sdl.CreateGPUBuffer(dev, {usage = {.VERTEX}, size = n})
-	staging := sdl.CreateGPUTransferBuffer(dev, {usage = .UPLOAD, size = n})
-	copy((cast([^]u8)sdl.MapGPUTransferBuffer(dev, staging, false))[:n], (cast([^]u8)raw_data(kept))[:n])
+}
+
+// Standalone single-command-buffer flush for a collected batch of dirty plant chunks.
+plants_flush_batch :: proc(dev: ^sdl.GPUDevice, batch: ^Plant_Upload_Batch) {
+	if len(batch.items) == 0 do return
+	bytes := plants_batch_bytes(batch)
+	if bytes == 0 {
+		for item in batch.items {
+			c := item.chunk
+			if c.plant_buf != nil do sdl.ReleaseGPUBuffer(dev, c.plant_buf)
+			c.plant_buf, c.plant_count, c.drowned = nil, 0, item.drowned
+		}
+		return
+	}
+	staging := sdl.CreateGPUTransferBuffer(dev, {usage = .UPLOAD, size = bytes})
+	mapped := cast([^]u8)sdl.MapGPUTransferBuffer(dev, staging, false)
+	plants_stage_batched(mapped, 0, batch)
 	sdl.UnmapGPUTransferBuffer(dev, staging)
 	cmd := sdl.AcquireGPUCommandBuffer(dev)
 	pass := sdl.BeginGPUCopyPass(cmd)
-	sdl.UploadToGPUBuffer(pass, {staging, 0}, {c.plant_buf, 0, n}, false)
+	plants_upload_batched(dev, pass, staging, 0, batch)
 	sdl.EndGPUCopyPass(pass)
 	_ = sdl.SubmitGPUCommandBuffer(cmd)
 	sdl.ReleaseGPUTransferBuffer(dev, staging)
+}
+
+// Upload a single chunk's plants, leaving out any standing in more water than its row can.
+// Prefer `plants_collect_dirty` + `plants_upload_batched` inside a shared copy pass.
+plants_upload :: proc(dev: ^sdl.GPUDevice, c: ^Chunk, wt: ^Water) -> (drowned: int) {
+	batch := Plant_Upload_Batch{
+		items = make([dynamic]Plant_Upload_Item, 0, 1, context.temp_allocator),
+		quads = make([dynamic]Quad, 0, len(c.plants), context.temp_allocator),
+	}
+	first := 0
+	for q in c.plants {
+		if plant_drowned(wt, c, q) do drowned += 1
+		else do append(&batch.quads, q)
+	}
+	append(&batch.items, Plant_Upload_Item{chunk = c, first = first, count = len(batch.quads), drowned = drowned})
+	plants_flush_batch(dev, &batch)
 	return
 }
 
