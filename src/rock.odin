@@ -830,15 +830,15 @@ Province_Info :: struct {
 }
 
 PROVINCES := [Province_Kind]Province_Info{
-	.Ocean_Floor       = {"oceanic crust",     "old arc lavas",          1.00, 0.55,  60,  8000, false, {0.16, 0.24, 0.36}},
-	.Coastal_Plain     = {"coastal plain",     "layered, gently tilted", 1.60, 0.35,  35, 14000, false, {0.82, 0.78, 0.52}},
-	.Sedimentary_Basin = {"sedimentary basin", "flat-bedded",            1.20, 0.45,  55, 12000, false, {0.72, 0.62, 0.38}},
-	.Limestone_Karst   = {"limestone karst",   "limestone platform",     0.85, 0.65,  45, 10000, false, {0.76, 0.80, 0.74}},
-	.Fold_Belt         = {"fold belt",         "folded belt",            0.78, 0.85, 380,  4500, true,  {0.58, 0.46, 0.36}},
-	.Granite_Batholith = {"granite batholith", "granite massif",         0.52, 1.05, 120,  9000, false, {0.80, 0.46, 0.46}},
-	.Volcanic_Arc      = {"volcanic arc",      "lava and ash",           0.82, 0.80, 140,  6000, false, {0.42, 0.28, 0.34}},
-	.Flood_Basalt      = {"flood basalt",      "lava plateau",           0.68, 0.75,  35, 14000, false, {0.34, 0.30, 0.36}},
-	.Craton_Shield     = {"cratonic shield",   "metamorphic shield",     0.62, 0.78, 420,  6000, true,  {0.54, 0.40, 0.58}},
+	.Ocean_Floor       = {"oceanic crust",     "old arc lavas",          1.00, 0.50,  60,  8000, false, {0.16, 0.24, 0.36}},
+	.Coastal_Plain     = {"coastal plain",     "layered, gently tilted", 2.60, 0.22,  25, 16000, false, {0.82, 0.78, 0.52}},
+	.Sedimentary_Basin = {"sedimentary basin", "flat-bedded",            2.00, 0.45,  45, 14000, false, {0.72, 0.62, 0.38}},
+	.Limestone_Karst   = {"limestone karst",   "limestone platform",     0.85, 0.88,  45, 10000, false, {0.76, 0.80, 0.74}},
+	.Fold_Belt         = {"fold belt",         "folded belt",            0.62, 1.15, 420,  4500, true,  {0.58, 0.46, 0.36}},
+	.Granite_Batholith = {"granite batholith", "granite massif",         0.45, 1.25, 140,  9000, false, {0.80, 0.46, 0.46}},
+	.Volcanic_Arc      = {"volcanic arc",      "lava and ash",           0.65, 1.10, 160,  6000, false, {0.42, 0.28, 0.34}},
+	.Flood_Basalt      = {"flood basalt",      "lava plateau",           0.60, 1.05,  35, 14000, false, {0.34, 0.30, 0.36}},
+	.Craton_Shield     = {"cratonic shield",   "metamorphic shield",     0.68, 0.90, 420,  6000, true,  {0.54, 0.40, 0.58}},
 }
 
 World_Rocks :: struct {
@@ -1033,23 +1033,44 @@ rock_at_world :: proc(wx, wz, y: f64, cell: f64 = 1) -> Mat {
 }
 
 // Fast rock erodibility and slope limit at known-world km (e, s) and elevation y, aligned to
-// local tectonic strike. Drives differential erosion (hard ridges vs soft valleys) in macro forming.
+// local tectonic strike. Drives differential erosion across continental provinces:
+//   - Fold belts & shields: asymmetric cuesta/hogback hard/soft bands along strike
+//   - Sedimentary basins & flood basalts: horizontal hard-cap / soft-shale beds (mesas, traps & canyons)
+//   - Limestone karst: resistant plateau beds cut by soluble fracture corridors
 world_rock_erodibility :: proc(e, s, y: f32, strike: [2]f32, prov: Province_Kind) -> (erodes, limit: f32) {
 	p := PROVINCES[prov]
 	erodes, limit = p.erode_scale, p.slope_limit
-	// Strike-parallel alternating hard/soft stratigraphy in fold belts and metamorphic shields
-	// creates genuine Appalachian/Zagros/Alpine ridge-and-valley geomorphology.
+	wx, wz := f64(e)*1000, f64(s)*1000
 	if p.ridged {
 		across := e*(-strike.y) + s*strike.x   // km across tectonic strike
 		along := e*strike.x + s*strike.y
-		warp := 2.4*fbm(f64(e)*1000, f64(s)*1000, 32_000, 512, 2, world_seed + 4440)
-		// Alternating resistant quartzite/sandstone bands (0.55x erosion) and softer slate/shale (1.55x erosion).
-		band := math.sin(2*math.PI*(across + warp)/7.5 + 0.0018*y + 0.4*math.sin(along/18.0))
-		erodes *= math.lerp(f32(1.45), f32(0.55), 0.5 + 0.5*band)
-		limit *= math.lerp(f32(0.85), f32(1.20), 0.5 + 0.5*band)
+		warp := 2.2*fbm(wx, wz, 28_000, 512, 2, world_seed + 4440)
+		// Asymmetric sawtooth-like hogback/cuesta stratigraphy (5.2 km wavelength) on upland ranges,
+		// softening on low foreland piedmont aprons (<350 m) so alluvial plains grade flat.
+		upland := smoothstep(180, 520, y)
+		ph := (across + warp)/5.2 + 0.0014*y + 0.35*math.sin(along/16.0)
+		frac := ph - math.floor(ph)
+		hard_w := smoothstep(0.05, 0.28, frac)*(1 - smoothstep(0.42, 0.78, frac))*upland
+		erodes *= math.lerp(f32(1.75), f32(0.52), hard_w)
+		limit *= math.lerp(f32(0.70), f32(1.18), hard_w)
+	} else if prov == .Sedimentary_Basin || prov == .Flood_Basalt {
+		// Horizontal / gently domed stratigraphy: resistant sandstone or basalt trap caprock
+		// over softer shale carves flat-topped mesas & canyons on uplands (>350 m), while keeping
+		// low sedimentary basins easily erodible so broad flat <1° plains & floodplains form.
+		bed_thick := f32(180) if prov == .Flood_Basalt else f32(220)
+		dome := 110*fbm(wx, wz, 42_000, 512, 2, world_seed + 4442)
+		cap := 0.5 + 0.5*math.sin(2*math.PI*(y + dome)/bed_thick)
+		upland_cap := smoothstep(120, 380, y) if prov == .Flood_Basalt else smoothstep(320, 620, y)
+		cap_hard := smoothstep(0.55, 0.85, cap)*upland_cap
+		erodes *= math.lerp(f32(1.45), f32(0.52), cap_hard)
+		limit *= math.lerp(f32(0.65), f32(1.30), cap_hard)
+	} else if prov == .Limestone_Karst {
+		joint := abs(fbm(wx, wz, 14_000, 512, 2, world_seed + 4444))
+		erodes *= math.lerp(f32(1.55), f32(0.58), smoothstep(0.06, 0.25, joint))
+		limit *= math.lerp(f32(0.85), f32(1.22), smoothstep(0.06, 0.25, joint))
 	} else {
-		vary := fbm(f64(e)*1000, f64(s)*1000, 18_000, 512, 2, world_seed + 4445)
-		erodes *= math.exp(0.28*vary)
+		vary := fbm(wx, wz, 16_000, 512, 2, world_seed + 4445)
+		erodes *= math.exp(0.32*vary)
 	}
 	return
 }

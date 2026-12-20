@@ -324,63 +324,44 @@ known_read :: proc() {
 			thick_base := sample_bicubic(kp.rth, RN, RN, u, v, 1.5)
 			o.thick = thick_base
 
-			// C1-continuous Earth hypsometric shaping: broadens shallow continental shelves
-			// (-200..0 m) and lush lowland coastal plains/basins (0..550 m), amplifies thickened
-			// orogens into realistic mountain belts, and gently compresses extreme plateau ceilings
-			// so carved alpine valleys stay legible between snow-capped ridges.
-			h_hypso := h_base*(0.34 + 0.80*smoothstep(750, 2850, h_base)) if h_base > 0 else h_base*(0.34 + 0.66*smoothstep(-350, -2500, h_base))
-			if h_hypso > 2250 do h_hypso = 2250 + (h_hypso - 2250)*0.65
+			// C1-continuous Earth hypsometric shaping: preserves broad continental coastal plains and
+			// interior basins (0..650 m) without creating artificially flat wide outer shelves,
+			// amplifies thickened orogens into true 3-4.3 km alpine belts, and gently tapers broad
+			// 32 km massif bulges above 1,650 m before Stage 1-3 uplift & incision.
+			h_hypso := h_base*(0.66 + 0.34*smoothstep(750, 2500, h_base)) if h_base > 0 else h_base*(0.37 + 0.63*smoothstep(-350, -2500, h_base))
+			if h_hypso > 1600 do h_hypso = 1600 + (h_hypso - 1600)*0.32
 
-			// Organic warped radial rim margin applied BEFORE fractal coastline & mountain relief
-			// so edge-approaching continents step gracefully through foothills, plains, shelf and
-			// slope into ocean before ±500 km — with zero flat edges, square hooks or corner scraps.
+			// Allow true continental margins to extend naturally to 1-2 window edges (like real
+			// PNW and Patagonia — continent.odin routes continental edge exits cleanly via MACRO_OUT).
+			// Apply only a gentle noise-amplitude fade in the outermost 2% border so no noise spike
+			// touches row 0/499.
 			ex, sz := f64(e), f64(s)
 			nx, ny := e/(WINDOW/2), s/(WINDOW/2)
-			r_rad := math.hypot(nx, ny)
 			r_edge := max(abs(nx), abs(ny))
-			rim: f32
-			if r_rad > 0.40 || r_edge > 0.85 {
-				m_warp := 0.21*fbm(ex, sz, 360, 0, 2, world_seed + 401) +
-					0.08*fbm(ex, sz, 120, 0, 3, world_seed + 402) +
-					0.03*fbm(ex, sz, 40, 0, 3, world_seed + 403)
-				r_in := clamp(0.65 + m_warp, 0.38, 0.87)
-				r_out := min(0.95, r_in + 0.34)
-				rim = smoothstep(r_in, r_out, r_rad)
-				rim = max(rim, smoothstep(0.91, 0.985, r_edge))
-				if rim > 0 {
-					target := -2400 - 1100*rim
-					if h_hypso > target {
-						h_new := math.lerp(h_hypso, target, rim)
-						o.thick = max(7, o.thick + (h_new - h_hypso)/220)
-						h_hypso = h_new
-						if h_hypso < -2200 && o.thick < BUOYANT do o.cont = false
-					}
-				}
-			}
-			edge_fade := 1 - smoothstep(0.90, 0.985, r_edge)
+			edge_fade := 1 - smoothstep(0.95, 0.995, r_edge)
 
 			// Multi-scale geologically-grounded relief in continuous world km coordinates
-			// (no per-cell quaternion seams): broad interior basins & uplands, strike-aligned
-			// folded orogenic belts, intricate fractal bays/peninsulas/shelves, and fine grain.
-			land_w := smoothstep(-900, 120, h_hypso)*edge_fade
+			// (no per-cell quaternion seams): flat broad sedimentary basins/coastal plains,
+			// strike-aligned folded orogenic belts, and realistic fractal coasts (not Swiss-cheese).
+			land_w := smoothstep(-750, 120, h_hypso)*edge_fade
 			shelf_w := smoothstep(-2200, -150, h_hypso)*edge_fade
 			basin_n := fbm(ex, sz, 270, 0, 3, world_seed + 201)
 			upland_n := fbm(ex, sz, 150, 0, 3, world_seed + 205)
-			// Carve broad lowland sedimentary basins and gentle upland shields across cratons.
-			plain_w := land_w*(1 - smoothstep(38, 46, o.thick))
-			relief := plain_w*(300*basin_n + 160*upland_n)
+			// Keep sedimentary basins and coastal plains broad and genuinely low-relief (<1° plains).
+			plain_w := land_w*(1 - smoothstep(35, 42, o.thick))
+			relief := plain_w*(75*basin_n + 30*upland_n)
 
 			// Tectonic mountain-building weight: active collisions, volcanic cordilleras, thickened
 			// crust and uplifting belts, plus eroded ancient fold-belt spines across upland cratons.
-			ancient_hi := smoothstep(0.08, 0.62, basin_n + 0.55*upland_n)*land_w*0.44
+			ancient_hi := smoothstep(0.24, 0.72, basin_n + 0.55*upland_n)*land_w*0.16
 			orogen := clamp(
-				smoothstep(34.0, 48.0, o.thick)*1.05 +
-				0.60*smash_s*land_w +
-				0.55*smoothstep(115, 0, abs(o.front))*f32(int(o.cont))*edge_fade +
-				0.35*smoothstep(0.15, 1.2, o.rising)*land_w +
+				smoothstep(35.0, 46.5, o.thick)*0.95 +
+				0.55*smash_s*land_w +
+				0.50*smoothstep(95, 0, abs(o.front))*f32(int(o.cont))*edge_fade +
+				0.35*smoothstep(0.20, 1.1, o.rising)*land_w +
 				ancient_hi,
-				0, 1.45,
-			)*(1 - 0.85*rim)
+				0, 1.25,
+			)
 			if orogen > 0.01 {
 				st_len := math.hypot(stx, sty)
 				aniso := clamp(st_len/(stm + 0.06), 0, 1)
@@ -400,34 +381,30 @@ known_read :: proc() {
 					wk := 0.375 + 0.5*cos2 + 0.125*cos4
 					along := be*f64(COS_A[k]) + bs*f64(SIN_A[k])
 					across := -be*f64(SIN_A[k]) + bs*f64(COS_A[k])
-					rk := ridge2(along*0.36, across, 52, 4, world_seed + 220 + u32(k)*11)
+					rk := ridge2(along*0.36, across, 48, 4, world_seed + 220 + u32(k)*11)
 					strike_ridge += wk*rk
 					w_total += wk
 				}
 				strike_ridge /= w_total
-				spur := ridge2(be, bs, 30, 4, world_seed + 260)
-				relief += orogen*(1650*(math.pow(max(strike_ridge, 0), 1.15) - 0.31) + 450*(spur - 0.42))
+				spur := ridge2(be, bs, 18, 4, world_seed + 260)
+				relief += orogen*(260*(math.pow(max(strike_ridge, 0), 1.12) - 0.30) + 230*(spur - 0.42))
 			}
 
-			// Intricate fractal coastlines (sweeping gulfs, bays, peninsulas, capes, shelf islands)
-			// across 175..6 km scales, gently warped so bays and headlands hook naturally.
-			ce := ex + f64(18*fbm(ex, sz, 85, 0, 2, world_seed + 271))
-			cs := sz + f64(18*fbm(ex, sz, 85, 0, 2, world_seed + 272))
-			coast_band := math.exp(-math.pow((h_hypso + 60)/780, 2))*edge_fade
+			// Realistic fractal coastlines modulated by tectonic regime without over-fragmenting
+			// interior landmasses into narrow Swiss-cheese strips (keeps compactness ~2.5-4.5 and
+			// preserves full continental drainage density).
+			ce := ex + f64(14*fbm(ex, sz, 85, 0, 2, world_seed + 271))
+			cs := sz + f64(14*fbm(ex, sz, 85, 0, 2, world_seed + 272))
+			coast_band := math.exp(-math.pow((h_hypso + 35)/680, 2))*edge_fade
 			gulf_n := fbm(ce, cs, 175, 0, 2, world_seed + 277)
 			coast_n := fbm(ce, cs, 88, 0, 5, world_seed + 281)
 			abyss_n := fbm(ex, sz, 150, 0, 3, world_seed + 289)
-			fine_n := fbm(ex, sz, 16, 0, 3, world_seed + 295)
+			fine_n := fbm(ex, sz, 14, 0, 3, world_seed + 295)
 			trench_calm := smoothstep(0, 120, o.slab)
-			relief += coast_band*(200*gulf_n + 320*coast_n) + 125*shelf_w*coast_n + 150*(1 - shelf_w)*trench_calm*abyss_n + (90*land_w + 145*orogen + 30)*fine_n
+			active_coast := smoothstep(0.14, 0.72, o.rising)*195
+			relief += coast_band*(72*gulf_n + 72*coast_n + active_coast) + 40*shelf_w*coast_n + 135*(1 - shelf_w)*trench_calm*abyss_n + (10*land_w + 105*orogen + 10)*fine_n
 
-			h := h_hypso + relief
-			// Final deep-edge guard ensures no fractal cape ever pokes into the outer 10 km border.
-			if r_edge > 0.93 {
-				g_t := smoothstep(0.93, 0.99, r_edge)
-				h = min(h, math.lerp(h, -2200, g_t))
-			}
-			o.h = h
+			o.h = h_hypso + relief
 		}
 	})
 	for v in r.volcanoes do if !v.gone && v.built > 0 && km(v.at, r.window) < WINDOW {
