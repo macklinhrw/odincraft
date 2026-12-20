@@ -291,18 +291,45 @@ KINDS := [?]Kind{
 	},
 }
 
+Lattice :: struct {
+	origin: [2]f64,   // world-space (wx, wz) of the grid's (0, 0) corner
+	step:   f64,      // metres per cell (64, 32, 16)
+	cell0:  [2]i32,   // global integer lattice index of cell (0, 0)
+}
+
 Region :: struct {
-	kind:     string,
-	size:     f64,      // metres along a side; the region's rim is always sea
-	origin:   [2]i32,   // where its middle lies in the world; everything in it is stored relative to that
-	latitude: f64,      // degrees north the island's climate follows (climate.odin), which the sun's path and the land's sunlight both read
-	climate:  Climate,  // its base climate, from that latitude and the sea round it
-	shape:    Shape(f64),
-	strike:   [2]f64,   // unit vector along the range, east and south
-	story:    ^Story,
-	history:  []Phase(f32),
-	vents:    [dynamic]Vent,   // in the order they open
-	features: [dynamic]Feature,   // what events made, in the order they were made (events.odin)
+	kind:         string,
+	size:         f64,      // metres along a side; the region's rim is always sea on an island
+	origin:       [2]i32,   // where its middle lies in the world; everything in it is stored relative to that
+	on_continent: bool,     // true for a 4,096 m walkable continental tile (continents.odin)
+	tile_key:     [2]i32,   // integer tile coordinates (tx, tz) when on_continent
+	core_lo:      [2]f64,   // world-space owned core bounds [core_lo, core_hi) when on_continent
+	core_hi:      [2]f64,
+	latitude:     f64,      // degrees north the island's climate follows (climate.odin), which the sun's path and the land's sunlight both read
+	climate:      Climate,  // its base climate, from that latitude and the sea round it
+	shape:        Shape(f64),
+	strike:       [2]f64,   // unit vector along the range, east and south
+	story:        ^Story,
+	history:      []Phase(f32),
+	vents:        [dynamic]Vent,   // in the order they open
+	features:     [dynamic]Feature,   // what events made, in the order they were made (events.odin)
+}
+
+// World-space coordinates and seed for procedural hashing on continental tiles; region-local on islands.
+hash_pos :: #force_inline proc(x, z: f64) -> (f64, f64) {
+	if region != nil && region.on_continent do return x + f64(region.origin.x), z + f64(region.origin.y)
+	return x, z
+}
+hash_block :: #force_inline proc(bx, bz: i32) -> (i32, i32) {
+	if region != nil && region.on_continent do return bx + region.origin.x, bz + region.origin.y
+	return bx, bz
+}
+hash_seed :: #force_inline proc() -> u32 {
+	return world_seed if (region != nil && region.on_continent) else seed
+}
+grid_world_cell :: #force_inline proc(g: ^Grid, c: int) -> (gx, gz: i32) {
+	if region != nil && region.on_continent do return g.at.cell0.x + i32(c%g.n), g.at.cell0.y + i32(c/g.n)
+	return i32(c%g.n), i32(c/g.n)
 }
 
 // A vent, drawn from its phase's ranges.
@@ -494,43 +521,51 @@ record_phases :: proc(kind: ^Kind, record: ^Record, plan: []Phase(f32), shape: ^
 }
 
 Grid :: struct {
-	n:      int,
-	d:      f32,            // cell size, metres
-	z:      []f32,          // ground elevation, over the sea as it stands now
-	fill:   []f32,          // elevation once hollows are filled: the surface water runs down
-	next:   []i32,          // the cell each land cell drains into, -1 for the sea or SINK for a crater floor
-	area:   []f32,          // land draining through each cell, m²
-	uplift: []f32,          // m/yr at the shape's full rate
-	sea:    []bool,
-	soft:   []f32,          // how easily the rock erodes, around 1, from one outcrop to the next
-	weathered: []f32,       // share of a shallow mantle weathered since the last cut, from 0 to 1
-	cut:    []f32,          // metres the sea has cut into a shore cell
-	load:   []f32,          // m³ of rock the water carries down through each cell in a step
-	face:   []f32,          // how many times steeper than on a hillside the ground stands, where the sea undercuts it
-	base:   []f32,          // height of the rock stack's base under each cell (rock.odin),
-	bodies: []Grid_Body,    // and any cover or body, where the island's rock has one the cells can hold; nil where not (grid_under)
-	jitter: [][2]f32,       // where each cell's node sits in its square, so flow has no favourite compass direction
-	seen:   []bool,
-	order:  [dynamic]i32,   // land cells from the shore upward
-	heap:   Heap,
-	lift:   f32,            // the share of the uplift in this phase
-	left:   f32,            // years of full uplift still to come
-	rise:   f32,            // metres the sea has still to rise
-	keep:   bool,           // the water that stands in a hollow is a lake, and the ground under it is left as it is
-	block:  []u8,           // where all the arrays above are kept
-	open:   []i32,          // the table of sea cells the coast reads, kept from step to step (sea_table),
-	reached: []i32,         // the last mouth whose silt reached each cell, numbered on the grid from 1 so it is never cleared,
-	mouths: i32,            // and the mouths so far
+	n:          int,
+	d:          f32,            // cell size, metres
+	at:         Lattice,        // global world-space lattice alignment (continental tiles)
+	holding:    ^Tile_Holding,  // neighbor band constraints during 4-color continental tile forming
+	inflows:    []Tile_Inflow,  // Macro upstream catchments entering a continental tile's rim
+	lake_floor: []f32,          // Macro continental lake surface elevation per cell, or NO_LAKE
+	z:          []f32,          // ground elevation, over the sea as it stands now
+	fill:       []f32,          // elevation once hollows are filled: the surface water runs down
+	next:       []i32,          // the cell each land cell drains into, -1 for the sea, SINK for a crater floor, ONWARD for an inland tile exit
+	area:       []f32,          // land draining through each cell, m²
+	uplift:     []f32,          // m/yr at the shape's full rate
+	sea:        []bool,
+	soft:       []f32,          // how easily the rock erodes, around 1, from one outcrop to the next
+	weathered:  []f32,          // share of a shallow mantle weathered since the last cut, from 0 to 1
+	cut:        []f32,          // metres the sea has cut into a shore cell
+	load:       []f32,          // m³ of rock the water carries down through each cell in a step
+	face:       []f32,          // how many times steeper than on a hillside the ground stands, where the sea undercuts it
+	base:       []f32,          // height of the rock stack's base under each cell (rock.odin),
+	bodies:     []Grid_Body,    // and any cover or body, where the island's rock has one the cells can hold; nil where not (grid_under)
+	jitter:     [][2]f32,       // where each cell's node sits in its square, so flow has no favourite compass direction
+	seen:       []bool,
+	order:      [dynamic]i32,   // land cells from the shore upward
+	heap:       Heap,
+	lift:       f32,            // the share of the uplift in this phase
+	left:       f32,            // years of full uplift still to come
+	rise:       f32,            // metres the sea has still to rise
+	keep:       bool,           // the water that stands in a hollow is a lake, and the ground under it is left as it is
+	block:      []u8,           // where all the arrays above are kept
+	open:       []i32,          // the table of sea cells the coast reads, kept from step to step (sea_table),
+	reached:    []i32,          // the last mouth whose silt reached each cell, numbered on the grid from 1 so it is never cleared,
+	mouths:     i32,            // and the mouths so far
 }
 
 // The finished land, read by the generator.
 Land :: struct {
-	n:     int,        // cells along a side at 16 m
-	z:     [5][]f32,   // elevation at 16 to 256 m cells, each the mean of the one finer
-	slope: []f32,      // steepness
-	wet:   []f32,      // 0 on ridges to 1 in valley floors
-	live:  []f32,      // 1 on ground a person could live on, else 0
-	grid:  ^Grid,      // the finest grid, kept for the river network
+	n:         int,        // cells along a side at 16 m
+	at:        Lattice,    // global world-space lattice of the kept 16 m grid
+	has_lakes: bool,       // true when any continental or slide lake is registered in land.lake
+	z:         [5][]f32,   // elevation at 16 to 256 m cells, each the mean of the one finer
+	slope:     []f32,      // steepness
+	wet:       []f32,      // 0 on ridges to 1 in valley floors
+	live:      []f32,      // 1 on ground a person could live on, else 0
+	grid:      ^Grid,      // the finest grid, kept for the river network
+	belt:      []f32,      // water surface of wide (>=32 m) continental river belts on the 16 m grid, or NO_WATER
+	belt_rise: []f32,      // seasonal flood rise (m) of continental river belts on the 16 m grid
 	// What a place on the land gives what grows there (land_local): on land cells only.
 	facing:  []f32,    // the bearing the ground falls toward, degrees from north
 	hump:    []f32,    // metres the ground stands over the mean ground in a square 208 m across; under it, a hollow
@@ -618,7 +653,7 @@ grid_make :: proc(n: int) -> ^Grid {
 			if rocks.cover == nil do g.soft[c] *= weak
 			u := rock_base(x, z, LAND_CELL)
 			g.base[c] = u.base
-			if g.bodies != nil do g.bodies[c] = {u.cover, u.roof, u.body, weak}
+			if g.bodies != nil do g.bodies[c] = {u.cover, u.roof, u.body, weak, u.prov}
 			g.z[c] = -2 - 60*smoothstep(0, 0.2, -s) + (SEA_BED + 62)*smoothstep(0.2, 0.5, -s)   // sea bed, falling away steeply as off a real high island
 			g.sea[c] = s <= 0
 			g.uplift[c] = uplift_at(x, z, s)
@@ -657,7 +692,7 @@ uplift_at :: proc(x, z: f64, s: f32) -> f32 {
 }
 
 grid_free :: proc(g: ^Grid) {
-	delete(g.block); delete(g.open); delete(g.reached); delete(g.order); delete(g.heap.items); delete(g.bodies)
+	delete(g.block); delete(g.open); delete(g.reached); delete(g.order); delete(g.heap.items); delete(g.bodies); delete(g.inflows); delete(g.lake_floor)
 	free(g)
 }
 
@@ -821,12 +856,20 @@ land_local :: proc(g: ^Grid) {
 
 	// Distance to the sea, nearest first: each cell takes the sea cell nearest a neighbour
 	// already reached, which is near enough the true nearest that no contour shows the grid.
+	// On continental tiles, initialize from the Macro continent's true coastal distance (never 1e9)
+	// and let Dijkstra refine locally from actual 16 m sea cells.
 	from := make([]i32, n*n, context.temp_allocator)   // the sea cell nearest each cell
 	heap_clear(&g.heap)
 	for c in 0..<n*n {
 		from[c] = i32(c)
-		if !g.sea[c] do land.inland[c] = 1e9
-		else do for o in OFFSETS {
+		if !g.sea[c] {
+			if region.on_continent {
+				at := middle_of(g, c)
+				land.inland[c] = max(continent_ground(at.x + f64(region.origin.x), at.y + f64(region.origin.y)).inland*1000, g.d)
+			} else {
+				land.inland[c] = 1e9
+			}
+		} else do for o in OFFSETS {
 			if x, y := c%n + o.x, c/n + o.y; x >= 0 && y >= 0 && x < n && y < n && !g.sea[y*n + x] {
 				heap_push(&g.heap, {0, i32(c)})
 				break
@@ -878,9 +921,26 @@ land_local :: proc(g: ^Grid) {
 	// drying in the lee. Cloud caps the ground where this passes the cloud base (`cloud_top`).
 	shared(n, rows(n), &l, proc(l: ^Local, lo, hi: int) {
 		g, n, wind := l.g, l.g.n, l.wind
-		for c in lo*n..<hi*n do for d := f32(0); d <= 400; d += g.d {
-			i, j := clamp(int(f32(c%n) + 0.5 + wind.x*d/g.d), 0, n - 1), clamp(int(f32(c/n) + 0.5 + wind.y*d/g.d), 0, n - 1)
-			land.lifted[c] = max(land.lifted[c], g.z[j*n + i] - d/4)
+		for c in lo*n..<hi*n {
+			if region.on_continent {
+				at := middle_of(g, c)
+				wx, wz := at.x + f64(region.origin.x), at.y + f64(region.origin.y)
+				land.lifted[c] = continent_ground(wx, wz).lifted
+			}
+			for d := f32(0); d <= 400; d += g.d {
+				fi, fj := int(math.floor(f32(c%n) + 0.5 + wind.x*d/g.d)), int(math.floor(f32(c/n) + 0.5 + wind.y*d/g.d))
+				h: f32
+				if fi >= 0 && fj >= 0 && fi < n && fj < n {
+					h = g.z[fj*n + fi]
+				} else if region.on_continent {
+					at := middle_of(g, c)
+					h = continent_height_at(at.x + f64(region.origin.x) + f64(wind.x*d), at.y + f64(region.origin.y) + f64(wind.y*d))
+				} else {
+					i, j := clamp(fi, 0, n - 1), clamp(fj, 0, n - 1)
+					h = g.z[j*n + i]
+				}
+				land.lifted[c] = max(land.lifted[c], h - d/4)
+			}
 		}
 	})
 	land_drained(g)
@@ -889,23 +949,40 @@ land_local :: proc(g: ^Grid) {
 		for ci in g.order[lo:hi] {
 			c := int(ci)
 			x, y := c%n, c/n
-			dx, dz := (g.z[c + 1] - g.z[c - 1])/(2*g.d), (g.z[c + n] - g.z[c - n])/(2*g.d)
+			x0, x1 := max(x - 1, 0), min(x + 1, n - 1)
+			y0, y1 := max(y - 1, 0), min(y + 1, n - 1)
+			dx := (g.z[y*n + x1] - g.z[y*n + x0])/(f32(max(x1 - x0, 1))*g.d)
+			dz := (g.z[y1*n + x] - g.z[y0*n + x])/(f32(max(y1 - y0, 1))*g.d)
 			land.facing[c] = math.mod(math.to_degrees(math.atan2(-dx, dz)) + 360, 360)
 			up := [3]f32{-dx, 1, -dz}/math.sqrt(dx*dx + dz*dz + 1)
 			for s in l.sky do land.sun[c] += max(up.x*s.x + up.y*s.y + up.z*s.z, 0)/l.flat
-			x0, y0, x1, y1 := max(x - HUMP, 0), max(y - HUMP, 0), min(x + HUMP + 1, n), min(y + HUMP + 1, n)
-			land.hump[c] = g.z[c] - f32((l.sums[y1*w + x1] - l.sums[y0*w + x1] - l.sums[y1*w + x0] + l.sums[y0*w + x0])/f64((x1 - x0)*(y1 - y0)))
+			hx0, hy0, hx1, hy1 := max(x - HUMP, 0), max(y - HUMP, 0), min(x + HUMP + 1, n), min(y + HUMP + 1, n)
+			land.hump[c] = g.z[c] - f32((l.sums[hy1*w + hx1] - l.sums[hy0*w + hx1] - l.sums[hy1*w + hx0] + l.sums[hy0*w + hx0])/f64((hx1 - hx0)*(hy1 - hy0)))
 			// Exposure: the steepest rise of the ground toward the wind within 300 m (Winstral's index),
 			// lower on a hump and higher in a hollow, and the salt off the first sea toward the wind, by
 			// the share of open sea in the kilometre beyond it, fading over a kilometre inland.
 			rise, salt, hit := f32(-1), f32(0), false
 			for d := g.d; d < 3000 && !(hit && d > 300); d += g.d if d < 300 else 2*g.d {
-				i, j := clamp(int(f32(x) + 0.5 + wind.x*d/g.d), 0, n - 1), clamp(int(f32(y) + 0.5 + wind.y*d/g.d), 0, n - 1)
-				if d <= 300 do rise = max(rise, (max(g.z[j*n + i], 0) - g.z[c])/d)
-				if g.sea[j*n + i] && !hit do salt, hit = share(open, n, i + ahead.x, j + ahead.y, fetch)*math.exp(-d/1000), true
+				fi, fj := int(math.floor(f32(x) + 0.5 + wind.x*d/g.d)), int(math.floor(f32(y) + 0.5 + wind.y*d/g.d))
+				if fi >= 0 && fj >= 0 && fi < n && fj < n {
+					if d <= 300 do rise = max(rise, (max(g.z[fj*n + fi], 0) - g.z[c])/d)
+					if g.sea[fj*n + fi] && !hit do salt, hit = share(open, n, fi + ahead.x, fj + ahead.y, fetch)*math.exp(-d/1000), true
+				} else if region.on_continent {
+					at := middle_of(g, c)
+					ms := continent_ground(at.x + f64(region.origin.x) + f64(wind.x*d), at.y + f64(region.origin.y) + f64(wind.y*d))
+					if d <= 300 do rise = max(rise, (max(ms.h, 0) - g.z[c])/d)
+					if ms.inland < 0 && !hit do salt, hit = clamp(-ms.inland/2.0, 0, 1)*math.exp(-d/1000), true
+				} else {
+					i, j := clamp(fi, 0, n - 1), clamp(fj, 0, n - 1)
+					if d <= 300 do rise = max(rise, (max(g.z[j*n + i], 0) - g.z[c])/d)
+					if g.sea[j*n + i] && !hit do salt, hit = share(open, n, i + ahead.x, j + ahead.y, fetch)*math.exp(-d/1000), true
+				}
 			}
 			land.exposed[c] = 1 - (1 - clamp(0.5 - 2*rise + land.hump[c]/40, 0, 1))*(1 - salt)
-			for o in OFFSETS do if g.sea[c + o.y*n + o.x] do land.swell[c] = exposure(open, n, x, y, fetch, ahead)
+			for o in OFFSETS {
+				nx, ny := x + o.x, y + o.y
+				if nx >= 0 && ny >= 0 && nx < n && ny < n && g.sea[ny*n + nx] do land.swell[c] = exposure(open, n, x, y, fetch, ahead)
+			}
 			// Soil gathers in hollows and where water collects, thins on humps and as the ground
 			// steepens toward what it holds, and lies deeper over weak rock, which weathers faster.
 			// Within a few metres of a stream the floods lay silt as well.
@@ -915,7 +992,7 @@ land_local :: proc(g: ^Grid) {
 			residual := (clamp(1 - land.hump[c]/12, 0.3, 2.5) + 1.5*land.wet[c])*(1 - 0.7*steep*steep)*weak*(0.55 + 0.45*g.weathered[c])
 			land.soil[c] = min(residual + 2*max(1 - land.above[c]/4, 0), 4)
 			// A slide's scar is bare rock and its debris rubble; soil weathers back on both with the years.
-			if s := land.slid[c]; abs(s) > 0.5 do land.soil[c] = min(land.soil[c], (0.3 if s > 0 else 0) + SOIL_GROWS*region.features[landslide.feature].age)
+			if s := land.slid[c]; abs(s) > 0.5 && landslide.feature < len(region.features) do land.soil[c] = min(land.soil[c], (0.3 if s > 0 else 0) + SOIL_GROWS*region.features[landslide.feature].age)
 		}
 	})
 	// The shore the waves work (step 15): each place within 48 m of it, on land or at sea, takes the
@@ -954,7 +1031,13 @@ land_drained :: proc(g: ^Grid) {
 	land.above, land.valley, land.table = make([]f32, g.n*g.n), make([]f32, g.n*g.n), make([]f32, g.n*g.n)
 	for ci in g.order {
 		c, r := int(ci), g.next[ci]
-		land.above[c] = 0 if g.area[c] >= CHANNEL_AREA || r == SINK else g.z[c] if r < 0 else g.z[c] - g.z[r] + land.above[r]
+		if r == ONWARD {
+			// Inland tile exit: height over stream is local relief above the outward valley, never height above sea.
+			out_h := tile_outward_h(g, c%g.n, c/g.n)
+			land.above[c] = 0 if g.area[c] >= CHANNEL_AREA else min(max(g.z[c] - out_h, 0), 25)
+		} else {
+			land.above[c] = 0 if g.area[c] >= CHANNEL_AREA || r == SINK else g.z[c] if r < 0 else g.z[c] - g.z[r] + land.above[r]
+		}
 		land.valley[c] = g.area[c] if g.area[c] >= CHANNEL_AREA || r < 0 else land.valley[r]
 		land.table[c] = SANK if r == SINK || r >= 0 && land.table[r] >= SANK || wear(g, c, g.z[c] - 0.5).runs < 0.5 else land.above[c]
 	}

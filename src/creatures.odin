@@ -95,7 +95,7 @@ creatures_make :: proc() {
 		c, r := int(ci), int(g.next[ci])
 		fauna.over[c] = -1
 		if r == SINK do fauna.barrier[c] = 1e4   // a crater floor: no stream joins it to the sea
-		if r < 0 do continue
+		if r == ONWARD || r < 0 do continue      // ONWARD continental tile exits are connected land/river, not a barrier
 		fauna.barrier[c], fauna.over[c] = fauna.barrier[r], fauna.over[r]
 		if tall[r] > fauna.barrier[c] do fauna.barrier[c], fauna.over[c] = tall[r], foot[r]
 	}

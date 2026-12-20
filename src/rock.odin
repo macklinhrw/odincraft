@@ -1,5 +1,6 @@
 package main
 
+import "base:runtime"
 import "core:fmt"
 import "core:math"
 import "core:sync"
@@ -319,12 +320,13 @@ Body :: struct {
 	key:   u32,
 }
 
-// A land cell's cover and body (Grid.bodies, land.odin).
-Grid_Body :: struct { cover, roof: f32, body: Mat, weak: f32 }
+// A land cell's cover, body and geological province (Grid.bodies, land.odin).
+Grid_Body :: struct { cover, roof: f32, body: Mat, weak: f32, prov: Province_Kind }
 
 // Whether the island's rock has a cover or a body wide enough for the land's cells to hold, so its
 // grids keep them beside the stack's base: a dike is narrower than a cell and drops out.
 rocks_held :: proc() -> bool {
+	if region != nil && region.on_continent do return true
 	if rocks.cover != nil do return true
 	for b in rocks.bodies do if b.what == .Plug || b.what == .Pluton || b.what == .Dike && f64(b.size) >= LAND_CELL/2 do return true
 	return false
@@ -334,17 +336,18 @@ rocks_held :: proc() -> bool {
 grid_under :: #force_inline proc(g: ^Grid, c: int) -> Under {
 	if g.bodies == nil do return {base = g.base[c], cover = NO_COVER, roof = NO_ROOF}
 	b := g.bodies[c]
-	return {base = g.base[c], cover = b.cover, roof = b.roof, body = b.body}
+	return {base = g.base[c], cover = b.cover, roof = b.roof, body = b.body, prov = b.prov}
 }
 
 // What a column holds under it (rock_base), from which the rock at any height is a lookup (rock_in).
 Under :: struct {
-	base:  f32,    // height of the stack's base: its tilt and folds, the ground the vents built, the faults' throws
-	cover: f32,    // height of the surface the cover lies on; NO_COVER where there is none
-	roof:  f32,    // top of the body standing in place of the beds; NO_ROOF where there is none, ROOF_ALL for a dike or plug
-	body:  Mat,    // what that body is
-	crush: bool,   // in a fault's crushed core, where at the nearest level the rock is broken (FORMS)
-	narrow: bool,  // a dike too thin to stand in the land grid
+	base:   f32,           // height of the stack's base: its tilt and folds, the ground the vents built, the faults' throws
+	cover:  f32,           // height of the surface the cover lies on; NO_COVER where there is none
+	roof:   f32,           // top of the body standing in place of the beds; NO_ROOF where there is none, ROOF_ALL for a dike or plug
+	body:   Mat,           // what that body is
+	crush:  bool,          // in a fault's crushed core, where at the nearest level the rock is broken (FORMS)
+	narrow: bool,          // a dike too thin to stand in the land grid
+	prov:   Province_Kind, // continental geological province when region.on_continent
 }
 
 Rocks :: struct {
@@ -574,6 +577,12 @@ fault_at :: proc(b: Body, x, z, cell: f64) -> (across, along: f64, share: f32) {
 // folds, the ground the vents built and the faults' throws), the surface a cover lies on, and the
 // body standing there. Bodies narrower than half a cell drop out, as `band` drops noise.
 rock_base :: proc(x, z, cell: f64) -> (u: Under) {
+	if region != nil && region.on_continent {
+		wx, wz := x + f64(region.origin.x), z + f64(region.origin.y)
+		prov, wu := world_rock_under(wx, wz, cell)
+		wu.prov = prov
+		return wu
+	}
 	fold := fbm(x, z, rocks.wave, cell, 2, seed + 303)
 	if rocks.ridge != {} do fold = f32(math.sin(2*math.PI*(x*rocks.ridge.x + z*rocks.ridge.y)/rocks.wave + 2*f64(fold)))   // parallel ridges, bent by the same noise
 	u = {base = f32(rocks.dip.x*x + rocks.dip.y*z) + rocks.fold*fold + drape_at(x, z), cover = NO_COVER, roof = NO_ROOF}
@@ -611,6 +620,7 @@ rock_base :: proc(x, z, cell: f64) -> (u: Under) {
 // How much faster water cuts the ground at a point than its rock alone says: up to three times
 // along a fault. Under a younger cover, apply it only when incision reaches the older beds.
 rock_weak :: proc(x, z: f64) -> (w: f32) {
+	if region != nil && region.on_continent do return 1
 	w = 1
 	for b in rocks.bodies do if b.what == .Fault {
 		across, _, share := fault_at(b, x, z, LAND_CELL)
@@ -632,6 +642,11 @@ drape_at :: proc(x, z: f64) -> f32 {
 // Which way the beds run level at a point, across the slope of the stack's base: along the
 // folds' ridges where they stand in ridges.
 rock_strike :: proc(x, z: f64) -> [2]f64 {
+	if region != nil && region.on_continent {
+		at := known_point(x + f64(region.origin.x), z + f64(region.origin.y))
+		s := continent_strike_km(at.x, at.y)
+		return {f64(s.x), f64(s.y)}
+	}
 	d := rocks.dip + [2]f64{f64(drape_at(x + 8, z) - drape_at(x - 8, z)), f64(drape_at(x, z + 8) - drape_at(x, z - 8))}/16
 	if rocks.ridge != {} do d = rocks.ridge
 	l := math.hypot(d.x, d.y)
@@ -663,9 +678,26 @@ bed_at :: #force_inline proc(y: f32, u: Under) -> int {
 // near a pluton's roof.
 rock_in :: #force_inline proc(y: f32, u: Under, level: int) -> Mat {
 	if y < u.roof do return u.body
-	m := rocks.table[level][stack_index(y, u)]
+	m: Mat
+	if region != nil && region.on_continent {
+		si := world_rocks.story_index[u.prov]
+		m = world_rocks.tables[si][level][clamp(int(y - u.base - STACK_LO), 0, STACK_LEN - 1)]
+	} else if rocks != nil {
+		m = rocks.table[level][stack_index(y, u)]
+	} else {
+		return u.body
+	}
 	if y < u.roof + AUREOLE do if b := FORMS[m].baked; b != .Air do m = b
 	return m
+}
+
+// Active bed table for a column's Under (world province stack on continental tiles, region stack on islands).
+rock_stack_for :: #force_inline proc(u: Under) -> (beds: []Bed, floor: []f32, bed_idx: ^[STACK_LEN]u16) {
+	if region != nil && region.on_continent {
+		si := world_rocks.story_index[u.prov]
+		return world_rocks.beds[si][:], world_rocks.floor[si][:], &world_rocks.bed[si]
+	}
+	return rocks.beds[:], rocks.floor[:], &rocks.bed
 }
 
 // Which table a cell size is drawn from. A far face is drawn in whole metres however wide its
@@ -695,6 +727,11 @@ pebbles_make :: proc(g: ^Grid) {
 	votes := make([]Vote, g.n*g.n, context.temp_allocator)
 	delete(land.pebble)
 	land.pebble = make([]Mat, g.n*g.n)
+	if region.on_continent {
+		for inf in g.inflows do if inf.pebble != .Air {
+			vote(&votes[inf.cell], inf.pebble, max(inf.area_m2/(g.d*g.d), 1))
+		}
+	}
 	#reverse for ci in g.order {
 		c := int(ci)
 		if own := rock_in(g.z[c] - 0.5, grid_under(g, c), ROCK_SIM); MATERIALS[own].strength >= 0.5 do vote(&votes[c], own, 1)
@@ -809,6 +846,9 @@ World_Rocks :: struct {
 	ready_tag:   u64,        // (1 << 32) | u64(seed) once built; atomic Acquire/Release for lock-free reads
 	seed:        u32,
 	tables:      [len(STORIES)][ROCK_LEVELS][STACK_LEN]Mat,
+	beds:        [len(STORIES)][dynamic]Bed,
+	bed:         [len(STORIES)][STACK_LEN]u16,
+	floor:       [len(STORIES)][dynamic]f32,
 	law:         [Mat]Rock_Law,
 	story_index: [Province_Kind]int,
 }
@@ -825,6 +865,8 @@ world_rocks_init :: proc() {
 	if sync.atomic_load_explicit(&world_rocks.ready_tag, .Acquire) == tag do return
 	sync.mutex_guard(&world_rocks.mu)
 	if sync.atomic_load_explicit(&world_rocks.ready_tag, .Acquire) == tag do return
+	// world_rocks is a process-lifetime cache shared across threads and tests; always allocate on the real heap.
+	context.allocator = runtime.heap_allocator()
 	w := &world_rocks
 	w.seed = world_seed
 	for m in Mat {
@@ -866,6 +908,8 @@ world_rocks_init :: proc() {
 			at += bed.thick
 			soft = 0 if hard else soft + bed.thick
 		}
+		clear(&w.beds[si])
+		clear(&w.floor[si])
 		for level in 0..<ROCK_LEVELS {
 			cell := f32(i32(1) << uint(level))
 			for len(beds) > 1 {
@@ -878,9 +922,16 @@ world_rocks_init :: proc() {
 				ordered_remove(&beds, thin)
 			}
 			i, top := 0, f32(0)
-			for b in beds {
+			for b, bn in beds {
+				if level == 0 {
+					append(&w.beds[si], b)
+					append(&w.floor[si], top)
+				}
 				top += b.thick
-				for ; i < STACK_LEN && f32(i) < top; i += 1 do w.tables[si][level][i] = b.kind
+				for ; i < STACK_LEN && f32(i) < top; i += 1 {
+					w.tables[si][level][i] = b.kind
+					if level == 0 do w.bed[si][i] = u16(bn)
+				}
 			}
 		}
 	}

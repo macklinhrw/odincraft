@@ -79,14 +79,16 @@ WET_FLOOR := #partial [Community_Kind][Plant_Kind][]Window{
 // covers the ground and `com` the community growing on it.
 plant_at :: proc(p: ^Point, m: Mat, com: Maybe(Community_Kind), chances: ^[Plant_Kind]f32 = nil) -> (kind: Plant_Kind, ok: bool) {
 	k, grows := com.?
-	cx, cz := i32(math.floor(p.x)), i32(math.floor(p.z))
+	hx, hz := hash_pos(p.x, p.z)
+	hs := hash_seed()
+	cx, cz := i32(math.floor(hx)), i32(math.floor(hz))
 	for row, i in GROUND_PLANTS {
 		if !is(m, row.on) || card(row.within) > 0 && (!grows || k not_in row.within) do continue
-		u := hash01(cx, cz, seed + 800 + u32(i))
+		u := hash01(cx, cz, hs + 800 + u32(i))
 		if u >= 1.6*row.share && chances == nil do continue   // it could not come up here, however well it is hosted
 		// Clumps: smooth noise on the scale of the row's clumps, so it stands thick in some
 		// patches and is missing from others, as plants spreading by runners and seed do.
-		clumps := 1.6*smoothstep(0.3, 0.7, 0.5 + fbm(p.x, p.z, f64(row.clump), 1, 2, seed + 820 + u32(i)))
+		clumps := 1.6*smoothstep(0.3, 0.7, 0.5 + fbm(hx, hz, f64(row.clump), 1, 2, hs + 820 + u32(i)))
 		site := row.host
 		if grows && len(WET_FLOOR[k][i]) != 0 do site = WET_FLOOR[k][i]
 		chance := min(row.share*clumps*host(site, p), 1)
@@ -126,7 +128,7 @@ over_water :: proc(p: ^Point) -> f32 {
 // height in centimetres and the row again for the water, the ground's light, and the ground's slope.
 plant_quad :: proc(x, y, z: i32, kind: Plant_Kind, wx, wz: i32, light: u16, slope: [2]u8) -> Quad {
 	row := GROUND_PLANTS[kind]
-	h := hash(wx, wz, seed + 830)
+	h := hash(wx, wz, hash_seed() + 830)
 	size := math.lerp(row.size[0], row.size[1], f32(h >> 16)/65535)
 	seasonal :: bit_set[Plant_Kind]{.Reed, .Sedge, .Susuki, .Bracken, .Grass, .Knotweed}
 	info := light | u16(kind in seasonal) << 8

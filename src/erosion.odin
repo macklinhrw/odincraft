@@ -92,7 +92,8 @@ heap_pop :: proc(heap: ^Heap) -> Heap_Item #no_bounds_check {
 // the water sinks into, as on Aogashima's, so the flood starts again from its lowest point
 // and the crater stays a closed, dry hollow. Then each cell drains to its steepest lower
 // neighbour, and the land above each cell is added up.
-SINK :: -2   // in `next`: the water sinks into the ground here
+SINK   :: -2   // in `next`: the water sinks into the ground here
+ONWARD :: -3   // in `next`: inland continental tile exit (not the sea!)
 route :: proc(g: ^Grid, trace: f32 = 0.001) #no_bounds_check {
 	n := g.n
 	clear(&g.order)
@@ -108,6 +109,13 @@ route :: proc(g: ^Grid, trace: f32 = 0.001) #no_bounds_check {
 		g.seen[c] = true
 		heap_push(&g.heap, {g.fill[c], i32(c)})
 	}
+	beside_sea_edge :: #force_inline proc(sea: []bool, x, y, n: int) -> bool {
+		for o in OFFSETS {
+			nx, ny := x + o.x, y + o.y
+			if nx >= 0 && ny >= 0 && nx < n && ny < n && sea[ny*n + nx] do return true
+		}
+		return false
+	}
 	eight :: #force_inline proc(sea: []bool, c: int) -> u64 #no_bounds_check { return intrinsics.unaligned_load((^u64)(&sea[c])) }
 	for y in 0..<n {
 		for x := 0; x < n; {
@@ -119,7 +127,14 @@ route :: proc(g: ^Grid, trace: f32 = 0.001) #no_bounds_check {
 				x += 8
 				continue
 			}
-			if !g.sea[c] && (x == 0 || y == 0 || x == n - 1 || y == n - 1 || beside_sea(g.sea, c, n)) do seed(g, c)
+			if !g.sea[c] {
+				on_rim := x == 0 || y == 0 || x == n - 1 || y == n - 1
+				near_sea := beside_sea(g.sea, c, n) if !on_rim else beside_sea_edge(g.sea, x, y, n)
+				if on_rim || near_sea {
+					if region.on_continent && on_rim && !near_sea do g.next[c] = ONWARD
+					seed(g, c)
+				}
+			}
 			x += 1
 		}
 	}
@@ -168,7 +183,13 @@ route :: proc(g: ^Grid, trace: f32 = 0.001) #no_bounds_check {
 			c := y*n + x
 			if g.sea[c] do continue
 			best := g.next[c]
-			steepest := g.fill[c]/g.d if best < 0 else (g.fill[c] - g.fill[best])/span(g, c, int(best))
+			steepest: f32
+			if best == ONWARD {
+				out_h := tile_outward_h(g, x, y)
+				steepest = max((g.fill[c] - out_h)/g.d, 0)
+			} else {
+				steepest = g.fill[c]/g.d if best < 0 else (g.fill[c] - g.fill[best])/span(g, c, int(best))
+			}
 			for o in OFFSETS {
 				if x + o.x < 0 || y + o.y < 0 || x + o.x >= n || y + o.y >= n do continue
 				nb := c + o.y*n + o.x
@@ -181,6 +202,9 @@ route :: proc(g: ^Grid, trace: f32 = 0.001) #no_bounds_check {
 		}
 	})
 	for c in sinks do if g.next[c] < 0 do g.next[c] = SINK
+	if region.on_continent && len(g.inflows) > 0 {
+		for inf in g.inflows do if inf.cell >= 0 && int(inf.cell) < n*n && !g.sea[inf.cell] do g.area[inf.cell] += inf.area_m2
+	}
 	#reverse for c in g.order {
 		if r := g.next[c]; r >= 0 do g.area[r] += g.area[c]
 	}
@@ -205,15 +229,34 @@ weathered_share :: #force_inline proc(old, cut, years, weakness: f32) -> f32 {
 	return (2*old + grown)/(2 + grown + cut)
 }
 
+// Bed-by-bed steepest elevation a hillside cell can hold above `below`, sampling across the
+// vertical span of beds between `below` and `z` so a weak bed beneath a hard cap limits the face.
+face_holds :: #force_inline proc(g: ^Grid, c: int, below, z, run, face: f32) -> f32 {
+	hi := max(z, below + 1)
+	sum: f32
+	for k in 0..<4 {
+		y := below + (hi - below)*(f32(k) + 0.5)/4
+		sum += wear(g, c, y).limit
+	}
+	return below + (sum/4)*run*face
+}
+
 // One step of uplift and cutting, worked from the shore upward so each cell knows where
 // the cell below it has ended up. Solving for the new height rather than stepping toward
 // it keeps the result steady however long the step. Weak rock is cut faster and holds a
 // gentler slope.
 erode :: proc(g: ^Grid, dt: f32) #no_bounds_check {
+	on_cont := region.on_continent
 	for ci in g.order {
 		c := int(ci)
 		below, run: f32 = 0, g.d
-		if g.next[c] == SINK || (g.keep && g.fill[c] > g.z[c] + 0.01) {   // nothing runs on from a sink to cut it, and a lake's floor is still
+		if g.next[c] == ONWARD {
+			// Inland continental tile rim: pinned at Macro baselevel, never eroded against sea level.
+			g.load[c] = 0
+			if !g.keep do g.weathered[c] = weathered_share(g.weathered[c], 0, dt, 1)
+			continue
+		}
+		if g.next[c] == SINK || (g.keep && g.fill[c] > g.z[c] + 0.01) || (on_cont && g.lake_floor != nil && g.z[c] < g.lake_floor[c]) {   // nothing runs on from a sink to cut it, and a lake's floor is still
 			g.z[c] += g.uplift[c]*g.lift*dt
 			g.load[c] = 0
 			if !g.keep do g.weathered[c] = weathered_share(g.weathered[c], 0, dt, 1)
@@ -225,10 +268,14 @@ erode :: proc(g: ^Grid, dt: f32) #no_bounds_check {
 			else do g.face[c] = 1   // as that gives where it has eased to nothing, without the exp
 		}
 		law := wear(g, c, g.z[c])
-		f := ERODE*g.soft[c]*law.erodes*math.sqrt(g.area[c])*dt/run
+		// On continental tiles, big rivers (>=6 km²) are transport-limited (graded alluvial profiles
+		// already equilibrated in Macro), while headwaters incise at full detachment-limited power.
+		eff_area := g.area[c]/(1 + g.area[c]/6e6) if on_cont else g.area[c]
+		f := ERODE*g.soft[c]*law.erodes*math.sqrt(eff_area)*dt/run
 		z := (g.fill[c] + g.uplift[c]*g.lift*dt + f*below)/(1 + f)
 		was := g.z[c] + g.uplift[c]*g.lift*dt
-		g.z[c] = clamp(z, below + 0.001*run, below + law.limit*run*g.face[c])
+		lim := face_holds(g, c, below, z, run, g.face[c]) if on_cont else below + law.limit*run*g.face[c]
+		g.z[c] = clamp(z, below + 0.001*run, lim)
 		cut := max(was - g.z[c], 0)
 		g.load[c] = cut*g.d*g.d
 		if !g.keep do g.weathered[c] = weathered_share(g.weathered[c], cut, dt, law.erodes)
@@ -328,8 +375,12 @@ coast :: proc(g: ^Grid, dt: f32) {
 		for c in lo*n..<hi*n {
 			if g.sea[c] && g.z[c] > -WAVE_BASE do g.z[c] -= ABRADE*w.dt*(1 + g.z[c]/WAVE_BASE)
 			if g.sea[c] do continue
+			x, y := c%n, c/n
 			beside := false
-			for o in OFFSETS do beside ||= g.sea[c + o.y*n + o.x]
+			for o in OFFSETS {
+				nx, ny := x + o.x, y + o.y
+				if nx >= 0 && ny >= 0 && nx < n && ny < n do beside ||= g.sea[ny*n + nx]
+			}
 			g.seen[c] = beside
 		}
 	})
@@ -348,7 +399,10 @@ coast :: proc(g: ^Grid, dt: f32) {
 		if exposed >= SHELTER do g.cut[c] += WAVES*dt*exposed*law.erodes*min(deep/WAVE_BASE, 1)/(cliff + PLATFORM)
 		if g.cut[c] >= g.d {
 			g.z[c], g.sea[c], g.weathered[c] = -PLATFORM, true, 0
-			for o in OFFSETS do g.seen[c + o.y*n + o.x] = true   // the cells after it beside it now lie beside the sea
+			for o in OFFSETS {
+				nx, ny := x + o.x, y + o.y
+				if nx >= 0 && ny >= 0 && nx < n && ny < n do g.seen[ny*n + nx] = true   // the cells after it beside it now lie beside the sea
+			}
 		}
 		// A face the waves undercut stands steeper than the rock holds on a hillside: up to twice
 		// as steep where the shore is open, and no steeper than a hillside where it is sheltered.
@@ -429,6 +483,7 @@ exposure :: proc(open: []i32, n, x, y, r: int, ahead: [2]int) -> f32 {
 // The same land and sea bed at twice the detail: land and sea are where the coarse grid has
 // them, with the coast the waves cut and the sea bed they wore.
 refine :: proc(coarse: ^Grid) -> ^Grid {
+	if region.on_continent do return tile_refine(coarse)
 	g := grid_make(coarse.n*2)
 	g.left = coarse.left
 	grids := [2]^Grid{g, coarse}

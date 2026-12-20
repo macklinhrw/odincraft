@@ -42,8 +42,11 @@ solution :: proc(start: int, sections: []Section) -> int {
 				c = branch
 			} else {
 				first, second := -1, -1
+				cx, cz := c%g.n, c/g.n
 				for o in OFFSETS {
-					j := c + o.x + o.y*g.n
+					nx, nz := cx + o.x, cz + o.y
+					if nx < 0 || nz < 0 || nx >= g.n || nz >= g.n do continue
+					j := nz*g.n + nx
 					if g.next[j] != i32(c) || land.hydro[j].through <= 0 || land.hydro[j].base > 0 || rivers.stream[j] do continue
 					if first < 0 || land.hydro[j].through > land.hydro[first].through do second, first = first, j
 					else if second < 0 || land.hydro[j].through > land.hydro[second].through do second = j
@@ -72,6 +75,30 @@ solution :: proc(start: int, sections: []Section) -> int {
 // a route as soon as erosion has removed it or the lava ran out.
 lava_run :: proc(c: int, sections: []Section) -> (n: int, age: f32) {
 	a := middle_of(land.grid, c)
+	if region.on_continent && len(region.vents) == 0 {
+		// Continental lava tube near a volcanic arc vent or flood basalt flank: trace downhill in basalt.
+		b := math.to_radians(f64(land.facing[c]))
+		dir := [2]f64{math.sin(b), -math.cos(b)}
+		across := [2]f64{-dir.y, dir.x}
+		gx, gz := grid_world_cell(land.grid, c)
+		hs := hash_seed()
+		steps := 8 + int(hash(gx, gz, hs + 754)%9)
+		age = 15_000
+		margin := region.size/2 - 32
+		for i in 0..<steps {
+			hx, hz := hash_pos(a.x + f64(i)*9, a.y)
+			p := a + dir*f64(i)*9 + across*f64(fbm(hx, hz, 42, 1, 2, hs + 756))*5
+			if abs(p.x) > margin || abs(p.y) > margin do break
+			gr := ground(p.x, p.y, 1)
+			y := gr.h - 7
+			if y < 3 || gr.water > gr.h do break
+			if rock_in(y, gr.under, 0) != .Basalt || rock_in(y + 3, gr.under, 0) != .Basalt do break
+			if i > 0 && (y >= sections[i - 1].y || y < sections[i - 1].y - 6) do break
+			sections[i] = {p, y, 0, i - 1}
+			if i >= 6 do n = i + 1
+		}
+		return
+	}
 	#reverse for v in region.vents {
 		d := a - v.at
 		if linalg.length(d) < f64(v.crater) + 12 do continue
@@ -199,12 +226,14 @@ passage_carve :: proc(kind: Feature_Kind, path: []Section, age: f32) -> bool {
 		h.span[k][2] = i16(top)
 		if gr.water > top || top < y + 1 do continue
 		r := f32(math.sqrt(near))
-		worn := fbm(x, z, 18, 1, 3, seed + 757)
-		bay := smoothstep(0.1, 0.75, fbm(x, z, 39, 1, 2, seed + 758))
+		hx, hz := hash_pos(x, z)
+		hs := hash_seed()
+		worn := fbm(hx, hz, 18, 1, 3, hs + 757)
+		bay := smoothstep(0.1, 0.75, fbm(hx, hz, 39, 1, 2, hs + 758))
 		width := (3.5 + min(24*math.sqrt(q), 1.8) + 2.8*bay if wet else 3.6 + 1.4*bay) + 1.3*worn
 		if r >= width do continue
 		u := r/width
-		head := (4.8 + bay*4 if wet else 4 + bay*1.6) + 1.4*fbm(x, z, 10, 1, 2, seed + 759)
+		head := (4.8 + bay*4 if wet else 4 + bay*1.6) + 1.4*fbm(hx, hz, 10, 1, 2, hs + 759)
 		floor := math.round(y + 1.5*u*u)
 		roof := math.round(y + head*(1 - u*u*0.75))
 		channel := wet && r <= 0.85 + min(10*math.sqrt(q), 1)
@@ -248,20 +277,69 @@ passage_carve :: proc(kind: Feature_Kind, path: []Section, age: f32) -> bool {
 }
 
 passages_make :: proc() {
+	g := land.grid
+	has_karst, has_volcanic := false, false
+	if region.on_continent {
+		if g.bodies != nil {
+			for ci in g.order {
+				prov := g.bodies[ci].prov
+				if prov == .Limestone_Karst do has_karst = true
+				if prov == .Volcanic_Arc || prov == .Flood_Basalt do has_volcanic = true
+			}
+		}
+		if !has_volcanic {
+			for v in known.vents {
+				vp := world_of(v.at)
+				if math.hypot(vp.x - f64(region.origin.x), vp.y - f64(region.origin.y)) < 25_000 {
+					has_volcanic = true
+					break
+				}
+			}
+		}
+	}
+	margin := region.size/2 - 160
+	hs := hash_seed()
 	for row, kind in PASSAGES do if row.most > 0 {
-		if kind == .Tube && (region.story.laid != .Runny_Lava || len(region.vents) == 0) do continue
-		if kind == .Karst {
-			limestone := false
-			for b in region.story.kinds do limestone ||= b.kind == .Reef || b.kind == .Limestone
-			if !limestone do continue
+		if region.on_continent {
+			if kind == .Tube && !has_volcanic do continue
+			if kind == .Karst && !has_karst do continue
+		} else {
+			if kind == .Tube && (region.story.laid != .Runny_Lava || len(region.vents) == 0) do continue
+			if kind == .Karst {
+				limestone := false
+				for b in region.story.kinds do limestone ||= b.kind == .Reef || b.kind == .Limestone
+				if !limestone do continue
+			}
 		}
 		Spot :: struct { c: int, rank: f32 }
 		spots := make([dynamic]Spot, context.temp_allocator)
-		for s, i in hosts(row.host) do if s > 0.5 {
-			c := land.grid.order[i]
-			rank := hash01(c, i32(kind), seed + 751)
-			if kind == .Karst do rank *= land.hydro[c].through
-			append(&spots, Spot{int(c), rank})
+		if region.on_continent && kind == .Tube {
+			// On continental tiles, volcanic rock comes from geological province rather than story.drape.
+			for ci in g.order {
+				c := int(ci)
+				at := middle_of(g, c)
+				if abs(at.x) > margin || abs(at.y) > margin do continue
+				if g.bodies[c].prov != .Volcanic_Arc && g.bodies[c].prov != .Flood_Basalt do continue
+				if land.slope[c] < 0.05 || land.slope[c] > 0.43 || land.inland[c] < 64 do continue
+				gx, gz := grid_world_cell(g, c)
+				append(&spots, Spot{c, hash01(gx ~ (gz*31), i32(kind), hs + 751)})
+			}
+		} else {
+			for s, i in hosts(row.host) do if s > 0.5 {
+				c := g.order[i]
+				if region.on_continent {
+					at := middle_of(g, int(c))
+					if abs(at.x) > margin || abs(at.y) > margin do continue
+					gx, gz := grid_world_cell(g, int(c))
+					rank := hash01(gx ~ (gz*31), i32(kind), hs + 751)
+					if kind == .Karst do rank *= land.hydro[c].through
+					append(&spots, Spot{int(c), rank})
+				} else {
+					rank := hash01(c, i32(kind), seed + 751)
+					if kind == .Karst do rank *= land.hydro[c].through
+					append(&spots, Spot{int(c), rank})
+				}
+			}
 		}
 		slice.sort_by(spots[:], proc(a, b: Spot) -> bool { return a.rank > b.rank })
 		made, trials := 0, 0
