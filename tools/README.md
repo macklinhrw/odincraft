@@ -51,13 +51,13 @@ build/odincraft --video=out/trees.mp4 --lossless --duration=6 --size=2000x1125 -
 
 ## Offline tools
 
-The two scripts below are optional for building and playing.
+The three scripts below are optional for building and playing.
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -r tools/requirements.txt   # Python 3.12
 ```
 
-`blocks.py` needs only Pillow; the other packages are for `plates_compare.py`. Run both from the repository root.
+`blocks.py` needs only Pillow; `continents_compare.py` needs NumPy, SciPy and Pillow; the remaining packages are for `plates_compare.py`. Run all three from the repository root.
 
 ## `blocks.py`: the texture atlases
 
@@ -84,3 +84,20 @@ One seed's history is chaotic, so a figure is judged over many seeds: run the tw
 prints the median and range over the seeds beside the real Earth, as a Markdown table, with the median of another set of runs as "ours before".
 
 The second argument of the first form is a folder outside the repository where the reference data is downloaded on the first run (about 270 MB; it needs a network connection): the plate model and ocean-floor age grids of Müller et al. 2019, through `plate-model-manager`, and the PALEOMAP PaleoDEMs of Scotese & Wright 2018, from EarthByte. All are CC BY 4.0. The output folder gets `measures.csv`, a sheet per frame comparing the two Earths and `measures.png`, the figures through time. Speeds are measured in a frame with no net rotation of the whole surface, ours by construction and the real Earth's by taking out the net rotation of Müller's mantle frame. It draws its labels with macOS's Arial, so, like the game, it runs only on macOS as written. See [`docs/interesting-world/notes/real-plates.md`](../docs/interesting-world/notes/real-plates.md) for what the measures mean.
+
+## `continents_compare.py`: the 1,049 km continents against the real Earth
+
+```sh
+for s in 7 1 2 3 4; do build/odincraft --seed=$s --continent-info; done
+python3 tools/continents_compare.py build/worlds /tmp/odincraft-earth-data out/continents-compare --seeds=7,1,2,3,4
+```
+
+Pass `--before=<prev_out_dir>` to print a before/after delta table and target-band pass count alongside a grey baseline curve on `curves.png`:
+
+```sh
+python3 tools/continents_compare.py build/worlds /tmp/odincraft-earth-data out/continents-after --seeds=7,1,2,3,4 --before=out/continents-before
+```
+
+The second argument (`<data_dir>`) is a cache folder strictly outside the repository. On its first run it downloads and resamples four real 1,048.576 km × 1,048.576 km Earth windows onto an exact 2048×2048 (512 m) spherical Lambert Azimuthal Equal-Area grid — **New Zealand (Southern Alps)**, **Pacific Northwest (Cascades + Columbia Basin)**, **Central Honshu (Japan Alps)**, and **Northern Patagonia (Andes + Steppe)** — from public AWS Mapzen Terrarium elevation tiles (`z=9`), NASA GIBS MODIS Combined L3 IGBP 2020 land cover (`z=8`), and Esri World Imagery true-color satellite tiles (`z=8`). If `gcc`, `clang`, or `cc` is on `PATH`, it compiles its embedded Barnes priority-flood + D8 hydrology engine once into `<data_dir>/libgeom.so` (automatically falling back to a pure Python/SciPy implementation otherwise).
+
+The tool reads `continent-<seed>-*.bin` directly from `<worlds_dir>`, supporting v1 (`0x434f4e31`) and future bumped `CONTINENT_MAGIC` caches with extra `f32` macro arrays (such as `wave_exp` and `glacial`), and parses `Biome_Kind` dynamically from `src/climate.odin`. The output directory receives `measures.csv`, `summary.md` (with 5-seed median target bands and optional `--before` deltas), `metrics.json`, and four side-by-side comparison PNGs: `relief-grid.png`, `satellite-vs-natural.png`, `crops-128km.png`, and `curves.png`.
