@@ -170,6 +170,7 @@ main :: proc() {
 	}
 	islands_done(early, others[:soon])
 	continent_form()
+	far_rivers_init()
 	fmt.printfln("continent: %dx%d at %.0f m cells (%s in %.2f s)", continent_world.n, continent_world.n, continent_world.cell, "loaded from cache" if continent_world.from_cache else "formed", continent_world.took)
 	if opt.above && opt.place == 0 do opt.pos.y += f64(height_in_world(opt.pos.x, opt.pos.z, 1))
 	// With no day named, the first fair day from the March equinox on: a person looking at the

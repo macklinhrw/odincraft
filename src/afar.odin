@@ -2,6 +2,7 @@ package main
 
 import "core:math"
 import "core:math/linalg"
+import "core:sync"
 
 // Distant 3D continental terrain, biomes, province geology, major rivers, lakes and cloud caps
 // (Milestone 2). Everything outside a formed island's region reads the 1,048 km formed `Continent_World`
@@ -28,6 +29,261 @@ island_apron :: proc(wx, wz: f64) -> f64 {
 		if d < best do best = d
 	}
 	return best
+}
+
+// ---- Smoothed Continental River Segment Index (Exact Terrain <-> Ribbon Alignment) ----------
+
+FAR_RIVER_MIN_FLOW :: f32(20.0)   // m³/s (~26 m wide major continental rivers)
+FAR_RIVER_N        :: 512         // 512x512 spatial index over 1,048,576 m (2,048 m buckets)
+
+Far_River_Seg :: struct {
+	a, b:   [2]f32,   // segment endpoints in metres relative to continent_centre_world()
+	ya, yb: f32,      // monotonic water surface elevation at a and b (metres)
+	ha, hb: f32,      // ribbon half-width at a and b (metres)
+	da, db: f32,      // channel depth at a and b (metres)
+	reach:  i32,      // reach id, so continent_ribbon_build joins consecutive segments cleanly
+}
+
+Far_Rivers :: struct {
+	mu:        sync.Mutex,
+	ready_tag: u64,
+	segs:      [dynamic]Far_River_Seg,
+	head:      []i32,   // CSR offsets per 2,048 m bucket
+	count:     []i32,   // CSR counts per 2,048 m bucket
+	items:     []i32,   // segment indices
+}
+far_rivers: Far_Rivers
+
+@(private="file")
+far_rivers_tag :: #force_inline proc() -> u64 {
+	return (u64(1) << 32) | u64(continent_world.seed)
+}
+
+// Precompute smoothed Chaikin river segments for all major continental rivers and file them
+// into a compact read-only CSR spatial grid so `far_column`, `far_ground` and
+// `continent_ribbon_build` share the exact same curved river geometry (0 m mismatch).
+far_rivers_init :: proc() {
+	if !continent_world.ready do return
+	tag := far_rivers_tag()
+	if sync.atomic_load_explicit(&far_rivers.ready_tag, .Acquire) == tag do return
+	sync.mutex_guard(&far_rivers.mu)
+	if sync.atomic_load_explicit(&far_rivers.ready_tag, .Acquire) == tag do return
+
+	fr := &far_rivers
+	clear(&fr.segs)
+	delete(fr.head)
+	delete(fr.count)
+	delete(fr.items)
+	fr.head, fr.count, fr.items = nil, nil, nil
+
+	w := &continent_world
+	n := w.n
+	N := n*n
+	cell := w.cell
+	half_side := f32(CONTINENT_SIDE/2.0)
+	cell_pos :: #force_inline proc(gx, gy: int, cell, half_side: f32) -> [2]f32 {
+		return {(f32(gx) + 0.5)*cell - half_side, (f32(gy) + 0.5)*cell - half_side}
+	}
+
+	is_riv := make([]bool, N)
+	in_deg := make([]u8, N)
+	defer { delete(is_riv); delete(in_deg) }
+
+	for c in 0..<N {
+		if w.area[c] >= 16.0 && w.flow[c] >= FAR_RIVER_MIN_FLOW && (w.h[c] > 0 || w.lake[c] > NO_LAKE*0.5) {
+			is_riv[c] = true
+		}
+	}
+	for c in 0..<N do if is_riv[c] {
+		if r := w.next[c]; r >= 0 && is_riv[r] {
+			if in_deg[r] < 255 do in_deg[r] += 1
+		}
+	}
+
+	Node :: struct { p: [2]f32, y, half, depth: f32 }
+	raw := make([dynamic]Node, 0, 256)
+	smooth := make([dynamic]Node, 0, 1024)
+	tmp := make([dynamic]Node, 0, 1024)
+	defer { delete(raw); delete(smooth); delete(tmp) }
+
+	reach_id := i32(0)
+	for start in 0..<N {
+		if !is_riv[start] || in_deg[start] == 1 do continue
+
+		clear(&raw)
+		// If this reach starts at a lake spillway, prepend the upstream lake cell so the outlet
+		// connects seamlessly into the lake with no dry land plug between them.
+		if in_deg[start] == 0 {
+			sx, sy := start%n, start/n
+			best_l, best_q := -1, f32(-1)
+			for dy in -1..=1 do for dx in -1..=1 {
+				if dx == 0 && dy == 0 do continue
+				nx, ny := sx + dx, sy + dy
+				if nx < 0 || ny < 0 || nx >= n || ny >= n do continue
+				nb := ny*n + nx
+				if w.lake[nb] > NO_LAKE*0.5 && w.next[nb] == i32(start) && w.flow[nb] > best_q {
+					best_l, best_q = nb, w.flow[nb]
+				}
+			}
+			if best_l >= 0 {
+				lp := cell_pos(best_l%n, best_l/n, cell, half_side)
+				rw0 := continent_river_width(max(w.flow[start], FAR_RIVER_MIN_FLOW))
+				append(&raw, Node{lp, w.lake[best_l], max(0.50*rw0, 22.0), clamp(3.5 + 0.05*rw0, 4.0, 9.0)})
+			}
+		}
+
+		cur := i32(start)
+		steps := 0
+		for cur >= 0 && steps < 4096 {
+			c := int(cur)
+			p := cell_pos(c%n, c/n, cell, half_side)
+			rw := continent_river_width(max(w.flow[c], FAR_RIVER_MIN_FLOW))
+			half := max(0.50*rw, 22.0)
+			depth := clamp(3.5 + 0.05*rw, 4.0, 9.0)
+			y := max(w.h[c], SEA_SURFACE)
+			if w.lake[c] > NO_LAKE*0.5 && w.lake[c] > w.h[c] do y = w.lake[c]
+			append(&raw, Node{p, y, half, depth})
+
+			r := w.next[c]
+			if r < 0 do break
+			rc := int(r)
+			if !is_riv[rc] {
+				ep := cell_pos(rc%n, rc/n, cell, half_side)
+				ey := SEA_SURFACE if w.h[rc] <= 0 else w.lake[rc] if w.lake[rc] > NO_LAKE*0.5 else max(w.h[rc], SEA_SURFACE)
+				append(&raw, Node{ep, min(y, ey), half*1.05, depth})
+				break
+			}
+			if in_deg[rc] >= 2 {
+				ep := cell_pos(rc%n, rc/n, cell, half_side)
+				ew := max(0.50*continent_river_width(max(w.flow[rc], FAR_RIVER_MIN_FLOW)), 22.0)
+				append(&raw, Node{ep, min(y, max(w.h[rc], SEA_SURFACE)), ew, depth})
+				break
+			}
+			cur = r
+			steps += 1
+		}
+		if len(raw) < 2 do continue
+
+		// Two passes of Chaikin corner-cutting smooth the 512 m cell path into natural curves.
+		clear(&smooth)
+		append(&smooth, ..raw[:])
+		for _ in 0..<2 {
+			clear(&tmp)
+			append(&tmp, smooth[0])
+			for i in 0..<len(smooth) - 1 {
+				a, b := smooth[i], smooth[i + 1]
+				for t in ([2]f32{0.25, 0.75}) {
+					append(&tmp, Node{math.lerp(a.p, b.p, t), math.lerp(a.y, b.y, t), math.lerp(a.half, b.half, t), math.lerp(a.depth, b.depth, t)})
+				}
+			}
+			append(&tmp, smooth[len(smooth) - 1])
+			clear(&smooth)
+			append(&smooth, ..tmp[:])
+		}
+
+		// Compute strictly monotonic downstream water surface elevation along the smoothed polyline,
+		// and taper natural headwater width gracefully so rivers never start with a blunt square cap.
+		is_head := in_deg[start] == 0 && w.lake[start] <= NO_LAKE*0.5
+		prev_y := smooth[0].y
+		for i in 0..<len(smooth) {
+			ex, ez := smooth[i].p.x/1000.0, smooth[i].p.y/1000.0
+			ch := continent_cubic(w.h, ex, ez)
+			if ll, ok := lake_level_near(ex, ez); ok && ch < ll do ch = ll
+			cand := smooth[i].y if i == 0 else min(smooth[i].y, ch)
+			y := min(prev_y, max(cand, SEA_SURFACE))
+			prev_y = y
+			smooth[i].y = y
+			if is_head && i < 6 {
+				smooth[i].half *= math.lerp(f32(0.25), 1.0, f32(i)/6.0)
+			}
+		}
+
+		reach_id += 1
+		for i in 0..<len(smooth) - 1 {
+			a, b := smooth[i], smooth[i + 1]
+			append(&fr.segs, Far_River_Seg{a.p, b.p, a.y, b.y, a.half, b.half, a.depth, b.depth, reach_id})
+		}
+	}
+
+	// Build compact CSR 512x512 spatial index over all segments (padded for bank transitions).
+	B := FAR_RIVER_N*FAR_RIVER_N
+	fr.head = make([]i32, B)
+	fr.count = make([]i32, B)
+	bstep := f32(CONTINENT_SIDE)/f32(FAR_RIVER_N)
+
+	seg_bounds :: #force_inline proc(s: Far_River_Seg, half_side, bstep: f32) -> (x0, y0, x1, y1: int) {
+		pad := max(s.ha, s.hb)*2.5 + 320.0
+		x0 = clamp(int(math.floor((min(s.a.x, s.b.x) - pad + half_side)/bstep)), 0, FAR_RIVER_N - 1)
+		x1 = clamp(int(math.floor((max(s.a.x, s.b.x) + pad + half_side)/bstep)), 0, FAR_RIVER_N - 1)
+		y0 = clamp(int(math.floor((min(s.a.y, s.b.y) - pad + half_side)/bstep)), 0, FAR_RIVER_N - 1)
+		y1 = clamp(int(math.floor((max(s.a.y, s.b.y) + pad + half_side)/bstep)), 0, FAR_RIVER_N - 1)
+		return
+	}
+
+	for s in fr.segs {
+		x0, y0, x1, y1 := seg_bounds(s, half_side, bstep)
+		for by in y0..=y1 do for bx in x0..=x1 {
+			fr.count[by*FAR_RIVER_N + bx] += 1
+		}
+	}
+	running := i32(0)
+	for b in 0..<B {
+		fr.head[b] = running
+		running += fr.count[b]
+		fr.count[b] = 0
+	}
+	fr.items = make([]i32, int(running))
+	for s, si in fr.segs {
+		x0, y0, x1, y1 := seg_bounds(s, half_side, bstep)
+		for by in y0..=y1 do for bx in x0..=x1 {
+			b := by*FAR_RIVER_N + bx
+			fr.items[fr.head[b] + fr.count[b]] = i32(si)
+			fr.count[b] += 1
+		}
+	}
+
+	sync.atomic_store_explicit(&far_rivers.ready_tag, tag, .Release)
+}
+
+// Query the nearest smoothed continental river segment to known-world km (e, s).
+// Returns distance (m), ribbon half-width (m), monotonic water surface y (m), depth (m), and found.
+// O(1) instant return on the ~97% of buckets containing no major river.
+@(private="file")
+river_near_km :: proc(e, s: f32) -> (dist_m, half_m, river_y, depth_m: f32, found: bool) {
+	if sync.atomic_load_explicit(&far_rivers.ready_tag, .Acquire) != far_rivers_tag() do far_rivers_init()
+	fr := &far_rivers
+	if len(fr.count) == 0 do return
+	px, pz := e*1000.0, s*1000.0
+	half_side := f32(CONTINENT_SIDE/2.0)
+	bstep := f32(CONTINENT_SIDE)/f32(FAR_RIVER_N)
+	bx := int(math.floor((px + half_side)/bstep))
+	by := int(math.floor((pz + half_side)/bstep))
+	if bx < 0 || by < 0 || bx >= FAR_RIVER_N || by >= FAR_RIVER_N do return
+	b := by*FAR_RIVER_N + bx
+	cnt := fr.count[b]
+	if cnt == 0 do return
+
+	best_d2 := f32(1e18)
+	start := fr.head[b]
+	p := [2]f32{px, pz}
+	#no_bounds_check for k in 0..<cnt {
+		seg := fr.segs[fr.items[start + k]]
+		ab := seg.b - seg.a
+		len2 := linalg.dot(ab, ab)
+		t := clamp(linalg.dot(p - seg.a, ab)/len2, 0, 1) if len2 > 1e-3 else f32(0)
+		q := seg.a + ab*t
+		d := p - q
+		d2 := linalg.dot(d, d)
+		if d2 < best_d2 {
+			best_d2 = d2
+			half_m = math.lerp(seg.ha, seg.hb, t)
+			river_y = math.lerp(seg.ya, seg.yb, t)
+			depth_m = math.lerp(seg.da, seg.db, t)
+			found = true
+		}
+	}
+	if found do dist_m = math.sqrt(best_d2)
+	return
 }
 
 // Check the 3x3 macro cells around known-world km (e, s) for a continental lake surface.
@@ -98,10 +354,18 @@ far_ground :: proc(wx, wz, cell: f64) -> f32 {
 	iy := clamp(int((at.y + half_km)/step_km), 0, w.n - 1)
 	mc := iy*w.n + ix
 	ll, near_lake := lake_level_near(at.x, at.y)
+	rdist, rhalf, ry, rdepth, near_riv := river_near_km(at.x, at.y)
+	eff_half := max(rhalf, f32(cell)*0.38)
+	bank_outer := eff_half*2.0 + max(85.0, f32(cell)*0.75)
 	if !near_lake || h > ll + 4.0 {
 		if h > 0 && cell < f64(CONTINENT_CELL) {
 			sl := continent_bilerp(w.slope, at.x, at.y)
-			h += far_relief(wx, wz, cell, h, sl, w.province[mc])
+			riv_damp := smoothstep(eff_half*0.8, bank_outer, rdist) if near_riv else f32(1)
+			h += far_relief(wx, wz, cell, h, sl, w.province[mc])*riv_damp
+		}
+		if near_riv && rdist < bank_outer && !(near_lake && h < ll) {
+			bed := min(h, ry - rdepth)
+			h = math.lerp(bed, h, smoothstep(eff_half*0.95, bank_outer, rdist))
 		}
 	} else if h < ll {
 		h = min(h, ll - 1.5)
@@ -180,6 +444,7 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 	half_km := f32(CONTINENT_SIDE/2000.0)
 	if !w.ready || !(abs(at.x) < half_km && abs(at.y) < half_km) {
 		c.water[k], c.mat[k], c.floor[k], c.top[k], c.ground[k] = SEA_SURFACE, .Sand, .Sand, SEA_BED, SEA_BED
+		c.under[k] = {body = .Sand, roof = 1e9}
 		return SEA_BED
 	}
 
@@ -190,17 +455,21 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 		c.water[k], c.mat[k], c.floor[k] = SEA_SURFACE, .Sand, .Sand
 		c.top[k] = min(i32(math.round(h)), SEA_LEVEL - 1)
 		c.ground[k] = c.top[k]
+		c.under[k] = {body = .Sand, roof = 1e9}
 		return h
 	}
 
 	s := continent_ground_km(at.x, at.y)
 	h = s.h
 	lake_level := ll if near_lake else NO_LAKE
-	river_width := s.river_width
-	river_flow := s.river_flow
+
+	// Smooth curved river corridor query from the exact same Chaikin segments drawn by continent_ribbon_build.
+	rdist, rhalf, ry, rdepth, near_riv := river_near_km(at.x, at.y)
+	eff_half := max(rhalf, f32(cell)*0.38)
+	bank_outer := eff_half*2.0 + max(85.0, f32(cell)*0.75)
 
 	// At coarse LOD levels (cell >= 1024 m) covering multiple 512 m macro cells, check covered
-	// subcells so continental lakes and major river valleys stay open under their water ribbons.
+	// subcells so continental lakes stay open under their GPU lake sheets.
 	if cell >= f64(CONTINENT_CELL*2) {
 		n := w.n
 		step_km := f32(CONTINENT_SIDE/1000.0)/f32(n)
@@ -212,8 +481,6 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 		lake_hits, total_hits := 0, 0
 		best_lake_level := f32(NO_LAKE)
 		best_lake_bed := f32(1e9)
-		best_river_flow := river_flow
-		best_river_h := h
 		#no_bounds_check for gy in y0..=y1 {
 			row := gy*n
 			for gx in x0..=x1 {
@@ -224,19 +491,11 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 					if ml > best_lake_level do best_lake_level = ml
 					if w.h[mc] < best_lake_bed do best_lake_bed = w.h[mc]
 				}
-				if w.flow[mc] > best_river_flow && w.area[mc] >= 12 && w.h[mc] > 0 && w.lake[mc] <= NO_LAKE*0.5 {
-					best_river_flow = w.flow[mc]
-					best_river_h = w.h[mc]
-				}
 			}
 		}
 		if lake_hits*2 >= max(total_hits, 1) && best_lake_level > NO_LAKE*0.5 {
 			lake_level = best_lake_level
 			h = min(h, best_lake_bed)
-		} else if best_river_flow >= 35.0 && !(lake_level > NO_LAKE*0.5 && h < lake_level) {
-			river_flow = best_river_flow
-			river_width = continent_river_width(river_flow)
-			h = min(h, best_river_h)
 		}
 	}
 
@@ -244,9 +503,21 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 	// uses the smooth Steffen elevation to cut natural curved coves and headlands.
 	is_lake := lake_level > NO_LAKE*0.5 && h < lake_level
 	if !is_lake && h > 0 && cell < f64(CONTINENT_CELL) {
-		river_damp := 1.0 - smoothstep(18, 45, river_width)
+		river_damp := smoothstep(eff_half*0.8, bank_outer, rdist) if near_riv else f32(1)
 		lake_damp := smoothstep(0, 12, h - lake_level) if lake_level > NO_LAKE*0.5 else f32(1)
 		h += far_relief(wx, wz, cell, h, s.slope, s.province)*river_damp*lake_damp
+	}
+
+	// Smooth continuous curved river trough: lowers riverbed strictly below the GPU river ribbon
+	// and slopes smoothly up the riverbanks into undisturbed valley terrain with zero 512 m pits.
+	in_channel := false
+	clear_trees := false
+	if !is_lake && near_riv && rdist < bank_outer {
+		bed := min(h, ry - rdepth)
+		t := smoothstep(eff_half*0.95, bank_outer, rdist)
+		h = math.lerp(bed, h, t)
+		in_channel = rdist < rhalf*1.02
+		clear_trees = rdist < max(rhalf*1.18 + 22.0, f32(cell)*0.55)
 	}
 
 	// Smooth offshore apron around formed island squares.
@@ -256,13 +527,14 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 		if h < SEA_SURFACE do is_lake = false
 	}
 
-	// 1. Open ocean and submerged continental shelves.
+	// 1. Open ocean and submerged continental shelves (always populate c.under so mesh_columns never reads nil rocks).
 	if !is_lake && h < SEA_SURFACE {
 		c.water[k] = SEA_SURFACE
 		c.top[k] = min(i32(math.round(h)), SEA_LEVEL - 1)
 		c.ground[k] = c.top[k]
 		m := Mat.Black_Sand if s.province == .Volcanic_Arc || s.province == .Flood_Basalt else Mat.Sand
 		c.mat[k], c.floor[k] = m, m
+		c.under[k] = {body = m, roof = 1e9}
 		return h
 	}
 
@@ -274,18 +546,11 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 		c.top[k] = i32(math.round(bed))
 		c.ground[k] = c.top[k]
 		c.mat[k], c.floor[k] = .Silt, .Silt
+		c.under[k] = {body = .Silt, roof = 1e9}
 		return bed
 	}
 
-	// 3. Major continental river troughs: depress the valley bottom below the river ribbon
-	// without painting 512 m dark silt/gravel squares across surrounding green floodplains.
-	in_river := river_width >= 25.0
-	if in_river {
-		depth := clamp(4.0 + 0.06*river_width, 4.5, 9.0)
-		h = max(h - depth, SEA_SURFACE)
-	}
-
-	// 4. Continental land: province rock, seasonal/alpine snowline, scree, biome floor & coherent stands.
+	// 3. Continental land: province rock, seasonal/alpine snowline, scree, biome floor & coherent stands.
 	rock: Mat
 	if cell >= 256 {
 		// Fast O(1) world-rocks table lookup using precomputed macro province for coarse horizon cells.
@@ -315,6 +580,8 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 	m: Mat
 	allow_trees := false
 	switch {
+	case in_channel:
+		m = .Silt if s.slope < 0.015 else FORMS[rock].gravel if FORMS[rock].gravel != .Air else .Gravel
 	case snow_here && !snow_ridge:
 		m = .Snow
 	case snow_here && snow_ridge:
@@ -335,7 +602,7 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 		allow_trees = true
 	case s.biome == .Wetland_Alluvial:
 		m = .Grass if stand_n > -0.25 else .Susuki
-		allow_trees = !in_river
+		allow_trees = true
 	case s.biome == .Subalpine_Boreal:
 		m = scree if steep > 0.26 else .Susuki if stand_n > 0.15 else .Grass if stand_n > -0.20 else .Litter
 		allow_trees = true
@@ -354,14 +621,14 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 	}
 
 	top := i32(math.round(h))
-	c.water[k] = h if in_river else NO_WATER
+	c.water[k] = ry if in_channel else NO_WATER
 	c.top[k] = top
 	c.ground[k] = top
 	c.mat[k] = m
 	c.floor[k] = m
 
-	// Biome-matched forest canopy for far column levels (s >= 8 m), world-coordinate hashed.
-	if allow_trees && !in_river && cell >= 8 {
+	// Biome-matched forest canopy for far column levels (s >= 8 m), suppressed only along the smooth curved river corridor.
+	if allow_trees && !clear_trees && cell >= 8 {
 		r := hash(i32(math.floor(wx/cell)), i32(math.floor(wz/cell)), world_seed + 6160 + u32(level))
 		if leaf, canopy_h, ok := far_canopy(wx, wz, cell, s.biome, s.rain, s.temp, steep, stand_n, species_n, r); ok {
 			// Smooth canopy thickness transition across LOD levels prevents any ring step.
@@ -385,19 +652,18 @@ ribbon_pair :: proc(out: ^[dynamic][4]f32, bridge: bool, left, right: [4]f32) {
 }
 
 // Build a single GPU triangle-strip vertex buffer ([4]f32 relative to continent_centre_world())
-// covering all continental lakes (`w = 2 + depth`) and major rivers (`width >= 26 m`).
+// covering all continental lakes (`w = 2 + depth`) and major rivers (from `far_rivers.segs`,
+// aligned identically with `far_column`'s smooth carved channel troughs).
 // Matches `vs_river` / `fs_water` in shaders.metal.
 continent_ribbon_build :: proc() -> [dynamic][4]f32 {
 	out := make([dynamic][4]f32, 0, 32768)
 	w := &continent_world
 	if !w.ready do return out
+	far_rivers_init()
 
 	n := w.n
 	cell := w.cell
 	half_side := f32(CONTINENT_SIDE/2.0)
-	cell_pos :: #force_inline proc(gx, gy: int, cell, half_side: f32) -> [2]f32 {
-		return {(f32(gx) + 0.5)*cell - half_side, (f32(gy) + 0.5)*cell - half_side}
-	}
 
 	// 1. Continental lakes: row-merged quads subdivided to <= 4,096 m for round-world curvature.
 	// Shore-bordering edges extend outward by ~0.95 cell under the smooth Steffen shoreline terrain,
@@ -444,104 +710,34 @@ continent_ribbon_build :: proc() -> [dynamic][4]f32 {
 		}
 	}
 
-	// 2. Major continental rivers (width >= ~26 m -> flow >= 20 m³/s).
-	// Trace each reach from headwater or confluence to the next confluence, lake or sea,
-	// apply three passes of Chaikin smoothing, and emit a smooth deep-water ribbon strip.
-	RIVER_MIN_FLOW :: f32(20.0)
-	N := n*n
-	is_riv := make([]bool, N)
-	in_deg := make([]u8, N)
-	defer { delete(is_riv); delete(in_deg) }
-
-	for c in 0..<N {
-		if w.area[c] >= 16.0 && w.flow[c] >= RIVER_MIN_FLOW && w.h[c] > 0 && w.lake[c] <= NO_LAKE*0.5 {
-			is_riv[c] = true
-		}
-	}
-	for c in 0..<N do if is_riv[c] {
-		if r := w.next[c]; r >= 0 && is_riv[r] {
-			if in_deg[r] < 255 do in_deg[r] += 1
-		}
-	}
-
-	Node :: struct { p: [2]f32, y, half, depth: f32 }
-	raw := make([dynamic]Node, 0, 256)
-	smooth := make([dynamic]Node, 0, 1024)
-	tmp := make([dynamic]Node, 0, 1024)
-	defer { delete(raw); delete(smooth); delete(tmp) }
-
-	for start in 0..<N {
-		if !is_riv[start] do continue
-		if in_deg[start] == 1 do continue
-
-		clear(&raw)
-		cur := i32(start)
-		steps := 0
-		for cur >= 0 && steps < 4096 {
-			c := int(cur)
-			p := cell_pos(c%n, c/n, cell, half_side)
-			rw := continent_river_width(max(w.flow[c], RIVER_MIN_FLOW))
-			half := max(0.80*rw, 32.0)
-			depth := clamp(2.0 + 0.04*rw, 2.0, 6.0)
-			y := max(w.h[c], SEA_SURFACE)
-			if w.lake[c] > NO_LAKE*0.5 && w.lake[c] > w.h[c] do y = w.lake[c]
-			append(&raw, Node{p, y, half, depth})
-
-			r := w.next[c]
-			if r < 0 do break
-			rc := int(r)
-			if !is_riv[rc] {
-				ep := cell_pos(rc%n, rc/n, cell, half_side)
-				ey := SEA_SURFACE if w.h[rc] <= 0 else w.lake[rc] if w.lake[rc] > NO_LAKE*0.5 else max(w.h[rc], SEA_SURFACE)
-				append(&raw, Node{ep, min(y, ey), half*1.2, depth})
-				break
-			}
-			if in_deg[rc] >= 2 {
-				ep := cell_pos(rc%n, rc/n, cell, half_side)
-				ew := max(0.80*continent_river_width(max(w.flow[rc], RIVER_MIN_FLOW)), 32.0)
-				append(&raw, Node{ep, min(y, max(w.h[rc], SEA_SURFACE)), ew, depth})
-				break
-			}
-			cur = r
-			steps += 1
-		}
-		if len(raw) < 2 do continue
-
-		// Two passes of Chaikin corner-cutting smooth the 512 m cell path while staying inside the carved trough.
-		clear(&smooth)
-		append(&smooth, ..raw[:])
-		for _ in 0..<2 {
-			clear(&tmp)
-			append(&tmp, smooth[0])
-			for i in 0..<len(smooth) - 1 {
-				a, b := smooth[i], smooth[i + 1]
-				for t in ([2]f32{0.25, 0.75}) {
-					append(&tmp, Node{math.lerp(a.p, b.p, t), math.lerp(a.y, b.y, t), math.lerp(a.half, b.half, t), math.lerp(a.depth, b.depth, t)})
-				}
-			}
-			append(&tmp, smooth[len(smooth) - 1])
-			clear(&smooth)
-			append(&smooth, ..tmp[:])
-		}
-
-		// Emit triangle strip along smoothed centerline with monotonic downstream elevation.
-		// Using deep-water encoding `w = 2 + depth` renders clear reflective river blue without pale grey washout.
-		prev_y := smooth[0].y
-		for i in 0..<len(smooth) {
-			a := smooth[max(i - 1, 0)].p
-			b := smooth[min(i + 1, len(smooth) - 1)].p
-			dir := linalg.normalize0(b - a)
+	// 2. Major continental rivers: emit smooth triangle strips directly from `far_rivers.segs`.
+	// Each vertex sits at `y = seg.ya/yb` (exact surface elevation the terrain channel was carved around),
+	// slightly widened (`*1.08`) so edges tuck smoothly under the sloping carved riverbanks.
+	segs := far_rivers.segs[:]
+	i := 0
+	for i < len(segs) {
+		rid := segs[i].reach
+		j := i + 1
+		for j < len(segs) && segs[j].reach == rid do j += 1
+		// Reach spans segments i..<j (j - i + 1 vertices).
+		m := j - i + 1
+		for k in 0..<m {
+			p := segs[i + k].a if k < m - 1 else segs[j - 1].b
+			y := segs[i + k].ya if k < m - 1 else segs[j - 1].yb
+			half := (segs[i + k].ha if k < m - 1 else segs[j - 1].hb)*1.08
+			depth := segs[i + k].da if k < m - 1 else segs[j - 1].db
+			pa := segs[i + max(k - 1, 0)].a
+			pb := segs[i + min(k, j - i - 1)].b
+			dir := linalg.normalize0(pb - pa)
 			if dir == {} do dir = {1, 0}
-			side := [2]f32{-dir.y, dir.x}*smooth[i].half
-			sample_h := continent_cubic(w.h, smooth[i].p.x/1000.0, smooth[i].p.y/1000.0)
-			y := min(prev_y, max(min(smooth[i].y, sample_h), SEA_SURFACE))
-			prev_y = y
-			surf := y + 2.8 if y > SEA_SURFACE + 0.5 else SEA_SURFACE + 0.02
-			ww := 2.0 + smooth[i].depth
-			lp := smooth[i].p - side
-			rp := smooth[i].p + side
-			ribbon_pair(&out, i == 0, {lp.x, surf, lp.y, ww}, {rp.x, surf, rp.y, ww})
+			side := [2]f32{-dir.y, dir.x}*half
+			surf := y if y > SEA_SURFACE + 0.1 else SEA_SURFACE + 0.02
+			ww := 2.0 + clamp(depth, 1.5, 6.0)
+			lp := p - side
+			rp := p + side
+			ribbon_pair(&out, k == 0, {lp.x, surf, lp.y, ww}, {rp.x, surf, rp.y, ww})
 		}
+		i = j
 	}
 	return out
 }

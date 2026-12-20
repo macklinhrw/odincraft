@@ -704,6 +704,7 @@ gen_columns :: proc(level, cx, cz: i32, c: ^Columns, flood: f32 = 0) {
 					heights[k] = far_column(wx, wz, cell, level, c, k)
 				} else {
 					heights[k], c.water[k], c.mat[k], c.floor[k], c.top[k], c.ground[k] = SEA_BED, SEA_SURFACE, .Sand, .Sand, SEA_BED, SEA_BED
+					c.under[k] = {body = .Sand, roof = 1e9}
 				}
 				continue
 			}

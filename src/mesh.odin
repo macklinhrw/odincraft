@@ -323,9 +323,11 @@ mesh_columns :: proc(c: ^Columns, s, y_base: i32, out: ^[dynamic]Quad, ranges: ^
 							u := c.under[(j + 1)*P + i + 1]
 							if u.roof >= 1e8 && u.body != .Air {
 								wall_of, drop = u.body, ground - at
-							} else {
+							} else if rocks != nil {
 								wall_of, drop = rock_in(f32(at) + 0.5, u, level), 1
 								for at + drop < ground && rock_in(f32(at + drop) + 0.5, u, level) == wall_of do drop += 1
+							} else {
+								wall_of, drop = m, ground - at
 							}
 						}
 						// A hollow's mouth on the face is drawn dark from afar (events.odin).
