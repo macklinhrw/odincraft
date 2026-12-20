@@ -343,7 +343,7 @@ known_read :: proc() {
 				m_warp := 0.21*fbm(ex, sz, 360, 0, 2, world_seed + 401) +
 					0.08*fbm(ex, sz, 120, 0, 3, world_seed + 402) +
 					0.03*fbm(ex, sz, 40, 0, 3, world_seed + 403)
-				r_in := 0.65 + m_warp
+				r_in := clamp(0.65 + m_warp, 0.38, 0.87)
 				r_out := min(0.95, r_in + 0.34)
 				rim = smoothstep(r_in, r_out, r_rad)
 				rim = max(rim, smoothstep(0.91, 0.985, r_edge))
@@ -384,10 +384,11 @@ known_read :: proc() {
 			if orogen > 0.01 {
 				st_len := math.hypot(stx, sty)
 				aniso := clamp(st_len/(stm + 0.06), 0, 1)
-				c2 := (stx/st_len)*aniso if st_len > 1e-6 else 0
-				s2 := (sty/st_len)*aniso if st_len > 1e-6 else 0
-				c4 := 2*c2*c2 - 1
-				s4 := 2*c2*s2
+				u2 := stx/st_len if st_len > 1e-6 else 0
+				v2 := sty/st_len if st_len > 1e-6 else 0
+				c2, s2 := u2*aniso, v2*aniso
+				a2 := aniso*aniso
+				c4, s4 := (2*u2*u2 - 1)*a2, (2*u2*v2)*a2
 				// Organic bend warp keeps folded mountain belts curved rather than straight.
 				be := ex + f64(18*fbm(ex, sz, 115, 0, 2, world_seed + 211))
 				bs := sz + f64(18*fbm(ex, sz, 115, 0, 2, world_seed + 212))
@@ -395,7 +396,7 @@ known_read :: proc() {
 				w_total: f32
 				for k in 0..<3 {
 					cos2 := c2*COS_2A[k] + s2*SIN_2A[k]
-					cos4 := (c4*COS_4A[k] + s4*SIN_4A[k])*aniso*aniso
+					cos4 := c4*COS_4A[k] + s4*SIN_4A[k]
 					wk := 0.375 + 0.5*cos2 + 0.125*cos4
 					along := be*f64(COS_A[k]) + bs*f64(SIN_A[k])
 					across := -be*f64(SIN_A[k]) + bs*f64(COS_A[k])
@@ -528,7 +529,7 @@ known_finish :: proc() {
 
 // Clamped Catmull-Rom bicubic elevation over known.samples (smooth at 1 km and 512 m scales).
 known_height_at :: proc(at: [2]f32) -> f32 {
-	if abs(at.x) > WINDOW/2 || abs(at.y) > WINDOW/2 do return -5000
+	if !(abs(at.x) <= WINDOW/2 && abs(at.y) <= WINDOW/2) do return -5000
 	u := clamp((at.x + WINDOW/2)/KNOWN_STEP - 0.5, 0, f32(KNOWN_N - 1))
 	v := clamp((at.y + WINDOW/2)/KNOWN_STEP - 0.5, 0, f32(KNOWN_N - 1))
 	i0 := clamp(int(math.floor(u)), 0, KNOWN_N - 2)
@@ -555,7 +556,7 @@ known_height_at :: proc(at: [2]f32) -> f32 {
 // The known world's samples at a point, km east and south of its middle, bicubic in height and
 // smoothly blended in its tectonic fields; out of it, the open ocean.
 known_at :: proc(at: [2]f32) -> (o: Known_Sample, inland: f32) {
-	if abs(at.x) > WINDOW/2 || abs(at.y) > WINDOW/2 do return {h = -5000, front = 1e4, setback = 200, slab = 1e4, age = 100, row = u8(len(PLATE_SETTINGS) - 1)}, -1e4
+	if !(abs(at.x) <= WINDOW/2 && abs(at.y) <= WINDOW/2) do return {h = -5000, front = 1e4, setback = 200, slab = 1e4, age = 100, row = u8(len(PLATE_SETTINGS) - 1)}, -1e4
 	u := clamp((at.x + WINDOW/2)/KNOWN_STEP - 0.5, 0, f32(KNOWN_N - 1))
 	v := clamp((at.y + WINDOW/2)/KNOWN_STEP - 0.5, 0, f32(KNOWN_N - 1))
 	i, j := min(int(u), KNOWN_N - 2), min(int(v), KNOWN_N - 2)
