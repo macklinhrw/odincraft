@@ -142,12 +142,15 @@ trails_make :: proc() {
 	beds, best := make([]int, side*side, context.temp_allocator), make([]f32, side*side, context.temp_allocator)
 	feeds := make([]bool, n*n, context.temp_allocator)
 	slice.fill(beds, -1)
+	hs := hash_seed()
 	for ci in g.order {
 		c := int(ci)
 		p := Point{x = middle_of(g, c).x, z = middle_of(g, c).y, cell = LAND_CELL}
 		feeds[c] = host(DEER.feed, &p) > 0
 		k := int((p.z + region.size/2)/DEER.across)*side + int((p.x + region.size/2)/DEER.across)
-		if s := host(DEER.bed, &p)*(0.8 + 0.4*hash01(i32(c), 0, seed + 800)); s > 0.3 && s > best[k] do beds[k], best[k] = c, s
+		gx, gz := grid_world_cell(g, c)
+		tie := hash01(gx ~ (gz*31), 0, hs + 800) if region.on_continent else hash01(i32(c), 0, seed + 800)
+		if s := host(DEER.bed, &p)*(0.8 + 0.4*tie); s > 0.3 && s > best[k] do beds[k], best[k] = c, s
 	}
 	// Reached is not kept: the island must hold a herd.
 	lie, feed, water := 0, 0, 0
@@ -187,7 +190,7 @@ trails_make :: proc() {
 		f := Feature{kind = .Trail, at = middle_of(g, b), to = middle_of(g, end), level = -1e9, age = age, cause = -1}
 		for c, j in path {
 			f.level = max(f.level, g.z[c])   // its highest point
-			if abs(land.slid[c]) > 0.5 do f.age = min(f.age, region.features[landslide.feature].age)
+			if abs(land.slid[c]) > 0.5 && landslide.feature < len(region.features) do f.age = min(f.age, region.features[landslide.feature].age)
 			if j == 0 do continue
 			f.size += span(g, c, path[j - 1])
 			for o, d in OFFSETS do if path[j - 1] == c + o.y*n + o.x do links[c] |= 1 << u8(d)

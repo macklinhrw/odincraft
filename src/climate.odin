@@ -121,6 +121,12 @@ dryness :: proc(mean, swing, rain: f32) -> f32 {
 
 // The year's mean at the ground's height at a point, which the sea's level stands in for at sea.
 temperature_at :: proc(p: ^Point) -> f32 {
+	if region.on_continent {
+		wx, wz := p.x + f64(region.origin.x), p.z + f64(region.origin.y)
+		at := known_point(wx, wz)
+		lat, _ := climate_latitude_km(at.x, at.y)
+		return sea_mean(lat) - LAPSE*max(grid_at(land.z[0], p), 0)
+	}
 	return region.climate.mean - LAPSE*max(grid_at(land.z[0], p), 0)
 }
 
@@ -137,6 +143,37 @@ land_rain :: proc() {
 	for &w, k in s.weights do w = math.exp(-f32(k)*64/RAIN_FALL)
 	shared(n, rows(n), &s, proc(s: ^Sweep, lo, hi: int) {
 		n, z := s.n, land.z[2]
+		if region.on_continent {
+			// Macro advective rain (with full 1,000 km rain shadow), refined locally for sub-512 m relief.
+			// Upwind samples past the tile rim read the continuous Macro continent, never open sea.
+			for c in lo*n..<hi*n {
+				cx, cy := c%n, c/n
+				lx, lz := (f64(cx) + 0.5)*64 - region.size/2, (f64(cy) + 0.5)*64 - region.size/2
+				wx, wz := lx + f64(region.origin.x), lz + f64(region.origin.y)
+				at := known_point(wx, wz)
+				base := continent_bilerp(continent_world.rain, at.x, at.y)
+				macro_h := max(continent_height_at(wx, wz), 0)
+				h := max(z[c], 0)
+				// Short-range (~2 km) local ridge/valley modulation relative to the smooth Macro envelope.
+				up_local, up_macro, all: f32
+				steps := min(len(s.weights), 32)
+				for k in 0..<steps {
+					w := s.weights[k]
+					fi, fj := int(math.floor(f32(cx) + 0.5 + s.wind.x*f32(k))), int(math.floor(f32(cy) + 0.5 + s.wind.y*f32(k)))
+					uw := wx + f64(s.wind.x*f32(k)*64)
+					uz := wz + f64(s.wind.y*f32(k)*64)
+					mh := max(continent_height_at(uw, uz), 0)
+					lh := max(z[fj*n + fi], 0) if (fi >= 0 && fj >= 0 && fi < n && fj < n) else mh
+					up_local += w*lh
+					up_macro += w*mh
+					all += w
+				}
+				dh := (h - up_local/all) - (macro_h - up_macro/all)
+				lift_mod := 1 + clamp(0.4*(h - macro_h)/1000 + 0.8*dh/1000, -0.25, 0.35)
+				land.rain[c] = max(base*lift_mod, 40)
+			}
+			return
+		}
 		for c in lo*n..<hi*n {
 			up, all: f32
 			for w, k in s.weights {

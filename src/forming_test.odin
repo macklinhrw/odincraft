@@ -1,9 +1,11 @@
 package main
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:fmt"
 import "core:hash"
 import "core:math"
+import "core:os"
 import "core:slice"
 import "core:testing"
 import "core:thread"
@@ -15,10 +17,9 @@ import "core:thread"
 
 // Seed 7, the start and its first neighbour. Include weathering, soils, water storage,
 // previous channels and the water beneath the roofs as well as the land.
-// With the default Linux x86 target the plate history starts on a cone.
-// Linux ARM and this host's native x86 target start on the inlet coast.
+// Updated after Milestone 1A smoothed continental plates (was 0x6b510a5a3eec3df9, 0x1e1949f5c7d863dc).
 when ODIN_OS == .Linux && ODIN_ARCH == .amd64 && !intrinsics.has_target_feature("fma") {
-	GOLDEN :: [2]u64{0x6b510a5a3eec3df9, 0x1e1949f5c7d863dc}
+	GOLDEN :: [2]u64{0x76d048c1b8488791, 0x31682104aedd6a8b}
 } else {
 	GOLDEN :: [2]u64{0x46c683124b0b36fc, 0xf6d6de26647a48cb}
 }
@@ -195,6 +196,10 @@ check_cave_roofs :: proc(t: ^testing.T) {
 
 @(private="file")
 world_make :: proc() {
+	// Process-lifetime world globals (known, archipelago, arrivals, formed, spread_buckets) outlive
+	// individual @(test) Rollback_Stack allocators, so allocate them on the real heap once.
+	if len(formed) > 0 do return
+	context.allocator = runtime.heap_allocator()
 	world_seed = 7
 	seed = world_seed
 	@(static) first: Formed
@@ -244,4 +249,518 @@ forming_is_deterministic :: proc(t: ^testing.T) {
 	testing.expect_value(t, here, there)
 	testing.expect(t, slice.equal(rivers.rise[:], formed[1].rivers.rise[:]))
 	testing.expect_value(t, [2]u64{start, there}, GOLDEN)
+}
+
+// ---- Continental Macro & Walkable 16 m Tile Determinism and Seam Tests ----------------------
+
+@(private="file")
+ensure_world_ready :: proc() {
+	world_make()
+}
+
+@(private="file")
+ensure_continent_ready :: proc() {
+	context.allocator = runtime.heap_allocator()
+	continent_form()
+}
+
+@(private="file")
+continent_macro_hash :: proc() -> u64 {
+	w := &continent_world
+	h := hash.fnv64a(slice.to_bytes(w.h))
+	h = h*16777619 ~ hash.fnv64a(slice.to_bytes(w.fill))
+	h = h*16777619 ~ hash.fnv64a(slice.to_bytes(w.area))
+	h = h*16777619 ~ hash.fnv64a(slice.to_bytes(w.flow))
+	h = h*16777619 ~ hash.fnv64a(slice.to_bytes(w.lake))
+	h = h*16777619 ~ hash.fnv64a(slice.to_bytes(w.rain))
+	h = h*16777619 ~ hash.fnv64a(slice.to_bytes(w.inland))
+	h = h*16777619 ~ hash.fnv64a(slice.to_bytes(w.biome))
+	h = h*16777619 ~ hash.fnv64a(slice.to_bytes(w.province))
+	return h
+}
+
+@(test)
+continent_macro_is_deterministic :: proc(t: ^testing.T) {
+	ensure_world_ready()
+	context.allocator = runtime.heap_allocator()
+	cache := continent_path()
+	_ = os.remove(cache)
+	continent_world.ready = false
+	continent_form()
+	h1 := continent_macro_hash()
+	testing.expect(t, continent_world.ready && !continent_world.from_cache)
+
+	_ = os.remove(cache)
+	continent_world.ready = false
+	continent_form()
+	h2 := continent_macro_hash()
+	testing.expect(t, continent_world.ready && !continent_world.from_cache)
+	fmt.printfln("continent macro hash: run1 %x, run2 %x (%.2f s)", h1, h2, continent_world.took)
+	testing.expect_value(t, h1, h2)
+}
+
+// Pick a 2×2 mainland tile cluster on seed 7 that straddles BOTH a high mountain ridge/flank
+// AND a major continental river crossing a shared interior core boundary.
+@(private="file")
+pick_mountain_river_cluster :: proc() -> (tx0, tz0: i32, ok: bool) {
+	w := &continent_world
+	n := w.n
+	best_score := f32(0)
+	// Scan candidate 2×2 core intersections on the 512 m Macro grid (stride 4 cells = 2 km).
+	for mj := 160; mj < n - 160; mj += 6 {
+		for mi := 160; mi < n - 160; mi += 6 {
+			c := mj*n + mi
+			if w.h[c] <= 20 || w.flow[c] < 12 || w.area[c] < 150 || w.lake[c] > NO_LAKE*0.5 do continue
+			// Convert this major river point to the nearest 4,096 m tile corner so the river crosses a shared border!
+			wp := world_of(macro_km(mi, mj, n))
+			cx := i32(math.round(wp.x/f64(TILE_CORE)))
+			cz := i32(math.round(wp.y/f64(TILE_CORE)))
+			// Check the 2×2 cluster {(cx-1,cz-1), (cx,cz-1), (cx-1,cz), (cx,cz)} whose shared border meets at (cx, cz)*4096.
+			t0x, t0z := cx - 1, cz - 1
+			x_lo, z_lo := f64(t0x)*TILE_CORE, f64(t0z)*TILE_CORE
+			x_mid, z_mid := f64(cx)*TILE_CORE, f64(cz)*TILE_CORE
+			// Sample across the 8,192 m cluster and specifically along the shared interior cross.
+			lo_h, hi_h, border_flow, border_hi := f32(1e9), f32(-1e9), f32(0), f32(-1e9)
+			land_n, total_n := 0, 0
+			for j in 0..<16 do for i in 0..<16 {
+				sx := x_lo + (f64(i) + 0.5)*512
+				sz := z_lo + (f64(j) + 0.5)*512
+				ms := continent_ground(sx, sz)
+				total_n += 1
+				if ms.h > 5 && ms.inland > 3 {
+					land_n += 1
+					lo_h = min(lo_h, ms.h)
+					hi_h = max(hi_h, ms.h)
+				}
+			}
+			if land_n < total_n*9/10 || hi_h < 650 || hi_h - lo_h < 450 do continue
+			// Verify a strong river crosses either the vertical (x=x_mid) or horizontal (z=z_mid) shared border
+			// AND high mountain ground also crosses a shared border.
+			for k in 0..<16 {
+				s1 := continent_ground(x_mid, z_lo + (f64(k) + 0.5)*512)
+				s2 := continent_ground(x_lo + (f64(k) + 0.5)*512, z_mid)
+				border_flow = max(border_flow, s1.river_flow, s2.river_flow)
+				border_hi = max(border_hi, s1.h, s2.h)
+			}
+			if border_flow < 10 || border_hi < 550 do continue
+			score := (hi_h - lo_h) + 0.5*border_hi + 20*math.sqrt(border_flow)
+			if score > best_score {
+				best_score = score
+				tx0, tz0, ok = t0x, t0z, true
+			}
+		}
+	}
+	return
+}
+
+@(private="file")
+tile_band_bytes :: proc(b: ^Tile_Band) -> int {
+	total := size_of(Tile_Band)
+	for lvl in b.levels do for st in lvl.strips {
+		total += len(st.z)*size_of(f32) + len(st.weathered)*size_of(f32) + len(st.sea)*size_of(bool)
+	}
+	return total
+}
+
+@(private="file")
+tile_formed_bytes :: proc(f: ^Formed) -> int {
+	total := size_of(Formed)
+	if f.land.grid != nil {
+		g := f.land.grid
+		total += len(g.block) + len(g.bodies)*size_of(Grid_Body) + len(g.lake_floor)*size_of(f32) + len(g.order)*size_of(i32) + len(g.inflows)*size_of(Tile_Inflow)
+	}
+	for l in 1..<len(f.land.z) do total += len(f.land.z[l])*size_of(f32)
+	for sl in ([?][]f32{f.land.slope, f.land.wet, f.land.live, f.land.belt, f.land.belt_rise, f.land.facing, f.land.hump, f.land.inland, f.land.sun, f.land.exposed, f.land.above, f.land.table, f.land.soil, f.land.age, f.land.valley, f.land.slid, f.land.swell, f.land.surf, f.land.supply, f.land.lifted, f.land.rain, f.land.flow}) {
+		total += len(sl)*size_of(f32)
+	}
+	total += (len(f.land.flora) + len(f.land.community) + len(f.land.lake))
+	total += len(f.land.pebble)*size_of(Mat) + len(f.land.mouth)*size_of(u16) + len(f.land.hydro)*size_of(Hydrology)
+	total += len(f.rivers.stream) + len(f.rivers.segments)*size_of(Segment) + len(f.rivers.ribbon)*size_of([4]f32) + len(f.rivers.rise)*size_of(f32)
+	for b in f.rivers.buckets do total += len(b)*size_of(i32)
+	total += len(f.trails.segments)*size_of(Trail_Segment) + (len(f.trails.wade) + len(f.trails.cost))*size_of(f32)
+	return total
+}
+
+// Form a 2×2 tile cluster {(tx0,tz0), (tx0+1,tz0), (tx0,tz0+1), (tx0+1,tz0+1)} in 4-color order.
+// `parallel` controls whether colors 1 and 2 form concurrently on worker threads in reversed order.
+@(private="file")
+form_cluster :: proc(tx0, tz0: i32, parallel: bool) -> (tiles: ^[4]Formed, bands: ^[4]Tile_Band) {
+	tiles = new([4]Formed)
+	bands = new([4]Tile_Band)
+	coords := [4][2]i32{{tx0, tz0}, {tx0 + 1, tz0}, {tx0, tz0 + 1}, {tx0 + 1, tz0 + 1}}
+	// Map each 4-color 0..3 to its index 0..3 inside the 2×2 cluster.
+	by_color: [4]int
+	for c, i in coords do by_color[tile_color(c.x, c.y)] = i
+
+	nb_bands_for :: proc(idx: int, coords: [4][2]i32, bands: ^[4]Tile_Band) -> (nb: [8]^Tile_Band) {
+		me := coords[idx]
+		for j in 0..<4 do if j != idx {
+			dx, dz := int(coords[j].x - me.x), int(coords[j].y - me.y)
+			for o, k in OFFSETS do if o.x == dx && o.y == dz && bands[j].ready {
+				nb[k] = &bands[j]
+				break
+			}
+		}
+		return
+	}
+
+	// Color 0 (always independent).
+	i0 := by_color[0]
+	tile_form(coords[i0].x, coords[i0].y, {}, &tiles[i0], &bands[i0])
+
+	i1, i2, i3 := by_color[1], by_color[2], by_color[3]
+	if parallel {
+		// Opposite order (color 2 + color 1 concurrently on separate threads, then color 3 on worker thread).
+		Job :: struct { tx, tz: i32, nb: [8]^Tile_Band, out: ^Formed, band: ^Tile_Band }
+		worker :: proc(j: ^Job) {
+			alone = true
+			quiet = true
+			tile_form(j.tx, j.tz, j.nb, j.out, j.band)
+			quiet = false
+			free_all(context.temp_allocator)
+		}
+		j2 := Job{coords[i2].x, coords[i2].y, nb_bands_for(i2, coords, bands), &tiles[i2], &bands[i2]}
+		j1 := Job{coords[i1].x, coords[i1].y, nb_bands_for(i1, coords, bands), &tiles[i1], &bands[i1]}
+		t2 := thread.create_and_start_with_poly_data(&j2, worker)
+		t1 := thread.create_and_start_with_poly_data(&j1, worker)
+		thread.join(t2); thread.destroy(t2)
+		thread.join(t1); thread.destroy(t1)
+		j3 := Job{coords[i3].x, coords[i3].y, nb_bands_for(i3, coords, bands), &tiles[i3], &bands[i3]}
+		t3 := thread.create_and_start_with_poly_data(&j3, worker)
+		thread.join(t3); thread.destroy(t3)
+	} else {
+		// Serial in canonical 0 -> 1 -> 2 -> 3 order.
+		tile_form(coords[i1].x, coords[i1].y, nb_bands_for(i1, coords, bands), &tiles[i1], &bands[i1])
+		tile_form(coords[i2].x, coords[i2].y, nb_bands_for(i2, coords, bands), &tiles[i2], &bands[i2])
+		tile_form(coords[i3].x, coords[i3].y, nb_bands_for(i3, coords, bands), &tiles[i3], &bands[i3])
+	}
+	return
+}
+
+@(test)
+continent_tile_seams_and_determinism :: proc(t: ^testing.T) {
+	prev := bind(here)
+	defer bind(prev)
+	ensure_world_ready()
+	ensure_continent_ready()
+
+	tx0, tz0, found := pick_mountain_river_cluster()
+	testing.expect(t, found)
+	if !found do return
+
+	quiet = true
+	tiles_a, bands_a := form_cluster(tx0, tz0, false)
+	tiles_b, bands_b := form_cluster(tx0, tz0, true)
+	quiet = false
+	defer {
+		for i in 0..<4 {
+			tile_free(&tiles_a[i]); tile_band_free(&bands_a[i])
+			tile_free(&tiles_b[i]); tile_band_free(&bands_b[i])
+		}
+		free(tiles_a); free(bands_a)
+		free(tiles_b); free(bands_b)
+	}
+
+	// 1. Bit-exact determinism across opposite visit orders and serial vs parallel execution.
+	total_sec := f64(0)
+	for i in 0..<4 {
+		bound(&tiles_a[i])
+		ha := land_hash()
+		bound(&tiles_b[i])
+		hb := land_hash()
+		fmt.printfln("tile (%d,%d) color %d: formed in %.2f s, RAM %.1f MB (band %.0f KB), hash serial %x vs parallel %x",
+			tiles_a[i].region.tile_key.x, tiles_a[i].region.tile_key.y,
+			tile_color(tiles_a[i].region.tile_key.x, tiles_a[i].region.tile_key.y),
+			tiles_a[i].seconds, f64(tile_formed_bytes(&tiles_a[i]))/(1024*1024), f64(tile_band_bytes(&bands_a[i]))/1024, ha, hb)
+		testing.expect_value(t, ha, hb)
+		total_sec += tiles_a[i].seconds
+	}
+
+	// Optional stitched visual proof PNG (triggered via ODINCRAFT_TILE_MAP env var).
+	if map_path := os.get_env("ODINCRAFT_TILE_MAP", context.temp_allocator); map_path != "" {
+		ptrs := [4]^Formed{&tiles_a[0], &tiles_a[1], &tiles_a[2], &tiles_a[3]}
+		tile_cluster_map(ptrs, map_path)
+		fmt.printfln("wrote stitched 2×2 16 m tile map to %s", map_path)
+	}
+
+	// Stitch the 4 owned 256×256 cores into one 512×512 (8,192 m) 16 m grid for seam & hollow analysis.
+	CORE_N :: TILE_CORE/LAND_CELL   // 256
+	FULL_N :: 2*CORE_N              // 512
+	off := TILE_CROP/LAND_CELL      // 16
+
+	sz := make([]f32, FULL_N*FULL_N)
+	sfill := make([]f32, FULL_N*FULL_N)
+	sflow := make([]f32, FULL_N*FULL_N)
+	sarea := make([]f32, FULL_N*FULL_N)
+	ssea := make([]bool, FULL_N*FULL_N)
+	defer { delete(sz); delete(sfill); delete(sflow); delete(sarea); delete(ssea) }
+
+	z_min, z_max := f32(1e9), f32(-1e9)
+	for q in 0..<4 {
+		qx, qz := q%2, q/2
+		f := &tiles_a[q]
+		g := f.land.grid
+		for y in 0..<CORE_N do for x in 0..<CORE_N {
+			sc := (y + off)*g.n + (x + off)
+			dc := (qz*CORE_N + y)*FULL_N + (qx*CORE_N + x)
+			sz[dc] = g.z[sc]
+			sfill[dc] = g.fill[sc]
+			sflow[dc] = f.land.flow[sc]
+			sarea[dc] = g.area[sc]
+			ssea[dc] = g.sea[sc]
+			if !ssea[dc] { z_min = min(z_min, sz[dc]); z_max = max(z_max, sz[dc]) }
+		}
+	}
+
+	// 2. Closed hollows > 2 m within 100 m (6 cells) of any shared interior core boundary.
+	pfill := make([]f32, FULL_N*FULL_N)
+	pseen := make([]bool, FULL_N*FULL_N)
+	defer { delete(pfill); delete(pseen) }
+	copy(pfill, sz)
+	hp: Heap
+	defer delete(hp.items)
+	for y in 0..<FULL_N do for x in 0..<FULL_N {
+		c := y*FULL_N + x
+		if ssea[c] || x == 0 || y == 0 || x == FULL_N - 1 || y == FULL_N - 1 {
+			pseen[c] = true
+			pfill[c] = max(sz[c], 0)
+			heap_push(&hp, {pfill[c], i32(c)})
+		}
+	}
+	for hp.n > 0 {
+		item := heap_pop(&hp)
+		c := int(item.c)
+		cx, cy := c%FULL_N, c/FULL_N
+		for o in OFFSETS {
+			nx, ny := cx + o.x, cy + o.y
+			if nx < 0 || ny < 0 || nx >= FULL_N || ny >= FULL_N do continue
+			nb := ny*FULL_N + nx
+			if pseen[nb] do continue
+			pseen[nb] = true
+			pfill[nb] = max(sz[nb], item.h)
+			heap_push(&hp, {pfill[nb], i32(nb)})
+		}
+	}
+	border_hollows_gt2 := 0
+	max_border_hollow := f32(0)
+	for y in 6..<FULL_N - 6 do for x in 6..<FULL_N - 6 {
+		near_border := abs(x - CORE_N) <= 6 || abs(y - CORE_N) <= 6
+		if !near_border do continue
+		c := y*FULL_N + x
+		if ssea[c] do continue
+		depth := pfill[c] - sz[c]
+		max_border_hollow = max(max_border_hollow, depth)
+		if depth > 2.0 do border_hollows_gt2 += 1
+	}
+	fmt.printfln("cluster (%d,%d)..(%d,%d) elev %.0f..%.0f m (%.2f s total): border closed hollows >2 m = %d (max %.2f m)",
+		tx0, tz0, tx0 + 1, tz0 + 1, z_min, z_max, total_sec, border_hollows_gt2, max_border_hollow)
+	testing.expect_value(t, border_hollows_gt2, 0)
+
+	// 3. Cross-border height step p50/p95/p99/max vs interior max at the same macro slope bin.
+	SLOPE_BINS :: 4
+	bin_of :: proc(s: f32) -> int {
+		if s < 0.05 do return 0
+		if s < 0.15 do return 1
+		if s < 0.30 do return 2
+		return 3
+	}
+	border_steps: [SLOPE_BINS][dynamic]f32
+	interior_max: [SLOPE_BINS]f32
+	all_border: [dynamic]f32
+	defer {
+		for i in 0..<SLOPE_BINS do delete(border_steps[i])
+		delete(all_border)
+	}
+	x_lo_w, z_lo_w := f64(tx0)*TILE_CORE, f64(tz0)*TILE_CORE
+	for y in 0..<FULL_N do for x in 0..<FULL_N - 1 {
+		c0, c1 := y*FULL_N + x, y*FULL_N + x + 1
+		if ssea[c0] || ssea[c1] do continue
+		dz := abs(sz[c1] - sz[c0])
+		wx := x_lo_w + f64(x + 1)*LAND_CELL
+		wz := z_lo_w + (f64(y) + 0.5)*LAND_CELL
+		b := bin_of(continent_ground(wx, wz).slope)
+		if x == CORE_N - 1 {
+			append(&border_steps[b], dz)
+			append(&all_border, dz)
+		} else {
+			interior_max[b] = max(interior_max[b], dz)
+		}
+	}
+	for y in 0..<FULL_N - 1 do for x in 0..<FULL_N {
+		c0, c1 := y*FULL_N + x, (y + 1)*FULL_N + x
+		if ssea[c0] || ssea[c1] do continue
+		dz := abs(sz[c1] - sz[c0])
+		wx := x_lo_w + (f64(x) + 0.5)*LAND_CELL
+		wz := z_lo_w + f64(y + 1)*LAND_CELL
+		b := bin_of(continent_ground(wx, wz).slope)
+		if y == CORE_N - 1 {
+			append(&border_steps[b], dz)
+			append(&all_border, dz)
+		} else {
+			interior_max[b] = max(interior_max[b], dz)
+		}
+	}
+	pct :: proc(s: []f32, p: f32) -> f32 {
+		if len(s) == 0 do return 0
+		return s[clamp(int(f32(len(s) - 1)*p), 0, len(s) - 1)]
+	}
+	slice.sort(all_border[:])
+	fmt.printfln("cross-border 16 m steps (n=%d): p50=%.2f m, p95=%.2f m, p99=%.2f m, max=%.2f m",
+		len(all_border), pct(all_border[:], 0.50), pct(all_border[:], 0.95), pct(all_border[:], 0.99), pct(all_border[:], 1.0))
+	for b in 0..<SLOPE_BINS {
+		if len(border_steps[b]) == 0 do continue
+		slice.sort(border_steps[b][:])
+		p99, bmax := pct(border_steps[b][:], 0.99), pct(border_steps[b][:], 1.0)
+		fmt.printfln("  slope bin %d (n=%d): border p50=%.2f p95=%.2f p99=%.2f max=%.2f m vs interior max=%.2f m",
+			b, len(border_steps[b]), pct(border_steps[b][:], 0.50), pct(border_steps[b][:], 0.95), p99, bmax, interior_max[b])
+		testing.expect(t, p99 <= interior_max[b] + 0.01)
+		testing.expect(t, bmax <= interior_max[b] + 0.01)
+	}
+
+	// Also measure continuous Steffen `land_at` jump directly across the shared border line (x = border ± 0.01 m).
+	steffen_jumps := make([dynamic]f32)
+	defer delete(steffen_jumps)
+	x_mid_w, z_mid_w := f64(tx0 + 1)*TILE_CORE, f64(tz0 + 1)*TILE_CORE
+	for qz in 0..<2 {
+		fa, fb := &tiles_a[qz*2 + 0], &tiles_a[qz*2 + 1]
+		for k in 0..<CORE_N {
+			wz := f64(tz0 + i32(qz))*TILE_CORE + (f64(k) + 0.5)*LAND_CELL
+			bound(fa)
+			za := land_at(land.z[0], land.n, x_mid_w - 0.01 - f64(region.origin.x), wz - f64(region.origin.y))
+			bound(fb)
+			zb := land_at(land.z[0], land.n, x_mid_w + 0.01 - f64(region.origin.x), wz - f64(region.origin.y))
+			append(&steffen_jumps, abs(za - zb))
+		}
+	}
+	for qx in 0..<2 {
+		fa, fb := &tiles_a[qx], &tiles_a[2 + qx]
+		for k in 0..<CORE_N {
+			wx := f64(tx0 + i32(qx))*TILE_CORE + (f64(k) + 0.5)*LAND_CELL
+			bound(fa)
+			za := land_at(land.z[0], land.n, wx - f64(region.origin.x), z_mid_w - 0.01 - f64(region.origin.y))
+			bound(fb)
+			zb := land_at(land.z[0], land.n, wx - f64(region.origin.x), z_mid_w + 0.01 - f64(region.origin.y))
+			append(&steffen_jumps, abs(za - zb))
+		}
+	}
+	slice.sort(steffen_jumps[:])
+	fmt.printfln("continuous land_at border discontinuity (n=%d): p50=%.4f m, p95=%.4f m, p99=%.4f m, max=%.4f m",
+		len(steffen_jumps), pct(steffen_jumps[:], 0.50), pct(steffen_jumps[:], 0.95), pct(steffen_jumps[:], 0.99), pct(steffen_jumps[:], 1.0))
+
+	// 4. River continuity across shared borders + zero spurious Mouth features on internal ONWARD exits.
+	spurious_mouths := 0
+	for i in 0..<4 {
+		f := &tiles_a[i]
+		g := f.land.grid
+		for feat in f.region.features do if feat.kind == .Mouth {
+			bound(f)
+			c := land_cell(feat.at.x, feat.at.y)
+			cx, cz := c%g.n, c/g.n
+			has_sea := false
+			for o in OFFSETS {
+				nx, nz := cx + o.x, cz + o.y
+				if nx >= 0 && nz >= 0 && nx < g.n && nz < g.n && g.sea[nz*g.n + nx] do has_sea = true
+			}
+			if !has_sea do spurious_mouths += 1
+		}
+	}
+	testing.expect_value(t, spurious_mouths, 0)
+
+	// Inspect major rivers crossing the shared core borders (handling 8-connected diagonal steps across the rim).
+	river_crossings := 0
+	max_river_flow := f32(0)
+	max_stage_step := f32(0)
+	max_flow_ratio_err := f32(0)
+	max_area_ratio_err := f32(0)
+	check_river_border :: proc(fa, fb: ^Formed, base_x, base_z: f64, vertical: bool, crossings: ^int, max_q, max_stage, max_qerr, max_aerr: ^f32) {
+		CORE_N :: TILE_CORE/LAND_CELL
+		for k in 0..<CORE_N {
+			wx_a := base_x - 8 if vertical else base_x + (f64(k) + 0.5)*LAND_CELL
+			wz_a := base_z + (f64(k) + 0.5)*LAND_CELL if vertical else base_z - 8
+			bound(fa)
+			ca := land_cell(wx_a - f64(region.origin.x), wz_a - f64(region.origin.y))
+			qa, aa := land.flow[ca], land.grid.area[ca]
+			if qa < 2.0 do continue
+			sa := land.belt[ca] if (len(land.belt) > 0 && land.belt[ca] > NO_WATER*0.5) else land.grid.fill[ca] - FREEBOARD
+			// Match against the 8-connected neighbour [k-1..k+1] on the far side of the shared border.
+			bound(fb)
+			best_qb, best_ab, best_sb := f32(0), f32(0), f32(0)
+			for dk in -1..=1 {
+				kk := clamp(k + dk, 0, CORE_N - 1)
+				wx_b := base_x + 8 if vertical else base_x + (f64(kk) + 0.5)*LAND_CELL
+				wz_b := base_z + (f64(kk) + 0.5)*LAND_CELL if vertical else base_z + 8
+				cb := land_cell(wx_b - f64(region.origin.x), wz_b - f64(region.origin.y))
+				if land.flow[cb] > best_qb {
+					best_qb, best_ab = land.flow[cb], land.grid.area[cb]
+					best_sb = land.belt[cb] if (len(land.belt) > 0 && land.belt[cb] > NO_WATER*0.5) else land.grid.fill[cb] - FREEBOARD
+				}
+			}
+			if best_qb >= 2.0 {
+				crossings^ += 1
+				max_q^ = max(max_q^, max(qa, best_qb))
+				max_stage^ = max(max_stage^, abs(sa - best_sb))
+				max_qerr^ = max(max_qerr^, abs(qa - best_qb)/max(qa, best_qb))
+				max_aerr^ = max(max_aerr^, abs(aa - best_ab)/max(aa, best_ab))
+			}
+		}
+	}
+	for qz in 0..<2 {
+		check_river_border(&tiles_a[qz*2 + 0], &tiles_a[qz*2 + 1], x_mid_w, f64(tz0 + i32(qz))*TILE_CORE, true, &river_crossings, &max_river_flow, &max_stage_step, &max_flow_ratio_err, &max_area_ratio_err)
+	}
+	for qx in 0..<2 {
+		check_river_border(&tiles_a[qx], &tiles_a[2 + qx], f64(tx0 + i32(qx))*TILE_CORE, z_mid_w, false, &river_crossings, &max_river_flow, &max_stage_step, &max_flow_ratio_err, &max_area_ratio_err)
+	}
+	fmt.printfln("river crossings (>=2 m³/s): %d, peak flow=%.1f m³/s, max stage step=%.3f m, max rel flow diff=%.2f%%, max rel area diff=%.2f%%, spurious mouths=%d",
+		river_crossings, max_river_flow, max_stage_step, 100*max_flow_ratio_err, 100*max_area_ratio_err, spurious_mouths)
+	testing.expect(t, river_crossings >= 1)
+	testing.expect(t, max_stage_step < 0.35)
+	testing.expect(t, max_flow_ratio_err < 0.25)
+	testing.expect(t, max_area_ratio_err < 0.25)
+
+	// 5. Rock, soil, climate, and tree-count continuity across shared borders.
+	rock_total, rock_match := 0, 0
+	max_temp_diff, max_rain_diff := f32(0), f32(0)
+	soil_diffs := make([dynamic]f32)
+	defer delete(soil_diffs)
+	for k := 4; k < CORE_N - 4; k += 4 {
+		wz := f64(tz0)*TILE_CORE + (f64(k) + 0.5)*LAND_CELL
+		fa, fb := &tiles_a[0], &tiles_a[1]
+		bound(fa)
+		pa := Point{x = x_mid_w - 0.5 - f64(region.origin.x), z = wz - f64(region.origin.y), cell = 1}
+		za := land_at(land.z[0], land.n, pa.x, pa.z)
+		ra := rock_in(za - 0.5, rock_base(pa.x, pa.z, 1), 0)
+		ta, rna, sa := temperature_at(&pa), rain_at(&pa), land_at(land.soil, land.n, pa.x, pa.z)
+
+		bound(fb)
+		pb := Point{x = x_mid_w + 0.5 - f64(region.origin.x), z = wz - f64(region.origin.y), cell = 1}
+		zb := land_at(land.z[0], land.n, pb.x, pb.z)
+		rb := rock_in(zb - 0.5, rock_base(pb.x, pb.z, 1), 0)
+		tb, rnb, sb := temperature_at(&pb), rain_at(&pb), land_at(land.soil, land.n, pb.x, pb.z)
+
+		rock_total += 1
+		if ra == rb do rock_match += 1
+		max_temp_diff = max(max_temp_diff, abs(ta - tb))
+		max_rain_diff = max(max_rain_diff, abs(rna - rnb))
+		append(&soil_diffs, abs(sa - sb))
+	}
+	slice.sort(soil_diffs[:])
+	soil_p50, soil_p95, soil_max := pct(soil_diffs[:], 0.50), pct(soil_diffs[:], 0.95), pct(soil_diffs[:], 1.0)
+	// Tree-count continuity across the shared border overlap strip [x_mid - 24, x_mid + 24] × [z_lo + 128, z_lo + 3968].
+	trees_a, trees_b: [dynamic]Tree
+	defer { delete(trees_a); delete(trees_b) }
+	bx0, bx1 := i32(x_mid_w) - 24, i32(x_mid_w) + 24
+	bz0, bz1 := i32(z_lo_w) + 128, i32(z_lo_w) + TILE_CORE - 128
+	bound(&tiles_a[0])
+	trees_in(bx0 - region.origin.x, bz0 - region.origin.y, bx1 - region.origin.x, bz1 - region.origin.y, &trees_a)
+	bound(&tiles_a[1])
+	trees_in(bx0 - region.origin.x, bz0 - region.origin.y, bx1 - region.origin.x, bz1 - region.origin.y, &trees_b)
+	tree_diff := abs(len(trees_a) - len(trees_b))
+	tree_rel := f32(tree_diff)/f32(max(len(trees_a), len(trees_b), 1))
+	fmt.printfln("border continuity: rock match=%d/%d (%.1f%%), max dTemp=%.3f °C, max dRain=%.1f mm/yr, dSoil p50=%.3f p95=%.3f max=%.3f m, trees overlap A=%d B=%d (diff %.1f%%)",
+		rock_match, rock_total, 100*f32(rock_match)/f32(max(rock_total, 1)), max_temp_diff, max_rain_diff, soil_p50, soil_p95, soil_max, len(trees_a), len(trees_b), 100*tree_rel)
+	testing.expect(t, rock_match*100 >= rock_total*95)
+	testing.expect(t, max_temp_diff < 0.25)
+	testing.expect(t, max_rain_diff < 120)
+	testing.expect(t, soil_p95 < 0.40 && soil_max < 1.0)
+	testing.expect(t, tree_rel < 0.15)
 }

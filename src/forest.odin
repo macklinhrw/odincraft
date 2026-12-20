@@ -80,7 +80,8 @@ forest_floor :: proc(blocks: []Mat, c: ^Columns, o: [3]i32) {
 		wet: f32
 		for windows in MOSS do wet = max(wet, host(windows, &p))
 		if wet <= 0 do continue
-		mat := clamp(0.68 + fbm(p.x, p.z, 5, 1, 2, seed + 842), 0, 1)
+		hx, hz := hash_pos(p.x, p.z)
+		mat := clamp(0.68 + fbm(hx, hz, 5, 1, 2, hash_seed() + 842), 0, 1)
 		if f.decay > 0 do mat *= smoothstep(0, 30, f32(f.decay - 1))
 		f.moss = u8(math.round(15*mat*wet))
 	}
@@ -90,7 +91,8 @@ forest_floor :: proc(blocks: []Mat, c: ^Columns, o: [3]i32) {
 // neighbouring trees. This is a query, never part of the forming pass.
 floor_at :: proc(x, z: f64) -> (site: Forest_Floor, blocked: bool) {
 	wx, wz := i32(math.floor(x)) + region.origin.x, i32(math.floor(z)) + region.origin.y
-	if island_at(f64(wx), f64(wz)) != here do return
+	if !region.on_continent && island_at(f64(wx), f64(wz)) != here do return
+	if here == nil do return
 	bound(here)
 	cx, cz := wx >> CHUNK_SHIFT, wz >> CHUNK_SHIFT
 	c := new(Columns, context.temp_allocator)

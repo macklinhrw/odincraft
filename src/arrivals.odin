@@ -151,12 +151,16 @@ dispersal_of :: proc(name: string) -> int {
 	return -1
 }
 
-// Whether a kind reached the island in hand, and how.
-came :: proc(name: string) -> Arrival { return arrivals[here.island.id][dispersal_of(name)] }
+// Whether a kind reached the island in hand, and how. Every continental species is native on the mainland.
+came :: proc(name: string) -> Arrival {
+	if region != nil && region.on_continent do return {reached = true, way = .Walked, from = -1, chance = 1}
+	return arrivals[here.island.id][dispersal_of(name)]
+}
 
 // How a kind came to the island in hand, or, if it did not, why not, in words.
 arrival_words :: proc(name: string) -> string {
 	k, a := DISPERSAL[dispersal_of(name)], came(name)
+	if region != nil && region.on_continent do return fmt.tprintf("the %s lives on the continent", k.name)
 	km :: proc(v: f32) -> string { return fmt.tprintf("%.1f", v) if v < 10 else fmt.tprintf("%.0f", v) }
 	from := "the continent" if a.from < 0 else fmt.tprintf("island %d (%s)", a.from, KINDS[archipelago[a.from].kind].name)
 	sea := fmt.tprintf("%s km of sea", km(a.open)) if a.open > a.gap - 0.5 else fmt.tprintf("%s km of sea (%s km today)", km(a.open), km(a.gap))

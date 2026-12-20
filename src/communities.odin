@@ -1,6 +1,8 @@
 package main
 
 import "core:fmt"
+import fnv "core:hash"
+import "core:math"
 import "core:time"
 
 // Soil and the plant communities, as ordered catalogues over the land's fields: the first row whose
@@ -209,10 +211,27 @@ flora_at :: proc(p: ^Point, k: Community_Kind, draw: f32) -> u8 {
 	return 0
 }
 
+// World-space plant community race for continental tiles (zero tile-border seams).
+race_world :: proc(p: ^Point) -> (first, second: Community_Kind, score: [Community_Kind]f32) {
+	wx, wz := p.x + f64(region.origin.x), p.z + f64(region.origin.y)
+	best := [2]f32{-1, -1}
+	for row, k in COMMUNITIES {
+		score[k] = 1 if len(row.hosts) == 0 else 0
+		for h in row.hosts do score[k] = max(score[k], host(h, p))
+		u := clamp(0.5 + fbm(wx, wz, f64(row.patch), LAND_CELL, 2, world_seed + fnv.fnv32a(transmute([]u8)row.name)), 0.001, 1)
+		key := math.pow(u, 1/(row.weight*score[k])) if score[k] > 0 else 0
+		if key > best[0] do first, second, best = k, first, {key, best[0]}
+		else if key > best[1] do second, best[1] = k, key
+	}
+	return
+}
+
 // The community at a point: the race's winner on the land's grid, read a little way off by
 // noise, so its edges wander over 10 to 50 m rather than follow the grid. And the cell read.
 community_at :: proc(x, z, cell: f64) -> (Community_Kind, int) {
-	c := land_cell(x + 24*f64(fbm(x, z, 40, cell, 2, seed + 600)), z + 24*f64(fbm(x, z, 40, cell, 2, seed + 601)))
+	hx, hz := hash_pos(x, z)
+	hs := hash_seed()
+	c := land_cell(x + 24*f64(fbm(hx, hz, 40, cell, 2, hs + 600)), z + 24*f64(fbm(hx, hz, 40, cell, 2, hs + 601)))
 	if land.community[c] == 255 do c = land_cell(x, z)
 	return Community_Kind(land.community[c]) if land.community[c] != 255 else .Coast, c
 }
@@ -229,13 +248,18 @@ plants_init :: proc() {
 	soil := make([]u8, n*n, context.temp_allocator)   // each cell's row in SOILS
 	shared(n, rows(n), &soil, proc(soil: ^[]u8, lo, hi: int) {
 		n := land.n
+		on_cont := region.on_continent
+		hs := hash_seed()
 		for c in lo*n..<hi*n {
 			land.community[c] = 255
 			if land.grid.sea[c] do continue
 			p := Point{x = (f64(c%n) + 0.5)*LAND_CELL - region.size/2, z = (f64(c/n) + 0.5)*LAND_CELL - region.size/2, cell = LAND_CELL}
-			k, _, _ := race(&p)
+			k: Community_Kind
+			if on_cont do k, _, _ = race_world(&p)
+			else do k, _, _ = race(&p)
 			land.community[c] = u8(k)
-			land.flora[c] = flora_at(&p, k, hash01(i32(c%n), i32(c/n), seed + 602))
+			gx, gz := grid_world_cell(land.grid, c)
+			land.flora[c] = flora_at(&p, k, hash01(gx, gz, hs + 602))
 			land.age[c] = stand_draw(p.x, p.z, c)
 			row, _ := soil_at(&p)
 			soil[c] = u8(row)

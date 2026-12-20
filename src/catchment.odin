@@ -78,6 +78,14 @@ land_flow :: proc(g: ^Grid) {
 		h.recharge, h.store, h.through = recharge, store, recharge*scale
 		h.low, dry[c], land.flow[c] = runoff*(1 - contrast)*scale, delayed*scale, runoff*scale
 	}
+	if region.on_continent && len(g.inflows) > 0 {
+		for inf in g.inflows {
+			if inf.cell < 0 || int(inf.cell) >= g.n*g.n || g.sea[inf.cell] do continue
+			land.flow[inf.cell] += inf.flow_m3s
+			land.hydro[inf.cell].low += inf.low_m3s
+			land.hydro[inf.cell].through += inf.through_m3s
+		}
+	}
 	seep, returned, direct: f64
 	#reverse for ci in g.order {
 		c, r := int(ci), g.next[ci]
@@ -138,19 +146,27 @@ spread_flood :: proc(g: ^Grid, h: []Hydrology, streams: []bool, lakes: []u8) {
 // A high tide can reach a low flat only from open sea, through other
 // low cells. Use a relative index. Fresh river flow dilutes it.
 tidal_reach :: proc(g: ^Grid, sea: []f32) {
+	n := g.n
 	q := make([dynamic]i32)
 	defer delete(q)
 	for c in g.order do if g.z[c] < 1.6 && land.inland[c] <= g.d && land.lake[c] == 0 {
-		for o in SIDES_OF_CELL do if sea[int(c) + o.x + o.y*g.n] > 0 {
-			land.hydro[c].salt = 1
-			append(&q, c)
-			break
+		cx, cz := int(c)%n, int(c)/n
+		for o in SIDES_OF_CELL {
+			nx, nz := cx + o.x, cz + o.y
+			if nx >= 0 && nz >= 0 && nx < n && nz < n && sea[nz*n + nx] > 0 {
+				land.hydro[c].salt = 1
+				append(&q, c)
+				break
+			}
 		}
 	}
 	for i := 0; i < len(q); i += 1 {
 		c := int(q[i])
+		cx, cz := c%n, c/n
 		for o in SIDES_OF_CELL {
-			j := c + o.x + o.y*g.n
+			nx, nz := cx + o.x, cz + o.y
+			if nx < 0 || nz < 0 || nx >= n || nz >= n do continue
+			j := nz*n + nx
 			if g.sea[j] || g.z[j] >= 1.6 || land.lake[j] > 0 || land.hydro[j].salt > 0 do continue
 			if s := land.hydro[c].salt - 0.09; s > 0 {
 				land.hydro[j].salt = s
@@ -166,14 +182,25 @@ tidal_reach :: proc(g: ^Grid, sea: []f32) {
 // Keep gravels and fines separate, in m³ over a representative century.
 Sediment :: struct { supplied, stored, exported: [2]f64 }
 alluvium :: proc(g: ^Grid) {
-	load := make([][2]f32, g.n*g.n)
+	n := g.n
+	load := make([][2]f32, n*n)
 	defer delete(load)
 	a := g.d*g.d
 	b := &land.sediment
+	if region.on_continent && len(g.inflows) > 0 {
+		for inf in g.inflows {
+			if inf.cell < 0 || int(inf.cell) >= n*n || g.sea[inf.cell] do continue
+			load[inf.cell] += inf.sed
+			for v, i in inf.sed do b.supplied[i] += f64(v)
+		}
+	}
 	#reverse for ci in g.order {
 		c, r := int(ci), g.next[ci]
 		h := &land.hydro[c]
-		grade := g.fill[c]/g.d if r < 0 else max(g.fill[c] - g.fill[r], 0)/span(g, c, int(r))
+		grade: f32
+		if r == ONWARD do grade = land.slope[c]
+		else if r < 0 do grade = g.fill[c]/g.d
+		else do grade = max(g.fill[c] - g.fill[r], 0)/span(g, c, int(r))
 		if r != SINK && land.lake[c] == 0 {
 			stone := rock_in(g.z[c] - 0.5, grid_under(g, c), ROCK_SIM)
 			fraction := clamp(0.95*MATERIALS[stone].strength*(1 - 0.6*g.weathered[c]), 0.04, 0.85)
@@ -193,16 +220,21 @@ alluvium :: proc(g: ^Grid) {
 			else do take *= min(1, a*2/max(take.x + take.y, 1))
 			load[c] -= take
 			for v, i in take do b.stored[i] += f64(v)
+			cx, cz := c%n, c/n
 			count := 0
 			for o in SIDES_OF_CELL {
-				j := c + o.x + o.y*g.n
+				nx, nz := cx + o.x, cz + o.y
+				if nx < 0 || nz < 0 || nx >= n || nz >= n do continue
+				j := nz*n + nx
 				if !rivers.stream[j] && land.hydro[j].flood > 0 do count += 1
 			}
 			if count > 0 {
 				silt := 0.65*take.y
 				take.y -= silt
 				for o in SIDES_OF_CELL {
-					j := c + o.x + o.y*g.n
+					nx, nz := cx + o.x, cz + o.y
+					if nx < 0 || nz < 0 || nx >= n || nz >= n do continue
+					j := nz*n + nx
 					if !rivers.stream[j] && land.hydro[j].flood > 0 do land.hydro[j].deposit += silt/(a*f32(count))
 				}
 			}
@@ -219,11 +251,12 @@ alluvium :: proc(g: ^Grid) {
 // These trial depths and durations are indices for the habitat rules.
 // A perched rain-fed wetland can stand well above the river below it.
 floodplains :: proc(g: ^Grid, sea: []f32) {
+	n := g.n
 	tidal_reach(g, sea)
 	for c in g.order {
 		h := &land.hydro[c]
-		if rivers.stream[c] && g.area[c] >= CHANNEL_AREA && g.next[c] >= 0 && land.table[c] < SANK {
-			grade := (g.fill[c] - g.fill[g.next[c]])/g.d
+		if rivers.stream[c] && g.area[c] >= CHANNEL_AREA && (g.next[c] >= 0 || g.next[c] == ONWARD) && land.table[c] < SANK {
+			grade := land.slope[c] if g.next[c] == ONWARD else (g.fill[c] - g.fill[g.next[c]])/g.d
 			wet := 2*land.flow[c] - h.low
 			h.flood = min(1.95, 2.3*math.sqrt(wet))*smoothstep(0.075, 0.012, grade)
 		}
@@ -238,8 +271,11 @@ floodplains :: proc(g: ^Grid, sea: []f32) {
 	// Flat soil holds water near a spring even just outside its channel.
 	for ci in g.order do if land.hydro[ci].spring > 0 {
 		c := int(ci)
+		cx, cz := c%n, c/n
 		for o in OFFSETS {
-			j := c + o.x + o.y*g.n
+			nx, nz := cx + o.x, cz + o.y
+			if nx < 0 || nz < 0 || nx >= n || nz >= n do continue
+			j := nz*n + nx
 			if !g.sea[j] && g.z[j] <= g.z[c] + 0.3 && g.z[j] >= g.z[c] - 3 {
 				land.hydro[j].seep = max(land.hydro[j].seep, 0.70*land.hydro[c].seep)
 			}
@@ -265,7 +301,7 @@ floodplains :: proc(g: ^Grid, sea: []f32) {
 		if wet > 0.76 && h.flood < 0.12 && h.salt < 0.05 {
 			last := region.history[len(region.history)-1]
 			years := min(f32(6000), last.years*last.steps)
-			if abs(land.slid[c]) > 0.5 do years = min(years, region.features[landslide.feature].age)
+			if abs(land.slid[c]) > 0.5 && landslide.feature < len(region.features) do years = min(years, region.features[landslide.feature].age)
 			h.peat = 0.00052*years*smoothstep(0.76, 0.99, wet)
 		}
 	}
