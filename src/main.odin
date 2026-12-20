@@ -449,7 +449,7 @@ main :: proc() {
 			} else if seconds > 120 {
 				fmt.eprintln("video timed out waiting for the world to load")
 				break
-			} else if backlog > 0 {
+			} else if world_backlog(w) > 0 {
 				free_all(context.temp_allocator)
 				sdl.Delay(1)
 				continue

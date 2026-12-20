@@ -206,29 +206,26 @@ water_caps_and_meniscus :: proc(t: ^testing.T) {
 	water_load(&w.water, c, &b)
 
 	// Cut plane at y=5 slices cleanly through the 5 m deep basin (floor=2, surface=7 -> sub_depth=2).
-	g: Gpu
-	g.water_caps_level = min(i32)
-	quads := make([dynamic]Water_Cap_Quad, context.temp_allocator)
-	rebuilt := water_caps_build(&g, &w, 5, true, &quads)
-	defer delete(g.water_cap_list)
-	testing.expect(t, rebuilt)
-	testing.expect(t, len(g.water_cap_list) == 1)
-	testing.expect(t, len(quads) > 0)
-
-	// Verify total covered area is exactly 4x4 = 16 cells and edge cells carry solid meniscus bits.
-	total_area := f32(0)
+	// Verify every cell inside the 4x4 basin reports in_water, sub_depth=2, and adjacent solid walls
+	// match the GPU zero-VB `vs_water_cap` meniscus logic (`water_floor >= cut_y - 0.01`).
+	wet_cells := 0
 	saw_north, saw_south, saw_west, saw_east := false, false, false, false
-	for q in quads {
-		total_area += q.meta.w
-		testing.expect(t, abs(q.pos_depth.y - 5.0) < 1e-4)
-		testing.expect(t, abs(q.pos_depth.w - 2.0) < 1e-4)
-		mask := u32(q.meta.y)
-		if (mask & 1) != 0 do saw_east = true
-		if (mask & 2) != 0 do saw_west = true
-		if (mask & 4) != 0 do saw_south = true
-		if (mask & 8) != 0 do saw_north = true
+	for z in i32(0)..<CHUNK {
+		for x in i32(0)..<CHUNK {
+			in_w, sub_d, _, _ := water_at_cut(&w.water, x, z, 5)
+			expected := x >= 4 && x <= 7 && z >= 4 && z <= 7
+			testing.expect_value(t, in_w, expected)
+			if in_w {
+				wet_cells += 1
+				testing.expect(t, abs(sub_d - 2.0) < 1e-4)
+				if b.floor[int(z*CHUNK + x + 1)] >= 4.99 do saw_east = true
+				if b.floor[int(z*CHUNK + x - 1)] >= 4.99 do saw_west = true
+				if b.floor[int((z + 1)*CHUNK + x)] >= 4.99 do saw_south = true
+				if b.floor[int((z - 1)*CHUNK + x)] >= 4.99 do saw_north = true
+			}
+		}
 	}
-	testing.expect(t, abs(total_area - 16.0) < 1e-4)
+	testing.expect_value(t, wet_cells, 16)
 	testing.expect(t, saw_north && saw_south && saw_west && saw_east)
 }
 
@@ -261,11 +258,11 @@ gpu_pipelines_and_compute_init :: proc(t: ^testing.T) {
 	testing.expect(t, g.cs_fft_spectrum != nil && g.cs_fft_horiz != nil && g.cs_fft_vert != nil)
 	testing.expect(t, g.cs_ripple_step != nil && g.cs_secondary_advect != nil && g.cs_spray_particles != nil)
 
-	// Smoke-dispatch all Tier 2 compute kernels (3-cascade FFT, 512^2 ripple & secondary) and wait on fence.
+	// Smoke-dispatch all Tier 2 compute kernels (3-cascade FFT + D2->D2_ARRAY copy, 512^2 ripple & secondary) and wait on fence.
 	cmd := sdl.AcquireGPUCommandBuffer(g.dev)
 	testing.expect(t, cmd != nil)
 	v := View{dt = 1.0/60.0, surf = true}
-	run_water_compute(&g, cmd, v, water_clock_phases(1.0), {0.7071, -0.7071}, 0.25, 0, 0)
+	run_water_compute(&g, cmd, v, water_clock_phases(1.0), {0.7071, -0.7071}, 0.25, 0, 0, true)
 	fence := sdl.SubmitGPUCommandBufferAndAcquireFence(cmd)
 	testing.expect(t, fence != nil)
 	if fence != nil {

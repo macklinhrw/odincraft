@@ -565,89 +565,96 @@ fragment float4 fs_terrain(TerrainV in [[stage_in]], constant Frame &f [[buffer(
     if ((made & 1u) != 0u) albedo = float3(0.062, 0.060, 0.058);
 
     // ---- Mine-Safe Toroidal Water Lookup, Lagarde Wetness, Beer-Lambert & Caustics ----
-    float4 por = porosity_lut.read(uint2(mat & 255u, 0u));
-    float porosity = por.r;
-    float wet_darken = por.g;
-    float wet_rough = max(por.b, 0.10);
-    float wick_m = por.a * 0.55;
-
+    // Skip all water/porosity/sub/secondary texture fetches on leaf faces ((lighting & 1u) != 0u)!
+    bool is_leaf = (lighting & 1u) != 0u;
+    float porosity = 0.0;
+    float wet_darken = 1.0;
+    float wet_rough = 0.35;
     float sub_depth = 0.0;
     uint water_type = 0u;
     float2 water_flow = float2(0.0);
     float water_turb = 0.0;
     float wetness = 0.0;
-    bool is_vert_face = abs(N.y) < 0.5;
-    float floor_tol = is_vert_face ? 1.0 : 0.5;
-
-    float2 rel_focus = abs(in.rel.xz - f.focus.xz);
-    bool in_sim = f.cam_world.z > 1.0 && in.cell < 1.5 && rel_focus.x < 288.0 && rel_focus.y < 288.0;
-    float2 sample_xz = in.rel.xz + (is_vert_face ? N.xz * 0.5 : float2(0.0));
     float sky = 1.0 - float((in.info >> 4u) & 15u) / 15.0;
     sky = open_sky(sky, lighting >> 2u, in.rel, f);
 
-    bool has_sim_cell = false;
-    if (in_sim) {
-        int2 cell = int2(floor(sample_xz + f.cam_world.xy)) & 1023;
-        uint2 tc = uint2(cell);
-        float fl = water_floor.read(tc).r;
-        if (fl < 5e5) {
-            has_sim_cell = true;
-            float4 dyn = water_dyn.read(tc);
-            uint flg = water_flags.read(tc).r;
-            float d0 = dyn.x;
-            if (d0 > 0.015) {
-                float surf = fl + d0;
-                // Gate strictly on world.y >= fl - floor_tol so dry mines under rivers stay untinted;
-                // allow a small 3 m tolerance ONLY when sky-exposed (sky > 0.01) so 4x MSAA pixel-center
-                // extrapolation across 1 m submerged sea-floor/riverbed steps never misses Beer-Lambert.
-                if ((world.y >= fl - floor_tol || (sky > 0.01 && fl - world.y <= 3.0)) && world.y < surf) {
-                    sub_depth = surf - world.y;
-                    water_type = (flg >> 4u) & 7u;
-                    water_flow = dyn.yz;
-                    water_turb = unpack_foam_turb(dyn.w).y;
-                    wetness = 1.0;
-                } else if (world.y >= fl - 0.5 && world.y < surf + wick_m + 0.15) {
-                    // Capillary wicking band on banks immediately above the waterline.
-                    float above_w = max(world.y - surf, 0.0);
-                    wetness = max(wetness, 1.0 - smoothstep(0.0, max(wick_m, 0.06), above_w));
-                }
-            }
-            // Check sparse active-cut-band underground override when not submerged in Layer 0.
-            if (sub_depth <= 0.0) {
-                float sfl = water_sub_floor.read(tc).r;
-                float sd = water_sub_depth.read(tc).r;
-                if (sfl < 5e5 && sd > 0.015) {
-                    float ssurf = sfl + sd;
-                    if (world.y >= sfl - floor_tol && world.y < ssurf) {
-                        sub_depth = ssurf - world.y;
-                        water_type = 2u; // Karst / subterranean groundwater
+    if (!is_leaf) {
+        float4 por = porosity_lut.read(uint2(mat & 255u, 0u));
+        porosity = por.r;
+        wet_darken = por.g;
+        wet_rough = max(por.b, 0.10);
+        float wick_m = por.a * 0.55;
+
+        bool is_vert_face = abs(N.y) < 0.5;
+        float floor_tol = is_vert_face ? 1.0 : 0.5;
+        float2 rel_focus = abs(in.rel.xz - f.focus.xz);
+        bool in_sim = f.cam_world.z > 1.0 && in.cell < 1.5 && rel_focus.x < 288.0 && rel_focus.y < 288.0;
+        float2 sample_xz = in.rel.xz + (is_vert_face ? N.xz * 0.5 : float2(0.0));
+
+        bool has_sim_cell = false;
+        if (in_sim) {
+            int2 cell = int2(floor(sample_xz + f.cam_world.xy)) & 1023;
+            uint2 tc = uint2(cell);
+            float fl = water_floor.read(tc).r;
+            if (fl < 5e5) {
+                has_sim_cell = true;
+                float4 dyn = water_dyn.read(tc);
+                uint flg = water_flags.read(tc).r;
+                float d0 = dyn.x;
+                if (d0 > 0.015) {
+                    float surf = fl + d0;
+                    // Gate strictly on world.y >= fl - floor_tol so dry mines under rivers stay untinted;
+                    // allow a small 3 m tolerance ONLY when sky-exposed (sky > 0.01) so 4x MSAA pixel-center
+                    // extrapolation across 1 m submerged sea-floor/riverbed steps never misses Beer-Lambert.
+                    if ((world.y >= fl - floor_tol || (sky > 0.01 && fl - world.y <= 3.0)) && world.y < surf) {
+                        sub_depth = surf - world.y;
+                        water_type = (flg >> 4u) & 7u;
+                        water_flow = dyn.yz;
+                        water_turb = unpack_foam_turb(dyn.w).y;
                         wetness = 1.0;
-                    } else if (world.y >= sfl - 0.5 && world.y < ssurf + wick_m) {
-                        wetness = max(wetness, 1.0 - smoothstep(0.0, max(wick_m, 0.06), max(world.y - ssurf, 0.0)));
+                    } else if (world.y >= fl - 0.5 && world.y < surf + wick_m + 0.15) {
+                        // Capillary wicking band on banks immediately above the waterline.
+                        float above_w = max(world.y - surf, 0.0);
+                        wetness = max(wetness, 1.0 - smoothstep(0.0, max(wick_m, 0.06), above_w));
                     }
                 }
-            }
-            // GPU advected receding swash / splash wetness within the 128 m secondary window (surface-exposed only).
-            float2 ruv = (sample_xz + f.water_win.xy) / 128.0;
-            if (ruv.x > 0.02 && ruv.x < 0.98 && ruv.y > 0.02 && ruv.y < 0.98 && abs(world.y - fl) < 1.6) {
-                float adv_wet = secondary.sample(sec_smp, ruv, level(0.0)).b;
-                wetness = max(wetness, adv_wet * (1.0 - smoothstep(0.5, 1.6, abs(world.y - fl))));
+                // Check sparse active-cut-band underground override ONLY when active sub spans exist (f.mark_size.w > 0.5).
+                if (sub_depth <= 0.0 && f.mark_size.w > 0.5) {
+                    float sfl = water_sub_floor.read(tc).r;
+                    float sd = water_sub_depth.read(tc).r;
+                    if (sfl < 5e5 && sd > 0.015) {
+                        float ssurf = sfl + sd;
+                        if (world.y >= sfl - floor_tol && world.y < ssurf) {
+                            sub_depth = ssurf - world.y;
+                            water_type = 2u; // Karst / subterranean groundwater
+                            wetness = 1.0;
+                        } else if (world.y >= sfl - 0.5 && world.y < ssurf + wick_m) {
+                            wetness = max(wetness, 1.0 - smoothstep(0.0, max(wick_m, 0.06), max(world.y - ssurf, 0.0)));
+                        }
+                    }
+                }
+                // GPU advected receding swash / splash wetness within the 128 m secondary window (surface-exposed only).
+                float2 ruv = (sample_xz + f.water_win.xy) / 128.0;
+                if (ruv.x > 0.02 && ruv.x < 0.98 && ruv.y > 0.02 && ruv.y < 0.98 && abs(world.y - fl) < 1.6) {
+                    float adv_wet = secondary.sample(sec_smp, ruv, level(0.0)).b;
+                    wetness = max(wetness, adv_wet * (1.0 - smoothstep(0.5, 1.6, abs(world.y - fl))));
+                }
             }
         }
-    }
-    if (!has_sim_cell && world.y < f.cam.w && sky > 0.01) {
-        // Level 1+ or unloaded Level-0 slot: exposed sea bed only (never dry caves below sea level).
-        sub_depth = f.cam.w - world.y;
-        water_type = 0u;
-        wetness = 1.0;
-    }
+        if (!has_sim_cell && world.y < f.cam.w && sky > 0.01) {
+            // Level 1+ or unloaded Level-0 slot: exposed sea bed only (never dry caves below sea level).
+            sub_depth = f.cam.w - world.y;
+            water_type = 0u;
+            wetness = 1.0;
+        }
 
-    // Legacy static shore wetness fallback & light rain sheen on sky-exposed surfaces.
-    if ((lighting & 2u) != 0u && dist < 120.0) {
-        wetness = max(wetness, 0.72 * (1.0 - smoothstep(60.0, 120.0, dist)));
-    }
-    if (f.submerged.w > 0.01 && N.y > 0.1 && sky > 0.45 && (made & 5u) == 0u) {
-        wetness = max(wetness, f.submerged.w * 0.55 * saturate(N.y));
+        // Legacy static shore wetness fallback & light rain sheen on sky-exposed surfaces.
+        if ((lighting & 2u) != 0u && dist < 120.0) {
+            wetness = max(wetness, 0.72 * (1.0 - smoothstep(60.0, 120.0, dist)));
+        }
+        if (f.submerged.w > 0.01 && N.y > 0.1 && sky > 0.45 && (made & 5u) == 0u) {
+            wetness = max(wetness, f.submerged.w * 0.55 * saturate(N.y));
+        }
     }
 
     // Apply Lagarde (2012) physically based porosity darkening before lighting.
@@ -916,7 +923,12 @@ fragment float4 fs_sky(ScreenV in [[stage_in]], constant Frame &f [[buffer(0)]],
         // Underwater far background: deep water scatter (water surface above renders Snell's window).
         return float4(underwater_fog_base(col * 0.2, d * 80.0, f), 1.0);
     }
-    if (f.focus.w > 0.5) return float4(col, 1.0);
+    if (f.focus.w > 0.5) {
+        // In overhead view, rays pointing below the horizon only hit sky through sub-pixel terrain T-junctions;
+        // darken nadir sky smoothly so bright horizon sky never pokes as pale specks through submerged beds!
+        col = mix(col, f.bounce.xyz * 0.35, smoothstep(-0.02, -0.18, d.y));
+        return float4(col, 1.0);
+    }
     float4 c = clouds_seen(in.position.xy, f, seen, smp);
     return float4(col * c.w + c.rgb, 1.0);
 }
@@ -1228,7 +1240,8 @@ static float4 shade_water_surface(
     float bb_ratio = mix(0.11, 0.40, saturate((0.75 - opt.sigma_a.w) / 0.14));
     bb_ratio = mix(bb_ratio, 0.34, saturate(turb * 0.7));
     float3 scatter_albedo = (sigma_s * bb_ratio) / max(sigma_t, float3(1e-4));
-    float3 inscatter_frac = 1.0 - exp(-sigma_t * d_view);
+    float3 T_view = exp(-sigma_t * d_view);
+    float3 inscatter_frac = 1.0 - T_view;
     float day_f = 0.14 + 0.86 * daylight(f.sun.xyz);
     float shade_eff = 0.45 + 0.55 * cloud_s * mix(1.0, direct_s, 0.65);
     float3 sun_back = f.sunlight.xyz * (0.28 + 0.28 * hg_phase(dot(rd, f.sun.xyz), opt.sigma_a.w)) * cloud_s * direct_s;
@@ -1244,10 +1257,14 @@ static float4 shade_water_surface(
     float3 L_foam = float3(0.84, 0.87, 0.90) * (f.sunlight.xyz * 0.34 * cloud_s * direct_s + sky_n * 0.85) * (0.78 + 0.28 * f_tex.r) * (1.0 - 0.65 * roof);
 
     // ---- EXACT #14 Premultiplied-Alpha Transmittance (ZERO double-attenuation!) ----
+    // Where Beer-Lambert seafloor transmittance max_T drops below 0.4% (optically black deep abyss),
+    // smoothly close alpha to 1.0 so 1/4 MSAA HDR sky never leaks through deep seafloor T-junctions!
     float shore_fade = smoothstep(0.0, 0.08, depth);
     float F_eff = fresnel * shore_fade;
     float phi_eff = phi * shore_fade;
+    float max_T = max(T_view.r, max(T_view.g, T_view.b));
     float far_opaque = is_sea ? smoothstep(8000.0, 16000.0, dist) : 0.0;
+    far_opaque = max(far_opaque, smoothstep(0.03, 0.004, max_T));
     float k_dst = (1.0 - phi_eff) * (1.0 - F_eff) * (1.0 - far_opaque);
     float alpha = 1.0 - k_dst;
 
@@ -1619,11 +1636,15 @@ vertex SeaV vs_water(uint vid [[vertex_id]], uint cell [[instance_id]], constant
 
     float fold = 0.0;
     if (!cut_below_sea) {
-        // Near-focus vertex displacement fades to 0 before 225 m so far sea meets g.pool flush at sea_y!
+        // Near-focus vertex displacement fades to 0 before 225 m so far sea meets g.pool flush at sea_y;
+        // smooth 2.5 cm depth bias behind g.pool across 0..420 m guarantees ALL straddling far-sea quad
+        // vertices stay strictly behind g.pool's exact depth buffer while sealing every outer MSAA sample!
         float4 disp = sample_fft_disp(w_xz, rel, exposure, depth, f, fft_disp, s0);
         rel.xyz += disp.xyz;
-        if (f.cam_world.z > 1.0 && max(abs(rel.x - f.focus.x), abs(rel.z - f.focus.z)) < 310.0) {
-            rel.y += (f.submerged.x > 0.0 ? 0.002 : -0.002);
+        if (f.cam_world.z > 1.0) {
+            float r_foc = max(abs(rel.x - f.focus.x), abs(rel.z - f.focus.z));
+            float bias = 0.025 * (1.0 - smoothstep(285.0, 420.0, r_foc));
+            rel.y += (f.submerged.x > 0.0 ? bias : -bias);
         }
         fold = disp.w;
     }
@@ -1656,12 +1677,24 @@ fragment float4 fs_sea(SeaV in [[stage_in]], constant Frame &f [[buffer(0)]],
     bool cut_slice = float(in.meta.w) > 0.5;
 
     // Inside loaded Level-0 chunks, suppress far sea with premul 0 (ZERO discard, ZERO double-blend!).
-    // Both g.pool and g.water sit at exact sea_y at the 256 m seam; 0.5 px edge seals outer MSAA samples.
+    // For surface sea, only suppress when `ch` AND all 4 cardinal neighbors are simulated: this still
+    // blocks dry inland pits below sea level while letting 4x MSAA hardware depth (.GREATER at -4 mm)
+    // seal the outermost simulated chunk rim with ZERO cracks at every grazing angle!
     if (f.cam_world.z > 1.0) {
-        float2 edge = cut_slice ? float2(0.0) : sign(in.base_xz - f.focus.xz) * min(fwidth(in.base_xz) * 0.5, float2(0.5));
-        int2 ch = int2(floor((in.base_xz + edge + f.cam_world.xy) / 32.0));
+        int2 ch = int2(floor((in.base_xz + f.cam_world.xy) / 32.0));
         int2 fch = int2(floor((f.focus.xz + f.cam_world.xy) / 32.0));
-        if (abs(ch.x - fch.x) < 12 && abs(ch.y - fch.y) < 12 && simulated.read(uint2(ch & 31)).r > 0.5) return float4(0.0);
+        if (abs(ch.x - fch.x) < 12 && abs(ch.y - fch.y) < 12) {
+            bool sim_c = simulated.read(uint2(ch & 31)).r > 0.5;
+            if (cut_slice) {
+                if (sim_c) return float4(0.0);
+            } else if (sim_c &&
+                       simulated.read(uint2((ch + int2( 1, 0)) & 31)).r > 0.5 &&
+                       simulated.read(uint2((ch + int2(-1, 0)) & 31)).r > 0.5 &&
+                       simulated.read(uint2((ch + int2( 0, 1)) & 31)).r > 0.5 &&
+                       simulated.read(uint2((ch + int2( 0,-1)) & 31)).r > 0.5) {
+                return float4(0.0);
+            }
+        }
     }
 
     // Far sea cut cross-section when cut plane is below sea level: matches g.water_cap seamlessly!
@@ -1705,32 +1738,99 @@ fragment float4 fs_sea(SeaV in [[stage_in]], constant Frame &f [[buffer(0)]],
     );
 }
 
-// ---- 4. g.water_cap: ADR 0007 Cut-Plane Water Cross-Section Caps (depth_write = false) ----
-
-struct WaterCapIn {
-    float4 pos_depth [[attribute(0)]]; // xyz: local cell corner, w: sub_depth above cut (m)
-    float4 meta      [[attribute(1)]]; // x: water_type, y: solid_mask (bit0=+X,1=-X,2=+Z,3=-Z), z: roofed, w: run_x
-};
+// ---- 4. g.water_cap: Zero-VB GPU-Instanced ADR 0007 Cut-Plane Water Caps (depth_write = false) ----
 
 struct WaterCapV {
     float4 position [[position]];
     float3 rel;
-    float2 uv;        // 0..run_x along X, 0..1 along Z
-    half4  meta;      // x: sub_depth, y: roofed, z: run_x, w: unused
-    uint   info [[flat]]; // low 3 bits = water_type, bits 8..11 = solid_mask
+    float2 uv;        // 0..1 within 1x1 m cell (exact shared corners -> zero T-junction specks!)
+    half4  meta;      // x: sub_depth, y: roofed, z: 1.0, w: unused
+    uint   info [[flat]]; // low 3 bits = water_type, bits 8..11 = solid_mask (+X,-X,+Z,-Z)
+    float  clip [[clip_distance]];
 };
 
-vertex WaterCapV vs_water_cap(WaterCapIn in [[stage_in]], uint vid [[vertex_id]],
-                              constant Frame &f [[buffer(0)]], constant Draw &d [[buffer(1)]]) {
-    float u = float(vid & 1u);
-    float v = float(vid >> 1u);
-    float run_x = max(in.meta.w, 1.0);
+vertex WaterCapV vs_water_cap(uint vid [[vertex_id]], uint iid [[instance_id]],
+                              constant Frame &f [[buffer(0)]], constant Draw &d [[buffer(1)]],
+                              texture2d<float> water_floor [[texture(0)]], sampler s0 [[sampler(0)]],
+                              texture2d<float> water_dyn [[texture(1)]], sampler s1 [[sampler(1)]],
+                              texture2d<uint>  water_flags [[texture(2)]], sampler s2 [[sampler(2)]],
+                              texture2d<float> water_sub_floor [[texture(3)]], sampler s3 [[sampler(3)]],
+                              texture2d<float> water_sub_depth [[texture(4)]], sampler s4 [[sampler(4)]]) {
     WaterCapV o;
-    o.rel = d.origin.xyz + in.pos_depth.xyz + float3(u * run_x, -0.002, v);
-    o.uv = float2(u * run_x, v);
-    o.meta = half4(half(in.pos_depth.w), half(in.meta.z), half(run_x), 0.0h);
-    o.info = (uint(in.meta.x) & 7u) | ((uint(in.meta.y) & 15u) << 8u);
+    o.uv = float2(0.0);
+    o.meta = half4(0.0h);
+    o.info = 0u;
+    o.clip = -1.0;
+
+    uint lx = iid & 31u;
+    uint lz = iid >> 5u;
+    int2 cell = int2(floor(d.origin.xz + f.cam_world.xy)) + int2(int(lx), int(lz));
+    uint2 tc = uint2(cell & 1023);
+    float cut_y = f.cut.x + f.cam.y;
+
+    float fl = water_floor.read(tc).r;
+    float4 dn = water_dyn.read(tc);
+    uint flg = water_flags.read(tc).r;
+
+    bool hit = false;
+    bool is_sub = false;
+    float sub_d = 0.0;
+    uint wtype = 0u;
+    float roof = 0.0;
+
+    if (fl < 5e5 && dn.x > 0.015) {
+        float top = fl + dn.x;
+        if (cut_y > fl + 0.005 && cut_y <= top + 0.005) {
+            hit = true;
+            sub_d = max(top - cut_y, 0.05);
+            wtype = (flg >> 4u) & 7u;
+            roof = (flg & 8u) != 0u ? 1.0 : 0.0;
+        }
+    }
+    if (!hit && f.mark_size.w > 0.5) {
+        float sfl = water_sub_floor.read(tc).r;
+        float sd = water_sub_depth.read(tc).r;
+        if (sfl < 5e5 && sd > 0.015 && cut_y > sfl + 0.005 && cut_y <= sfl + sd + 0.005) {
+            hit = true;
+            is_sub = true;
+            sub_d = max(sfl + sd - cut_y, 0.05);
+            wtype = 2u;
+            roof = 1.0;
+        }
+    }
+
+    if (!hit) {
+        o.rel = float3(0.0);
+        o.position = float4(0.0, 0.0, -1.0, 1.0);
+        return o;
+    }
+
+    // 4-bit solid-neighbor meniscus mask (+X, -X, +Z, -Z) read directly from toroidal water_floor!
+    uint mask = 0u;
+    int2 nb[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+    for (uint i = 0u; i < 4u; i++) {
+        uint2 ntc = uint2((cell + nb[i]) & 1023);
+        float nfl = water_floor.read(ntc).r;
+        if (nfl < 5e5 && nfl >= cut_y - 0.01) {
+            if (is_sub) {
+                float nsfl = water_sub_floor.read(ntc).r;
+                float nsd = water_sub_depth.read(ntc).r;
+                bool n_wet = nsfl < 5e5 && nsd > 0.015 && cut_y > nsfl + 0.005 && cut_y <= nsfl + nsd + 0.005;
+                if (!n_wet) mask |= (1u << i);
+            } else {
+                mask |= (1u << i);
+            }
+        }
+    }
+
+    uint cx_off = vid & 1u;
+    uint cz_off = vid >> 1u;
+    o.rel = float3(d.origin.x + float(lx + cx_off), f.cut.x - 0.002, d.origin.z + float(lz + cz_off));
+    o.uv = float2(float(cx_off), float(cz_off));
+    o.meta = half4(half(sub_d), half(roof), 1.0h, 0.0h);
+    o.info = (wtype & 7u) | (mask << 8u);
     o.position = drawn(o.rel, f);
+    o.clip = 1.0;
     return o;
 }
 
@@ -1937,7 +2037,7 @@ vertex MistV vs_mist(uint vid [[vertex_id]], uint iid [[instance_id]],
     float3 rel = center + (right_v * q.x + up_v * q.y) * radius;
 
     o.rel = rel;
-    o.uv = half2(float(vid & 1u), float(vid >> 1u));
+    o.uv = half2(half(vid & 1u), half(vid >> 1u));
     o.meta = half3(half(fade), half(is_spray ? 1.0 : 0.0), half(fract(float(iid) * 0.6180339)));
     o.position = drawn(rel, f);
     o.clip = f.cut.x - rel.y + 0.002;
@@ -1964,7 +2064,7 @@ fragment float4 fs_mist(MistV in [[stage_in]], constant Frame &f [[buffer(0)]],
     } else {
         float2 m_uv = float2(in.uv) * 0.85 + float2(seed_v, seed_v * 1.7 + f.water_phase.z * 0.08);
         float noise_m = foam_atlas.sample(foam_smp, m_uv).a;
-        alpha = saturate(radial * radial * noise_m * fade * 0.34);
+        alpha = saturate(radial * radial * noise_m * fade * 0.25);
     }
     if (alpha <= 0.004) return float4(0.0);
 
@@ -2111,7 +2211,7 @@ kernel void cs_fft_horiz(
     uint  tid [[thread_index_in_threadgroup]],
     uint3 gid [[threadgroup_position_in_grid]]
 ) {
-    threadgroup float4 s_buf[2][FFT_N];
+    threadgroup float4 s_buf[2][256];
     uint2 coord = uint2(tid, gid.y);
 
     // Pass A: spec0 -> tmp0
@@ -2181,7 +2281,7 @@ kernel void cs_fft_vert(
     uint  tid [[thread_index_in_threadgroup]],
     uint3 gid [[threadgroup_position_in_grid]]
 ) {
-    threadgroup float4 s_buf[2][FFT_N];
+    threadgroup float4 s_buf[2][256];
     uint2 coord = uint2(gid.y, tid);
 
     // Pass A: tmp0 -> r0 (eta, dxz, Dx, Dz)
@@ -2419,9 +2519,11 @@ kernel void cs_spray_particles(
         uint em_idx = id % u.counts.y;
         GpuSprayEmitter em = emitters[em_idx];
         float q_s = em.dir_speed.w;
-        // Scale active particle density smoothly with live coupled SWE discharge!
+        float h = max(em.land_h.w, 2.5);
+        float h_scale = smoothstep(2.5, 22.0, h);
+        // Scale active particle density smoothly with live coupled SWE discharge & drop height!
         float r0 = hash21(float2(float(id & 1023u), float((id >> 10u) + u.counts.z * 7u)));
-        if (q_s < 0.03 || r0 > saturate(q_s * 0.85)) {
+        if (q_s < 0.03 || r0 > saturate(q_s * mix(0.28, 0.85, h_scale))) {
             pt.pos_life.w = 0.0;
             particles[id] = pt;
             return;
@@ -2432,7 +2534,6 @@ kernel void cs_spray_particles(
         float r4 = hash21(float2(float(id) * 0.59 + 19.1, float(u.counts.z) * 5.43));
         float2 dir = em.dir_speed.xy;
         float2 side = float2(-dir.y, dir.x);
-        float h = max(em.land_h.w, 2.5);
         float half_w = max(em.lip_half.w, 0.5);
 
         if ((id % 3u) == 0u) {
@@ -2443,18 +2544,18 @@ kernel void cs_spray_particles(
             float2 xz = em.lip_half.xz + dir * (em.dir_speed.z * t_along + 0.35 * r4) + side * side_s;
             float y = em.lip_half.y - 4.905 * t_along * t_along;
             pt.pos_life = float4(xz.x, y, xz.y, 0.45 + 0.65 * r4);
-            pt.vel_size = float4(dir.x * em.dir_speed.z + (r3 - 0.5) * 1.4, -4.9 * t_along * 0.35 + 0.8 * r2, dir.y * em.dir_speed.z + (r4 - 0.5) * 1.4, -(0.06 + 0.08 * r2));
+            pt.vel_size = float4(dir.x * em.dir_speed.z + (r3 - 0.5) * 1.4, -4.9 * t_along * 0.35 + 0.8 * r2, dir.y * em.dir_speed.z + (r4 - 0.5) * 1.4, -(0.05 + 0.07 * r2));
         } else {
-            // Rising billowy plunge-pool mist puff + thrown impact spray.
+            // Rising billowy plunge-pool mist puff + thrown impact spray (scaled smoothly with drop height h).
             float ang = TAU_F * r1;
-            float spread = (0.6 + 0.07 * h) * (0.3 + 0.7 * r2);
+            float spread = (0.45 + 0.065 * h) * (0.3 + 0.7 * r2);
             float2 rad_d = float2(cos(ang), sin(ang));
             float2 xz = em.land_h.xz + side * ((2.0 * r3 - 1.0) * half_w) + rad_d * spread;
-            float y = em.land_h.y + 0.2 + 0.6 * r4;
-            float up_v = (1.1 + 2.2 * r2) * clamp(sqrt(h / 10.0), 0.7, 2.1);
-            float2 h_v = rad_d * (0.6 + 1.4 * r3) + dir * 0.8 + u.wind_time.xy * 0.35;
-            float life = 1.4 + 2.0 * r4;
-            float sz = (0.55 + 0.75 * r3) * clamp(sqrt(h / 12.0), 0.75, 2.2);
+            float y = em.land_h.y + 0.15 + 0.5 * r4;
+            float up_v = (0.9 + 1.9 * r2) * mix(0.45, 1.9, h_scale);
+            float2 h_v = rad_d * (0.5 + 1.2 * r3) + dir * 0.65 + u.wind_time.xy * 0.35;
+            float life = mix(0.8, 1.5, h_scale) + mix(0.7, 2.0, h_scale) * r4;
+            float sz = (0.40 + 0.65 * r3) * mix(0.42, 2.0, h_scale);
             pt.pos_life = float4(xz.x, y, xz.y, life);
             pt.vel_size = float4(h_v.x, up_v, h_v.y, sz);
         }
