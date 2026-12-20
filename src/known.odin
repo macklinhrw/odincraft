@@ -67,51 +67,378 @@ window_of :: proc(p: [3]f32) -> [2]f32 {
 	return {linalg.dot(q, globe.east), -linalg.dot(q, globe.north)}*PLANET
 }
 
-// Read the known world from the regional history that has just run (regional_history), its
-// cells blended between the four round each sample.
+// Smooth three-band domain warp (km) applied when sampling the 6 km regional grid into the 2 km
+// known world, breaking residual 6 km grid axes while staying strictly invertible (max |∇| < 0.64).
+known_warp :: proc(e, s: f32) -> [2]f32 {
+	x, z := f64(e), f64(s)
+	dx := 17.0*fbm(x, z, 155, 0, 2, world_seed + 101) + 6.5*fbm(x, z, 54, 0, 2, world_seed + 103) + 2.0*fbm(x, z, 18, 0, 2, world_seed + 105)
+	dz := 17.0*fbm(x, z, 155, 0, 2, world_seed + 102) + 6.5*fbm(x, z, 54, 0, 2, world_seed + 104) + 2.0*fbm(x, z, 18, 0, 2, world_seed + 106)
+	return {dx, dz}
+}
+
+// Inverse of known_warp by fixed-point iteration, so vents and hotspots stay aligned with the
+// warped volcanic front, trenches and swells.
+known_unwarp :: proc(y: [2]f32) -> [2]f32 {
+	x := y
+	for _ in 0..<10 do x = y - known_warp(x.x, x.y)
+	return x
+}
+
+// Multifractal ridged noise in 0..1 with per-octave domain rotation to avoid axis alignment.
+ridge2 :: proc(x, z, wl: f64, octaves: int, seed: u32) -> f32 {
+	sum, amp, total, weight: f32 = 0, 1, 0, 1
+	px, pz, w := x, z, wl
+	for i in 0..<octaves {
+		v, _, _ := noise(px/w, pz/w, seed + u32(i))
+		r := 1 - abs(v*2 - 1)
+		r = r*r*weight
+		weight = clamp(r*1.6, 0.25, 1)
+		sum += amp*r
+		total += amp
+		amp *= 0.5
+		w *= 0.5
+		px, pz = 0.8*px - 0.6*pz, 0.6*px + 0.8*pz
+	}
+	return sum/total
+}
+
+catmull_weights :: proc(t: f32) -> [4]f32 {
+	t2 := t*t
+	t3 := t2*t
+	return {-0.5*t + t2 - 0.5*t3, 1 - 2.5*t2 + 1.5*t3, 0.5*t + 2*t2 - 1.5*t3, -0.5*t2 + 0.5*t3}
+}
+
+bspline_weights :: proc(t: f32) -> [4]f32 {
+	om := 1 - t
+	t2 := t*t
+	t3 := t2*t
+	return {om*om*om/6, (3*t3 - 6*t2 + 4)/6, (-3*t3 + 3*t2 + 3*t + 1)/6, t3/6}
+}
+
+sample_bicubic :: proc(vals: []f32, W, H: int, u, v, overshoot: f32) -> f32 {
+	i0 := clamp(int(math.floor(u)), 0, W - 2)
+	j0 := clamp(int(math.floor(v)), 0, H - 2)
+	wx := catmull_weights(clamp(u - f32(i0), 0, 1))
+	wy := catmull_weights(clamp(v - f32(j0), 0, 1))
+	sum: f32
+	for dj in -1..=2 {
+		y := clamp(j0 + dj, 0, H - 1)
+		row: f32
+		for di in -1..=2 {
+			x := clamp(i0 + di, 0, W - 1)
+			row += wx[di + 1]*vals[y*W + x]
+		}
+		sum += wy[dj + 1]*row
+	}
+	v00, v10 := vals[j0*W + i0], vals[j0*W + i0 + 1]
+	v01, v11 := vals[(j0 + 1)*W + i0], vals[(j0 + 1)*W + i0 + 1]
+	lo := min(min(v00, v10), min(v01, v11)) - overshoot
+	hi := max(max(v00, v10), max(v01, v11)) + overshoot
+	return clamp(sum, lo, hi)
+}
+
+binomial_smooth :: proc(dst, src: []f32, W, H: int) {
+	for y in 0..<H do for x in 0..<W {
+		xm, xp := max(x - 1, 0), min(x + 1, W - 1)
+		ym, yp := max(y - 1, 0), min(y + 1, H - 1)
+		dst[y*W + x] = (
+			src[ym*W + xm] + 2*src[ym*W + x] + src[ym*W + xp] +
+			2*src[y*W + xm] + 4*src[y*W + x] + 2*src[y*W + xp] +
+			src[yp*W + xm] + 2*src[yp*W + x] + src[yp*W + xp])/16
+	}
+}
+
+@(private="file")
+Known_Prep :: struct {
+	rh, rth, rsmash:       []f32,
+	rst_x, rst_y, rst_m:   []f32,   // smoothed double-angle tectonic strike tensor (cos 2θ, sin 2θ, weight)
+	rrow:                  []u8,
+}
+@(private="file")
+known_prep: Known_Prep
+
+// Read the known world from the regional history that has just run (regional_history), pre-smoothing
+// the 6 km regional grid, resampling through a smooth domain warp with bicubic height and C2
+// B-spline plate-consistent fields, synthesizing strike-aligned geological relief, and tapering any
+// border-approaching continent into a natural continental margin inside the 1,000 km world.
 known_read :: proc() {
 	r := &regional
 	k := &known
 	k^ = {seed = world_seed, centre = r.window, east = r.east, north = r.north, samples = make([]Known_Sample, KNOWN_N*KNOWN_N), past = regional_past()}
 	globe = r
 	defer globe = &planet
+
+	RN :: REGION_N
+	NC :: RN*RN
+	rh := make([]f32, NC)
+	rth := make([]f32, NC)
+	rsmash := make([]f32, NC)
+	rst_x := make([]f32, NC)
+	rst_y := make([]f32, NC)
+	rst_m := make([]f32, NC)
+	rtmp := make([]f32, NC)
+	rrow := make([]u8, NC)
+	defer {
+		delete(rh); delete(rth); delete(rsmash)
+		delete(rst_x); delete(rst_y); delete(rst_m); delete(rtmp); delete(rrow)
+		known_prep = {}
+	}
+	for c in 0..<NC {
+		rh[c] = r.h[c] - r.sea
+		rth[c] = r.crust[c].thick
+		rsmash[c] = smoothstep(320, 0, r.dist[.Smash][c]) if r.dist[.Smash][c] < 1e8 else 0
+		rrow[c] = u8(setting_row(c))
+	}
+	// Three passes of 3x3 binomial smoothing (σ = 7.3 km) remove residual 6 km grid staircases and
+	// harsh 1-cell suture scarps while preserving all tectonic mountain belts, basins and shelves.
+	binomial_smooth(rtmp, rh, RN, RN)
+	binomial_smooth(rh, rtmp, RN, RN)
+	binomial_smooth(rtmp, rh, RN, RN)
+	copy(rh, rtmp)
+	binomial_smooth(rtmp, rth, RN, RN)
+	binomial_smooth(rth, rtmp, RN, RN)
+	binomial_smooth(rtmp, rsmash, RN, RN)
+	copy(rsmash, rtmp)
+
+	// Build a branch-cut-free double-angle strike tensor from smoothed crustal thickness and arc
+	// front gradients so orogenic mountain ridges run coherently along mountain belts and margins.
+	for y in 0..<RN do for x in 0..<RN {
+		xm, xp := max(x - 1, 0), min(x + 1, RN - 1)
+		ym, yp := max(y - 1, 0), min(y + 1, RN - 1)
+		c := y*RN + x
+		gx := (rth[y*RN + xp] - rth[y*RN + xm])*0.5
+		gy := (rth[yp*RN + x] - rth[ym*RN + x])*0.5
+		// Also include volcanic-arc gradient where present, scaled to match thickness gradient units.
+		if f := r.dist[.Front][c]; f < 400 && f > -400 {
+			fl, fr := r.dist[.Front][y*RN + xm], r.dist[.Front][y*RN + xp]
+			fu, fd := r.dist[.Front][ym*RN + x], r.dist[.Front][yp*RN + x]
+			if fl < 1e8 && fr < 1e8 && fu < 1e8 && fd < 1e8 {
+				fgx, fgy := (fr - fl)*0.04, (fd - fu)*0.04
+				gx += fgx; gy += fgy
+			}
+		}
+		mag2 := gx*gx + gy*gy
+		// Rotate gradient 90° to get strike, then double angle: (gy² - gx², -2*gx*gy).
+		rst_x[c] = gy*gy - gx*gx
+		rst_y[c] = -2*gx*gy
+		rst_m[c] = mag2
+	}
+	for _ in 0..<4 {
+		binomial_smooth(rtmp, rst_x, RN, RN); copy(rst_x, rtmp)
+		binomial_smooth(rtmp, rst_y, RN, RN); copy(rst_y, rtmp)
+		binomial_smooth(rtmp, rst_m, RN, RN); copy(rst_m, rtmp)
+	}
+	known_prep = {rh = rh, rth = rth, rsmash = rsmash, rst_x = rst_x, rst_y = rst_y, rst_m = rst_m, rrow = rrow}
+
 	crew_run(KNOWN_N*KNOWN_N, proc(id, lo, hi: int) {
 		r := &regional
+		kp := &known_prep
+		RN :: REGION_N
+		// Three 60°-spaced orientations for branch-cut-free cos⁴ strike-aligned mountain ridges.
+		COS_A := [3]f32{1.0, 0.5, -0.5}
+		SIN_A := [3]f32{0.0, 0.8660254, 0.8660254}
+		COS_2A := [3]f32{1.0, -0.5, -0.5}
+		SIN_2A := [3]f32{0.0, 0.8660254, -0.8660254}
+		COS_4A := [3]f32{1.0, -0.5, -0.5}
+		SIN_4A := [3]f32{0.0, -0.8660254, 0.8660254}
+
 		for i in lo..<hi {
 			e, s := (f32(i%KNOWN_N) + 0.5)*KNOWN_STEP - WINDOW/2, (f32(i/KNOWN_N) + 0.5)*KNOWN_STEP - WINDOW/2
-			p := window_point(e, s)
-			cells, share := square(e, s)
-			// A field blended over the cells that have it: a distance to a boundary is had only on its own plate.
-			blend :: proc(cells: [4]i32, share: [4]f32, v: []f32, f: proc(c: i32) -> f32 = nil) -> f32 {
-				sum, total: f32
-				for c, j in cells do if v[c] < 1e8 {
-					sum += share[j]*(f(c) if f != nil else v[c])
-					total += share[j]
+			w := known_warp(e, s)
+			we, ws := e + w.x, s + w.y
+			u := clamp((we + REGION_SIDE/2)/REGION_KM - 0.5, 1, f32(RN - 3))
+			v := clamp((ws + REGION_SIDE/2)/REGION_KM - 0.5, 1, f32(RN - 3))
+			i0, j0 := int(math.floor(u)), int(math.floor(v))
+			bwx := bspline_weights(u - f32(i0))
+			bwy := bspline_weights(v - f32(j0))
+
+			// Vote winning plate using C2 B-spline weights over the 4x4 regional neighborhood so
+			// plate boundaries are smooth curves rather than 6 km stair-steps.
+			plates: [16]u8
+			pw: [16]f32
+			np := 0
+			for dj in -1..=2 {
+				y := j0 + dj
+				wy := bwy[dj + 1]
+				for di in -1..=2 {
+					c := y*RN + i0 + di
+					wt := wy*bwx[di + 1]
+					pl := r.crust[c].plate
+					found := false
+					for m in 0..<np do if plates[m] == pl { pw[m] += wt; found = true; break }
+					if !found { plates[np], pw[np] = pl, wt; np += 1 }
 				}
-				return sum/total if total > 0 else 1e4
 			}
+			best_p := 0
+			for m in 1..<np do if pw[m] > pw[best_p] || pw[m] == pw[best_p] && plates[m] < plates[best_p] do best_p = m
+			plate := plates[best_p]
+
+			// Blend plate-local tectonic fields across cells riding the winning plate.
+			front_s, front_w, setback_s: f32
+			slab_s, slab_w: f32
+			rise_s, age_s, cont_w, all_w: f32
+			stx, sty, stm, smash_s: f32
+			row_w: [len(PLATE_SETTINGS)]f32
+			for dj in -1..=2 {
+				y := j0 + dj
+				wy := bwy[dj + 1]
+				for di in -1..=2 {
+					c := y*RN + i0 + di
+					wt := wy*bwx[di + 1]
+					stx += wt*kp.rst_x[c]
+					sty += wt*kp.rst_y[c]
+					stm += wt*kp.rst_m[c]
+					smash_s += wt*kp.rsmash[c]
+					cr := r.crust[c]
+					if cr.plate != plate do continue
+					all_w += wt
+					if cr.cont do cont_w += wt
+					age_s += wt*(r.t - cr.born)
+					rise_s += wt*r.rose[c]
+					row_w[kp.rrow[c]] += wt
+					if fv := r.dist[.Front][c]; fv < 1e8 {
+						front_s += wt*fv
+						setback_s += wt*arc_front(r.from[.Front][c])
+						front_w += wt
+					}
+					if sv := r.dist[.Slab][c]; sv < 1e8 {
+						slab_s += wt*sv
+						slab_w += wt
+					}
+				}
+			}
+
 			o := &known.samples[i]
-			o.front = blend(cells, share, r.dist[.Front][:])
-			o.setback = blend(cells, share, r.dist[.Front][:], proc(c: i32) -> f32 { return arc_front(regional.from[.Front][c]) })
-			o.slab = blend(cells, share, r.dist[.Slab][:])
-			o.rising = blend(cells, share, r.rose)/1000
-			most := 0
-			for c, j in cells {
-				// The ground and its relief, read where the crust formed so that it moves with it.
-				cr := r.crust[c]
-				amp: f32 = 350 if cr.cont else 260 if cr.thick > 12 else 150
-				o.h += share[j]*(r.h[c] - r.sea + amp*noise3(linalg.quaternion_mul_vector3(conj(cr.q), p), 160, 6, world_seed + 31))
-				o.age += share[j]*(r.t - cr.born)
-				o.thick += share[j]*cr.thick
-				if share[j] > share[most] do most = j
+			o.plate = plate
+			o.cont = cont_w >= 0.5*all_w
+			o.age = age_s/all_w
+			o.rising = rise_s/(all_w*1000)
+			o.front = front_s/front_w if front_w > 0.35*all_w else 1e4
+			o.setback = setback_s/front_w if front_w > 0.35*all_w else 200
+			o.slab = slab_s/slab_w if slab_w > 0.35*all_w else 1e4
+			best_row := 0
+			for m in 1..<len(PLATE_SETTINGS) do if row_w[m] > row_w[best_row] do best_row = m
+			o.row = u8(best_row)
+
+			h_base := sample_bicubic(kp.rh, RN, RN, u, v, 80)
+			thick_base := sample_bicubic(kp.rth, RN, RN, u, v, 1.5)
+			o.thick = thick_base
+
+			// C1-continuous Earth hypsometric shaping: broadens shallow continental shelves
+			// (-200..0 m) and lush lowland coastal plains/basins (0..550 m), amplifies thickened
+			// orogens into realistic mountain belts, and gently compresses extreme plateau ceilings
+			// so carved alpine valleys stay legible between snow-capped ridges.
+			h_hypso := h_base*(0.34 + 0.80*smoothstep(750, 2850, h_base)) if h_base > 0 else h_base*(0.34 + 0.66*smoothstep(-350, -2500, h_base))
+			if h_hypso > 2250 do h_hypso = 2250 + (h_hypso - 2250)*0.65
+
+			// Organic warped radial rim margin applied BEFORE fractal coastline & mountain relief
+			// so edge-approaching continents step gracefully through foothills, plains, shelf and
+			// slope into ocean before ±500 km — with zero flat edges, square hooks or corner scraps.
+			ex, sz := f64(e), f64(s)
+			nx, ny := e/(WINDOW/2), s/(WINDOW/2)
+			r_rad := math.hypot(nx, ny)
+			r_edge := max(abs(nx), abs(ny))
+			rim: f32
+			if r_rad > 0.40 || r_edge > 0.85 {
+				m_warp := 0.21*fbm(ex, sz, 360, 0, 2, world_seed + 401) +
+					0.08*fbm(ex, sz, 120, 0, 3, world_seed + 402) +
+					0.03*fbm(ex, sz, 40, 0, 3, world_seed + 403)
+				r_in := 0.65 + m_warp
+				r_out := min(0.95, r_in + 0.34)
+				rim = smoothstep(r_in, r_out, r_rad)
+				rim = max(rim, smoothstep(0.91, 0.985, r_edge))
+				if rim > 0 {
+					target := -2400 - 1100*rim
+					if h_hypso > target {
+						h_new := math.lerp(h_hypso, target, rim)
+						o.thick = max(7, o.thick + (h_new - h_hypso)/220)
+						h_hypso = h_new
+						if h_hypso < -2200 && o.thick < BUOYANT do o.cont = false
+					}
+				}
 			}
-			o.row, o.cont, o.plate = u8(setting_row(int(cells[most]))), r.crust[cells[most]].cont, r.crust[cells[most]].plate
+			edge_fade := 1 - smoothstep(0.90, 0.985, r_edge)
+
+			// Multi-scale geologically-grounded relief in continuous world km coordinates
+			// (no per-cell quaternion seams): broad interior basins & uplands, strike-aligned
+			// folded orogenic belts, intricate fractal bays/peninsulas/shelves, and fine grain.
+			land_w := smoothstep(-900, 120, h_hypso)*edge_fade
+			shelf_w := smoothstep(-2200, -150, h_hypso)*edge_fade
+			basin_n := fbm(ex, sz, 270, 0, 3, world_seed + 201)
+			upland_n := fbm(ex, sz, 150, 0, 3, world_seed + 205)
+			// Carve broad lowland sedimentary basins and gentle upland shields across cratons.
+			plain_w := land_w*(1 - smoothstep(38, 46, o.thick))
+			relief := plain_w*(300*basin_n + 160*upland_n)
+
+			// Tectonic mountain-building weight: active collisions, volcanic cordilleras, thickened
+			// crust and uplifting belts, plus eroded ancient fold-belt spines across upland cratons.
+			ancient_hi := smoothstep(0.08, 0.62, basin_n + 0.55*upland_n)*land_w*0.44
+			orogen := clamp(
+				smoothstep(34.0, 48.0, o.thick)*1.05 +
+				0.60*smash_s*land_w +
+				0.55*smoothstep(115, 0, abs(o.front))*f32(int(o.cont))*edge_fade +
+				0.35*smoothstep(0.15, 1.2, o.rising)*land_w +
+				ancient_hi,
+				0, 1.45,
+			)*(1 - 0.85*rim)
+			if orogen > 0.01 {
+				st_len := math.hypot(stx, sty)
+				aniso := clamp(st_len/(stm + 0.06), 0, 1)
+				c2 := (stx/st_len)*aniso if st_len > 1e-6 else 0
+				s2 := (sty/st_len)*aniso if st_len > 1e-6 else 0
+				c4 := 2*c2*c2 - 1
+				s4 := 2*c2*s2
+				// Organic bend warp keeps folded mountain belts curved rather than straight.
+				be := ex + f64(18*fbm(ex, sz, 115, 0, 2, world_seed + 211))
+				bs := sz + f64(18*fbm(ex, sz, 115, 0, 2, world_seed + 212))
+				strike_ridge: f32
+				w_total: f32
+				for k in 0..<3 {
+					cos2 := c2*COS_2A[k] + s2*SIN_2A[k]
+					cos4 := (c4*COS_4A[k] + s4*SIN_4A[k])*aniso*aniso
+					wk := 0.375 + 0.5*cos2 + 0.125*cos4
+					along := be*f64(COS_A[k]) + bs*f64(SIN_A[k])
+					across := -be*f64(SIN_A[k]) + bs*f64(COS_A[k])
+					rk := ridge2(along*0.36, across, 52, 4, world_seed + 220 + u32(k)*11)
+					strike_ridge += wk*rk
+					w_total += wk
+				}
+				strike_ridge /= w_total
+				spur := ridge2(be, bs, 30, 4, world_seed + 260)
+				relief += orogen*(1650*(math.pow(max(strike_ridge, 0), 1.15) - 0.31) + 450*(spur - 0.42))
+			}
+
+			// Intricate fractal coastlines (sweeping gulfs, bays, peninsulas, capes, shelf islands)
+			// across 175..6 km scales, gently warped so bays and headlands hook naturally.
+			ce := ex + f64(18*fbm(ex, sz, 85, 0, 2, world_seed + 271))
+			cs := sz + f64(18*fbm(ex, sz, 85, 0, 2, world_seed + 272))
+			coast_band := math.exp(-math.pow((h_hypso + 60)/780, 2))*edge_fade
+			gulf_n := fbm(ce, cs, 175, 0, 2, world_seed + 277)
+			coast_n := fbm(ce, cs, 88, 0, 5, world_seed + 281)
+			abyss_n := fbm(ex, sz, 150, 0, 3, world_seed + 289)
+			fine_n := fbm(ex, sz, 16, 0, 3, world_seed + 295)
+			trench_calm := smoothstep(0, 120, o.slab)
+			relief += coast_band*(200*gulf_n + 320*coast_n) + 125*shelf_w*coast_n + 150*(1 - shelf_w)*trench_calm*abyss_n + (90*land_w + 145*orogen + 30)*fine_n
+
+			h := h_hypso + relief
+			// Final deep-edge guard ensures no fractal cape ever pokes into the outer 10 km border.
+			if r_edge > 0.93 {
+				g_t := smoothstep(0.93, 0.99, r_edge)
+				h = min(h, math.lerp(h, -2200, g_t))
+			}
+			o.h = h
 		}
 	})
 	for v in r.volcanoes do if !v.gone && v.built > 0 && km(v.at, r.window) < WINDOW {
-		append(&k.vents, Known_Vent{at = window_of(v.at), arc = v.arc, spot = v.spot, born = -v.born, last = -v.last, built = v.built, top = v.top})
+		at := known_unwarp(window_of(v.at))
+		if abs(at.x) > WINDOW/2 - 15 || abs(at.y) > WINDOW/2 - 15 do continue
+		base := known_height_at(at)
+		append(&k.vents, Known_Vent{at = at, arc = v.arc, spot = v.spot, born = -v.born, last = -v.last, built = v.built, top = base + v.built})
 	}
-	for h, i in r.hotspots do if r.t >= h.from && r.t < h.until && km(h.at, r.window) < WINDOW do append(&k.hotspots, Known_Hotspot{window_of(h.at), i16(i)})
+	for h, i in r.hotspots do if r.t >= h.from && r.t < h.until && km(h.at, r.window) < WINDOW {
+		at := known_unwarp(window_of(h.at))
+		if abs(at.x) <= WINDOW/2 - 10 && abs(at.y) <= WINDOW/2 - 10 do append(&k.hotspots, Known_Hotspot{at, i16(i)})
+	}
 }
 
 // The four cells of the regional history round a point of the known world, km east and south of
@@ -127,7 +454,8 @@ square :: proc(e, s: f32) -> (cells: [4]i32, share: [4]f32) {
 // How fast the crust at a point of the known world rose over each of the regional history's last
 // PAST steps, newest first, mm/yr.
 past_at :: proc(at: [2]f32) -> (rates: [PAST]f32) {
-	cells, share := square(at.x, at.y)
+	w := at + known_warp(at.x, at.y)
+	cells, share := square(w.x, w.y)
 	for c, j in cells do rates += share[j]*known.past[c]
 	return
 }
@@ -198,31 +526,73 @@ known_finish :: proc() {
 	}
 }
 
-// The known world's samples at a point, km east and south of its middle, blended between the four
-// round it; out of it, the open ocean.
+// Clamped Catmull-Rom bicubic elevation over known.samples (smooth at 1 km and 512 m scales).
+known_height_at :: proc(at: [2]f32) -> f32 {
+	if abs(at.x) > WINDOW/2 || abs(at.y) > WINDOW/2 do return -5000
+	u := clamp((at.x + WINDOW/2)/KNOWN_STEP - 0.5, 0, f32(KNOWN_N - 1))
+	v := clamp((at.y + WINDOW/2)/KNOWN_STEP - 0.5, 0, f32(KNOWN_N - 1))
+	i0 := clamp(int(math.floor(u)), 0, KNOWN_N - 2)
+	j0 := clamp(int(math.floor(v)), 0, KNOWN_N - 2)
+	wx := catmull_weights(clamp(u - f32(i0), 0, 1))
+	wy := catmull_weights(clamp(v - f32(j0), 0, 1))
+	sum: f32
+	for dj in -1..=2 {
+		y := clamp(j0 + dj, 0, KNOWN_N - 1)
+		row: f32
+		for di in -1..=2 {
+			x := clamp(i0 + di, 0, KNOWN_N - 1)
+			row += wx[di + 1]*known.samples[y*KNOWN_N + x].h
+		}
+		sum += wy[dj + 1]*row
+	}
+	v00, v10 := known.samples[j0*KNOWN_N + i0].h, known.samples[j0*KNOWN_N + i0 + 1].h
+	v01, v11 := known.samples[(j0 + 1)*KNOWN_N + i0].h, known.samples[(j0 + 1)*KNOWN_N + i0 + 1].h
+	lo := min(min(v00, v10), min(v01, v11)) - 40
+	hi := max(max(v00, v10), max(v01, v11)) + 40
+	return clamp(sum, lo, hi)
+}
+
+// The known world's samples at a point, km east and south of its middle, bicubic in height and
+// smoothly blended in its tectonic fields; out of it, the open ocean.
 known_at :: proc(at: [2]f32) -> (o: Known_Sample, inland: f32) {
-	u, v := (at.x + WINDOW/2)/KNOWN_STEP - 0.5, (at.y + WINDOW/2)/KNOWN_STEP - 0.5
-	if !(u >= 0 && v >= 0 && u <= KNOWN_N - 1 && v <= KNOWN_N - 1) do return {h = -5000, front = 1e4, setback = 200, slab = 1e4, age = 100, row = u8(len(PLATE_SETTINGS) - 1)}, -1e4
+	if abs(at.x) > WINDOW/2 || abs(at.y) > WINDOW/2 do return {h = -5000, front = 1e4, setback = 200, slab = 1e4, age = 100, row = u8(len(PLATE_SETTINGS) - 1)}, -1e4
+	u := clamp((at.x + WINDOW/2)/KNOWN_STEP - 0.5, 0, f32(KNOWN_N - 1))
+	v := clamp((at.y + WINDOW/2)/KNOWN_STEP - 0.5, 0, f32(KNOWN_N - 1))
 	i, j := min(int(u), KNOWN_N - 2), min(int(v), KNOWN_N - 2)
 	fx, fy := u - f32(i), v - f32(j)
 	share := [4]f32{(1 - fx)*(1 - fy), fx*(1 - fy), (1 - fx)*fy, fx*fy}
-	at := [4]int{j*KNOWN_N + i, j*KNOWN_N + i + 1, (j + 1)*KNOWN_N + i, (j + 1)*KNOWN_N + i + 1}
+	idx := [4]int{j*KNOWN_N + i, j*KNOWN_N + i + 1, (j + 1)*KNOWN_N + i, (j + 1)*KNOWN_N + i + 1}
 	over, slab: [3]f32   // front, setback and weight, where the plate is over a slab; slab and weight before a trench
-	for c, q in at {
+	p_ids: [4]u8
+	p_w: [4]f32
+	np := 0
+	for c, q in idx {
 		s := known.samples[c]
-		o.h += share[q]*s.h
 		o.age += share[q]*s.age
 		o.rising += share[q]*s.rising
 		o.thick += share[q]*s.thick
 		inland += share[q]*known.inland[c]
 		if s.front < 1e3 do over += share[q]*[3]f32{s.front, s.setback, 1}
 		if s.slab < 1e3 do slab += share[q]*[3]f32{s.slab, 0, 1}
+		found := false
+		for m in 0..<np do if p_ids[m] == s.plate { p_w[m] += share[q]; found = true; break }
+		if !found { p_ids[np], p_w[np] = s.plate, share[q]; np += 1 }
 	}
+	o.h = known_height_at(at)
 	o.front, o.setback = 1e4, 200
 	if over.z > 0.5 do o.front, o.setback = over.x/over.z, over.y/over.z
 	o.slab = slab.x/slab.z if slab.z > 0.5 else 1e4
-	near := known.samples[at[int(fx > 0.5) + 2*int(fy > 0.5)]]
-	o.row, o.cont, o.plate = near.row, near.cont, near.plate
+	best_p := 0
+	for m in 1..<np do if p_w[m] > p_w[best_p] || p_w[m] == p_w[best_p] && p_ids[m] < p_ids[best_p] do best_p = m
+	o.plate = p_ids[best_p]
+	near := known.samples[idx[int(fx > 0.5) + 2*int(fy > 0.5)]]
+	if near.plate != o.plate {
+		best_q := 0
+		best_s: f32 = -1
+		for c, q in idx do if known.samples[c].plate == o.plate && share[q] > best_s { best_s, best_q = share[q], q }
+		near = known.samples[idx[best_q]]
+	}
+	o.row, o.cont = near.row, near.cont
 	return
 }
 
