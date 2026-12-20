@@ -6,6 +6,14 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
+**2026-12-20, cohesive continents and mainland** (engineering choices on `t3/generate-cohesive-continents` at `28f6b09`, visual judgment and macOS verification open)
+
+- Form organic 1,000 km continental tectonics in `plates.odin` and `known.odin` with semi-Lagrangian regional advection, an invertible multi-band warp and smooth margins and shelves that avoid radial rim drowning.
+- Run a cached whole-world 512 m macro continent simulation (`continent.odin`, cache v2 `0x434f4e32`, ~11 s uncached and ~0.2–0.7 s cached, bit-identical): active-orogen uplift and fault scarps, stratigraphic differential erodibility across eight geological provinces, Airy isostatic rebound, flat alluvial and piedmont plains, Harbor glacial carving (U-valleys, cirques, finger lakes and fjords), 16-direction coastal wave exposure and deltas, and real-Earth zonal climate (Hadley dry belt, 6–14× rain shadows, seasonal PET and UNEP `P/PET` aridity, and aspect, curvature and fractal ecotones).
+- Benchmark the macro world against real-Earth DEM, MODIS and satellite data in `tools/continents_compare.py` (New Zealand, the Pacific Northwest, Honshu and northern Patagonia at 512 m LAEA), improving the match from 2/25 to 22/25 target bands.
+- Extend the 3D continental horizon to 524 km (`LEVELS = 12`) with cell-unit `Quad` scaling at `s >= 8`, a sagitta cap, overflow-free high-altitude `haze()`, 13 appended true-color Earth `Mat` rows (`LIFT` and `RICH` at `1.05`), macro shader mottling, aspect shading and water tinting, and province-driven bimodal `afar.odin` terrain with four wave-driven coast regimes and curved river corridors.
+- Stream seam-free walkable 16 m mainland tiles across `continents.odin`, `regions.odin`, `gen.odin` and `render.odin`: macro-conditioned 4-color 4,096 m tiles (`Tile_Band` and `held_lean`, ~1.5 s and ~25 MB per tile), a static-address refcounted `[128]Tile_Slot` pool, cross-tile `gen_volume()` and `gen_columns()` core-ownership deduplication, bit-0 water mask handoff, and `--mainland` and `--continent` CLI options. Update Linux x86-64 `GOLDEN` to `{0xed03d19a4a0ec0db, 0x929b7055f71084f6}`; macOS `GOLDEN` and Apple Silicon benches remain open.
+
 **2026-12-19, by the owner** (faster capture, implementation by Codex)
 
 - Keep the 1080p 10-bit HEVC format and the simulation step. Use x265's `veryfast` preset at CRF 23. It kept leaf detail and file size close to the forest reference. Skip drawing while chunks are loading, then let the shadows settle before recording. Let the GPU draw the next picture while the previous one goes to FFmpeg. Keep only two readback buffers, wait for each in order and send the last frame before closing the pipe. Hidden video runs need no display refresh delay.
