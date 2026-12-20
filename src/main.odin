@@ -204,7 +204,8 @@ main :: proc() {
 	water_set_flood(&w.water, w.flood)
 	w.water.coastal_swash_enabled = opt.surf
 	swell_rad := math.to_radians(f32(home.region.shape.swell))
-	w.water.swell_dir = {math.sin(swell_rad), -math.cos(swell_rad)}
+	// Island bearings say where waves come from. Swash, spray and drifting foam travel away from it.
+	w.water.swell_dir = {-math.sin(swell_rad), math.cos(swell_rad)}
 	creatures_box_spray = false
 
 	p := Player{eye = EYE, fly = opt.fly, yaw = math.to_radians(opt.yaw), pitch = math.to_radians(opt.pitch)}
@@ -373,7 +374,7 @@ main :: proc() {
 		// while creatures_pose + render() read immutable S_read in parallel.
 		water_steps := water_begin_frame(&w.water, passed)
 		world_update(w, g.dev, centre)
-		if afoot && !p.fly && dt > 1e-4 {
+		if afoot && !p.fly && passed > 0 && dt > 1e-4 {
 			vel_xz := [2]f32{f32((p.pos.x - prev_pos.x)/dt), f32((p.pos.z - prev_pos.z)/dt)}
 			water_emit_wade_impulse(&w.water, p.pos.xz, vel_xz)
 		}
@@ -500,7 +501,7 @@ main :: proc() {
 		}
 		view := View {
 			eye = eye, yaw = yaw, pitch = pitch, hour = hour, day = opt.day, weather = opt.weather,
-			seconds = f32(clock.seconds), clock_seconds = clock.seconds, dt = f32(passed), surf = opt.surf,
+			seconds = f32(clock.seconds), clock_seconds = clock.seconds, dt = f32(passed), water_steps = water_steps, surf = opt.surf,
 			target = hit, has_target = aiming, crosshair = shot == "" && !filming, boxes = boxes,
 			fov = fov, focus = eye if afoot else a.at, above = !afoot, level = NO_CUT if afoot else above_level(&a), bare = !afoot && a.bare, has_mark = !afoot && a.marked,
 		}
@@ -615,7 +616,7 @@ main :: proc() {
 			}
 		}
 	}
-	water_destroy(&w.water)
+	water_destroy(&w.water, g.dev)
 	world_destroy(w)
 }
 

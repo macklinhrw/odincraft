@@ -1,5 +1,9 @@
 # Water near the player is a depth in every column
 
+**Update on 2026-12-20.** The decision to store depth per column still holds. The water now carries horizontal momentum too. Workers advance the loaded tiles at 60 Hz while the frame thread draws the last completed state. Rivers receive water at the loaded upstream edge and springs. A dam can interrupt the flow to a fall. Enclosed spaces can hold additional water below the main surface. State still lasts only as long as its chunk stays loaded.
+
+## Original decision
+
 Within the block volume, about 256 m, water is simulated: each column holds a depth of water standing on its ground, and thirty times a second water crosses each edge from the higher surface to the lower. It runs downhill, settles level, pours into anything dug beside it and is drawn as its own surface, in fractions of a metre. The land's water is the supply: a column that the land itself put under a river is topped up to the river's level, and the sea is held at sea level. Dry ground beside a river is not a source, however deep it is dug, until something lets the water in. Beyond the volume, rivers and sea are drawn from the generator and give way, chunk by chunk, to the simulated water.
 
 We chose a depth per column over water blocks, which can only stand at whole metres and which earlier attempts could not make look right, and over drawn surfaces alone, which overlapped at river mouths and could not respond to digging. The owner asked for water that flows, fills, animates and reacts to broken blocks (2026-11-10).

@@ -269,7 +269,8 @@ View :: struct {
 	weather:       [2]f32,
 	seconds:       f32,
 	clock_seconds: f64,     // authoritative f64 clock for drift-free phase wrapping
-	dt:            f32,     // world clock delta this frame (for compute PDEs & spray)
+	dt:            f32,     // world clock delta this frame
+	water_steps:   int,     // number of fixed water ticks this frame, zero when paused
 	surf:          bool,    // coastal swash/surf toggle (--surf / --no-surf)
 	target:        [3]i32,
 	has_target:    bool,
@@ -837,17 +838,17 @@ gpu_init :: proc(g: ^Gpu, window: ^sdl.Window) {
 		color = HDR_FORMAT,
 	})
 
-	// Split water pipelines (ZERO discard_fragment on depth-writers; exact premultiplied alpha!).
+	// Split water pipelines with premultiplied alpha.
 	g.pool = make_pipeline(g, {
 		vs = "vs_pool", fs = "fs_pool", vs_uniforms = 2, vs_samplers = 5, fs_uniforms = 1, fs_samplers = 10,
 		cull = .NONE, color = HDR_FORMAT, samples = ._4, depth = true, depth_write = true, compare = .GREATER, premul_blend = true,
 	})
 	g.river = make_pipeline(g, {
-		vs = "vs_river", fs = "fs_river", vs_uniforms = 2, vs_samplers = 1, fs_uniforms = 1, fs_samplers = 6, ribbon = true,
+		vs = "vs_river", fs = "fs_river", vs_uniforms = 2, fs_uniforms = 1, fs_samplers = 7, ribbon = true,
 		cull = .NONE, color = HDR_FORMAT, samples = ._4, depth = true, depth_write = true, compare = .GREATER, premul_blend = true,
 	})
 	g.water = make_pipeline(g, {
-		vs = "vs_water", fs = "fs_sea", vs_uniforms = 1, vs_samplers = 2, fs_uniforms = 1, fs_samplers = 10,
+		vs = "vs_water", fs = "fs_sea", vs_uniforms = 1, vs_samplers = 2, fs_uniforms = 1, fs_samplers = 9,
 		cull = .NONE, color = HDR_FORMAT, samples = ._4, depth = true, depth_write = false, compare = .GREATER, premul_blend = true,
 	})
 	g.water_cap = make_pipeline(g, {
@@ -1057,7 +1058,8 @@ run_water_compute :: proc(
 		wind_spd := clamp(SKY.wind + cover*4.0, 4.0, 16.0)
 		for k in 0..<3 {
 			fu := Fft_U{
-				patch_wind = {PATCH_L[k], wind_spd, swell_dir.x, swell_dir.y},
+				// The positive phase of the inverse transform travels against k.
+				patch_wind = {PATCH_L[k], wind_spd, -swell_dir.x, -swell_dir.y},
 				time_param = {phases.fft_t, f32(k), CHOP[k], 0.35},
 				band       = {K_MIN[k], K_MAX[k], DEPTH_M[k], f32(k + 1)*11.7},
 			}
@@ -1113,13 +1115,19 @@ run_water_compute :: proc(
 		(i32(math.floor(v.focus.x)) - 64) & ~i32(3),
 		(i32(math.floor(v.focus.z)) - 64) & ~i32(3),
 	}
-	g.ripple_active = has_wet_in_win
-	if has_wet_in_win && (!g.ripple_inited || v.dt > 0 || new_origin != g.ripple_origin || impulse_count > 0) {
-		shift := [2]f32{f32(new_origin.x - g.ripple_origin.x)*4, f32(new_origin.y - g.ripple_origin.y)*4} if g.ripple_inited else [2]f32{}
+	// The stencil stores two consecutive heights. Its time step must stay
+	// fixed even at 4x pace. Leave both textures anchored while paused.
+	if !has_wet_in_win && v.water_steps > 0 do g.ripple_inited = false
+	steps := v.water_steps if has_wet_in_win else 0
+	for step in 0..<steps {
+		shift := [2]f32{f32(new_origin.x - g.ripple_origin.x)*4, f32(new_origin.y - g.ripple_origin.y)*4}
+		// Outside the old window the shader starts with empty history.
+		if !g.ripple_inited do shift = {RIPPLE_N, RIPPLE_N}
 		rain := smoothstep(0.72, 0.96, cover)
+		t := phases.fall_t - f32(steps - 1 - step)*f32(DT_SUB)
 		ru := Ripple_U{
 			origin_shift = {f32(new_origin.x), f32(new_origin.y), shift.x, shift.y},
-			params       = {v.dt if v.dt > 0 else f32(1.0/60.0), rain, phases.fall_t, f32(impulse_count)},
+			params       = {DT_SUB, rain, t, f32(impulse_count) if step == 0 else 0},
 			eye_mod      = {f32(new_origin.x & 1023), f32(new_origin.y & 1023), swell_dir.x, swell_dir.y},
 		}
 
@@ -1163,10 +1171,13 @@ run_water_compute :: proc(
 		g.ripple_inited = true
 	}
 
-	// 4. GPU ballistic waterfall spray & plunge mist particles (capped at 768/emitter, 0 when inactive!).
+	g.ripple_active = has_wet_in_win && g.ripple_inited
+
+	// 4. Age the spray on water ticks. Newly visible falls populate a range
+	// of ages in one pass, even when the camera arrives during a pause.
+	retained := g.mist_active if g.mist_inited else u32(0)
 	if emitter_count > 0 {
-		target := min(u32(emitter_count)*768, PARTICLE_MAX)
-		g.mist_active = max(g.mist_active, target)
+		g.mist_active = min(u32(emitter_count)*384, PARTICLE_MAX)
 		g.mist_live_sec = 3.5
 	} else if g.mist_live_sec > 0 {
 		g.mist_live_sec -= v.dt
@@ -1176,8 +1187,8 @@ run_water_compute :: proc(
 		}
 	}
 	if g.mist_active > 0 {
-		iters := 12 if (!g.mist_inited && emitter_count > 0) else (1 if v.dt > 0 else 0)
-		step_dt := f32(0.12) if (!g.mist_inited && emitter_count > 0) else v.dt
+		iters := max(v.water_steps, int(retained < g.mist_active))
+		last_tick := u32(math.floor(phases.fall_t*60)) + 3840
 		if iters > 0 {
 			wind_vel := swell_dir * SKY.wind
 			spray_samplers := [2]sdl.GPUTextureSamplerBinding{
@@ -1188,9 +1199,9 @@ run_water_compute :: proc(
 			groups := (g.mist_active + 63) / 64
 			for iter in 0..<iters {
 				su := Spray_U{
-					origin_dt = {f32(g.mist_origin.x), f32(g.mist_origin.y), 0, step_dt},
+					origin_dt = {f32(g.mist_origin.x), f32(g.mist_origin.y), 0, DT_SUB if v.water_steps > 0 else 0},
 					wind_time = {wind_vel.x, wind_vel.y, phases.fall_t, 0},
-					counts    = {g.mist_active, u32(emitter_count), u32(g.frame*17 + iter + 1), 0},
+					counts    = {g.mist_active, u32(emitter_count), last_tick - u32(iters - 1 - iter), retained},
 				}
 				cpass := sdl.BeginGPUComputePass(cmd, nil, 0, &rw_part, 1)
 				sdl.BindGPUComputePipeline(cpass, g.cs_spray_particles)
@@ -1198,6 +1209,7 @@ run_water_compute :: proc(
 				sdl.BindGPUComputeStorageBuffers(cpass, 0, &g.emitters_buf, 1)
 				sdl.PushGPUComputeUniformData(cmd, 0, &su, size_of(su))
 				sdl.DispatchGPUCompute(cpass, groups, 1, 1)
+				retained = g.mist_active
 				sdl.EndGPUComputePass(cpass)
 			}
 			if emitter_count > 0 do g.mist_inited = true
@@ -1329,6 +1341,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	if abs(f64(g.mist_origin.x) - v.focus.x) > 2000 || abs(f64(g.mist_origin.y) - v.focus.z) > 2000 {
 		g.mist_origin = {i32(math.floor(v.focus.x)) & ~i32(31), i32(math.floor(v.focus.z)) & ~i32(31)}
 		g.mist_inited = false
+		g.mist_active = 0
 	}
 	g.falls_live_island = nil
 	g.falls_live_count = 0
@@ -1362,8 +1375,16 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 
 	// 1f. Compute wake/splash/fall impulses from water.odin.
 	raw_impulses := make([dynamic]Water_Impulse, 0, 32, context.temp_allocator)
-	water_consume_impulses(&w.water, &raw_impulses)
-	gpu_impulses := make([]Gpu_Impulse, min(len(raw_impulses), MAX_IMPULSES), context.temp_allocator)
+	if v.water_steps > 0 do water_consume_impulses(&w.water, &raw_impulses)
+	// Every stamp is tested at 512² points. Reject distant falls and fish once here.
+	n_local := 0
+	for imp in raw_impulses {
+		margin := f32(68) + 2*imp.radius
+		if abs(imp.pos.x - f32(v.focus.x)) > margin || abs(imp.pos.y - f32(v.focus.z)) > margin do continue
+		raw_impulses[n_local] = imp
+		n_local += 1
+	}
+	gpu_impulses := make([]Gpu_Impulse, n_local, context.temp_allocator)
 	for imp, i in raw_impulses[:len(gpu_impulses)] {
 		gpu_impulses[i] = {
 			pos_rad_str = {imp.pos.x, imp.pos.y, imp.radius, imp.strength},
@@ -1564,7 +1585,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	cover, base := weather_at(v.day, v.hour)
 	if v.weather.x >= 0 do cover, base = v.weather.x, v.weather.y
 	from := math.to_radians(home.region.shape.swell)
-	swell_dir := [2]f32{math.sin(f32(from)), -math.cos(f32(from))}
+	swell_dir := w.water.swell_dir
 	phases := water_clock_phases(v.clock_seconds)
 	// Check whether any wet chunk overlaps the 128 m local ripple/secondary window.
 	has_wet_in_win := false
@@ -1886,26 +1907,24 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 		if it.level != 0 || !it.seen do continue
 		slot := water_slot(it.chunk.key.x, it.chunk.key.z)
 		if !w.water.wet[slot] do continue
-		count := u32(64) if it.chunk.calm else u32(WATER_CELLS)
+		count := u32(6*6 + 4*CHUNK) if it.chunk.calm else u32(WATER_CELLS)
 		origin := [4]f32{it.origin.x, f32(-v.eye.y), it.origin.z, 4 if it.chunk.calm else 1}
 		sdl.PushGPUVertexUniformData(cmd, 1, &origin, size_of(origin))
 		sdl.DrawGPUPrimitives(pass, 4, count, 0, 0)
 		g.water_drawn += int(count)
 	}
 
-	// 2. g.river: Far island rivers & lakes (frustum-culled per island, depth_write = true, 0 discard!)
-	river_vs_binding := sdl.GPUTextureSamplerBinding{w.water.mask, g.nearest}
-	river_fs_bindings := [6]sdl.GPUTextureSamplerBinding{
+	// 2. The far river and lake ribbons give way to the simulation one chunk at a time.
+	river_fs_bindings := [7]sdl.GPUTextureSamplerBinding{
 		lifted, seen, {g.shadow, g.shadow_sampler},
 		{g.wave_atlas, g.repeat_linear}, {g.foam_atlas, g.repeat_linear},
-		{g.water_floor, g.nearest},
+		{g.water_floor, g.nearest}, {w.water.mask, g.nearest},
 	}
 	river_bound := false
 	for &island in formed do if island.ribbon != nil && island_visible(&island, planes, v.eye) {
 		if !river_bound {
 			sdl.BindGPUGraphicsPipeline(pass, g.river)
-			sdl.BindGPUVertexSamplers(pass, 0, &river_vs_binding, 1)
-			sdl.BindGPUFragmentSamplers(pass, 0, &river_fs_bindings[0], 6)
+			sdl.BindGPUFragmentSamplers(pass, 0, &river_fs_bindings[0], 7)
 			river_bound = true
 		}
 		from_eye := [4]f32{f32(f64(island.region.origin.x) - v.eye.x), f32(-v.eye.y), f32(f64(island.region.origin.y) - v.eye.z), 0}
@@ -1918,15 +1937,15 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	// 3. g.water: Far ocean (depth_write = false, high nearshore ring density, 0 discard!)
 	sdl.BindGPUGraphicsPipeline(pass, g.water)
 	sea_vs_bindings := [2]sdl.GPUTextureSamplerBinding{{g.fft_disp, g.repeat_nomip}, lifted}
-	sea_fs_bindings := [10]sdl.GPUTextureSamplerBinding{
+	sea_fs_bindings := [9]sdl.GPUTextureSamplerBinding{
 		lifted, seen, {g.shadow, g.shadow_sampler},
 		{g.wave_atlas, g.repeat_linear}, {g.foam_atlas, g.repeat_linear},
-		{g.water_floor, g.nearest}, {g.water_dyn, g.nearest},
+		{g.water_floor, g.nearest},
 		{g.fft_disp, g.repeat_nomip}, {g.fft_grad, g.repeat_nomip},
 		{w.water.mask, g.nearest},
 	}
 	sdl.BindGPUVertexSamplers(pass, 0, &sea_vs_bindings[0], 2)
-	sdl.BindGPUFragmentSamplers(pass, 0, &sea_fs_bindings[0], 10)
+	sdl.BindGPUFragmentSamplers(pass, 0, &sea_fs_bindings[0], 9)
 	sdl.DrawGPUPrimitives(pass, 4, SEA_GRID*SEA_GRID, 0, 0)
 
 	// 4. g.water_cap: Zero-VB GPU-instanced ADR 0007 cut-plane water cross-section caps (depth_write = false)

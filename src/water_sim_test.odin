@@ -83,7 +83,8 @@ setup_determinism_world :: proc(wt: ^Water, num_threads: int) -> [dynamic]^Chunk
 					}
 				}
 			}
-			water_load_with_vel(wt, c, &b, vels, caps)
+			b.init_vel, b.q_caps = vels, caps
+			water_load(wt, c, &b)
 			free_test_built(&b)
 			append(&chunks, c)
 		}
@@ -272,7 +273,8 @@ water_d7_river_damming_and_waterfall_drying :: proc(t: ^testing.T) {
 				}
 			}
 		}
-		water_load_with_vel(&wt, c, &b, vels, caps)
+		b.init_vel, b.q_caps = vels, caps
+		water_load(&wt, c, &b)
 		free_test_built(&b)
 		append(&chunks, c)
 	}
@@ -519,7 +521,8 @@ water_panning_120ms_equilibrium :: proc(t: ^testing.T) {
 				}
 			}
 		}
-		water_load_with_vel(wt, c, &b, vels, caps)
+		b.init_vel, b.q_caps = vels, caps
+		water_load(wt, c, &b)
 		return c
 	}
 
@@ -538,7 +541,7 @@ water_panning_120ms_equilibrium :: proc(t: ^testing.T) {
 			// Unload trailing chunk & load fresh incoming chunk ahead!
 			old := window[0]
 			ordered_remove(&window, 0)
-			water_unload(&wt, nil, old)
+			water_unload(&wt, old)
 			free(old)
 			append(&window, load_river_chunk(&wt, next_cx))
 			next_cx += 1
@@ -580,6 +583,7 @@ water_stage2_exports_swash_floating_and_clocks :: proc(t: ^testing.T) {
 	// 3. GPU export staging (exact R32F mountain height 692.125 m + RGBA16F dyn + R8U flags + sub override + parabolic drops)
 	wt: Water
 	wt.num_threads = 1
+	wt.coastal_swash_enabled = true
 	water_init(&wt, nil)
 	defer water_destroy(&wt)
 
@@ -603,8 +607,7 @@ water_stage2_exports_swash_floating_and_clocks :: proc(t: ^testing.T) {
 	fid := water_spawn_floating(&wt, {5.5, 692.5, 15.5}, kind = 7)
 	testing.expect(t, fid >= 0)
 
-	// Enable nearshore coastal swash and step 30 ticks
-	wt.coastal_swash_enabled = true
+	// Step 30 ticks with coastal swash enabled.
 	wt.swell_dir = {1, 0}
 	for _ in 0..<30 do water_step_sync_tick(&wt)
 
@@ -692,13 +695,67 @@ water_rivers_curved_falls_and_ribbon_flow :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(live_half), 3)
 	testing.expect(t, live_half[0].more[0].w > live_full[0].more[0].w)   // lower discharge unit -> closer to -4.0
 	testing.expect_value(t, len(live_dry), 0)                           // dammed waterfall completely dries out!
+}
 
-	// Also verify the formed start island (if `home` already formed by forming_test) has valid curved falls & 1:1 ribbon_flow.
-	if home != nil && len(home.rivers.ribbon) > 0 {
-		testing.expect_value(t, len(home.rivers.ribbon_flow), len(home.rivers.ribbon))
-		testing.expect_value(t, len(home.rivers.falls_ranges), len(home.rivers.drops))
-		if len(home.rivers.drops) > 0 {
-			testing.expect(t, len(home.rivers.falls_curved) > len(home.rivers.falls))
-		}
+@(test)
+water_rebuild_preserves_current :: proc(t: ^testing.T) {
+	wt: Water
+	water_init(&wt, nil)
+	defer water_destroy(&wt)
+	c, b := make_test_built(0, 0, proc(wx, wz: i32) -> (fl, hold: f32, sea, still, roof: bool) {
+		return 1, 3, false, false, false
+	})
+	defer free(c)
+	defer free_test_built(&b)
+	b.init_vel = make([][2]f32, WATER_CELLS, context.temp_allocator)
+	b.q_caps = make([]f32, WATER_CELLS, context.temp_allocator)
+	b.init_vel[0], b.q_caps[0] = {1, 0}, 0.5
+	water_load(&wt, c, &b)
+	rb := &wt.rt.banks[wt.rt.read_idx]
+	s := water_slot(0, 0)
+	d := rb.tiles[s]
+	testing.expect_value(t, d.qx[0], f32(2))
+	testing.expect_value(t, wt.rt.static_tiles[s].q_cap[0], f16(0.5))
+
+	// The current has turned since loading. Rebuilding a different column
+	// must neither restart the waterfall grace period nor reseed momentum.
+	d.qx[0], d.qz[0], rb.tick = -1, 0.5, 85
+	b.floor[1] += 1
+	water_load(&wt, c, &b)
+	testing.expect_value(t, d.qx[0], f32(-1))
+	testing.expect_value(t, d.qz[0], f32(0.5))
+	testing.expect_value(t, d.h[1], f32(1))
+	testing.expect_value(t, wt.rt.static_tiles[s].load_tick, u64(0))
+}
+
+@(test)
+water_splash_queue_overflow :: proc(t: ^testing.T) {
+	wt: Water
+	water_init(&wt, nil)
+	defer water_destroy(&wt)
+	for i in 0..<MAX_IMPULSES + 5 {
+		water_push_impulse(&wt, {pos = {f32(i), 0}, strength = 0.1, kind = .Splash})
 	}
+	imps := make([dynamic]Water_Impulse, context.temp_allocator)
+	water_consume_impulses(&wt, &imps)
+	testing.expect_value(t, len(imps), int(MAX_IMPULSES))
+	for imp, i in imps do testing.expect_value(t, imp.pos.x, f32(i + 5))
+}
+
+@(test)
+waves_do_not_force_roofed_water :: proc(t: ^testing.T) {
+	wt := Water{num_threads = 1, coastal_swash_enabled = true, swell_dir = {1, 0}}
+	water_init(&wt, nil)
+	defer water_destroy(&wt)
+	c, b := make_test_built(0, 0, proc(wx, wz: i32) -> (fl, hold: f32, sea, still, roof: bool) {
+		return SEA_SURFACE - 4, SEA_SURFACE, true, false, wx >= 16
+	})
+	defer free(c)
+	defer free_test_built(&b)
+	water_load(&wt, c, &b)
+	water_step_sync_tick(&wt)
+	_, open, _, _ := water_probe(&wt, 8, 15)
+	_, cave, _, _ := water_probe(&wt, 24, 15)
+	testing.expect(t, abs(open - 4) > 0.001)
+	testing.expect(t, abs(cave - 4) < 0.0001)
 }

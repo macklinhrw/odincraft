@@ -537,6 +537,11 @@ def test_f_existing_shaders_metal_regression():
         "fft_disp": (0, 3), "lifted": (0, 4), "f": (1, 0), "d": (1, 1),
     }
     assert res["vs_mist"][2]["bindings"] == {"particles": (0, 0), "f": (1, 0), "d": (1, 1)}
+    assert "centroid out vec3 out_rel" in res["vs_terrain"][1]
+    assert "centroid in vec3 in_rel" in res["fs_terrain"][1]
+    assert "simulated" not in res["vs_river"][2]["bindings"]
+    assert res["fs_river"][2]["bindings"]["simulated"] == (2, 6)
+    assert res["fs_sea"][2]["bindings"]["simulated"] == (2, 8)
     assert res["fs_terrain"][2]["bindings"] == {
         "f": (3, 0), "shadow_map": (2, 0), "blocks": (2, 1), "lifted": (2, 2), "seen": (2, 3),
         "water_floor": (2, 4), "water_dyn": (2, 5), "water_flags": (2, 6),

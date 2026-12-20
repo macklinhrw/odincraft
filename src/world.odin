@@ -30,9 +30,7 @@ Chunk :: struct {
 	blocks:             []Mat,         // level 0 only: the block volume, for collision and edits
 	h:                  i32,           // layers in blocks
 	under:              []Under,       // level 0 only: what lies under each column, for the rock below the layers kept (under_rock)
-	water:              ^sdl.GPUBuffer, // level 0 only: the water surface, built in water.odin
-	water_count:        u32,
-	calm:               bool,          // level 0 only: its water is calm open sea, drawn as one quad (water_calm)
+	calm:               bool,          // level 0 only: its water is calm open sea, drawn on a coarser grid
 	plants:             []Quad,        // level 0 only: the ground plants (plants.odin), all of them
 	plant_buf:          ^sdl.GPUBuffer, // and those drawn: all but any the water has drowned
 	plant_count:        u32,
@@ -290,7 +288,7 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 		for key in gone {
 			c := w.chunks[key]
 			if c.buffer != nil do sdl.ReleaseGPUBuffer(dev, c.buffer)
-			if key.level == 0 do water_unload(&w.water, dev, c)
+			if key.level == 0 do water_unload(&w.water, c)
 			if c.plant_buf != nil do sdl.ReleaseGPUBuffer(dev, c.plant_buf)
 			delete(c.plants)
 			delete(c.blocks)
@@ -417,7 +415,7 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 			if b.key.level == 0 {
 				// All its plants, as the generator left them clear of its water. If the simulated water
 				// has risen over any, the next rebuild of its surface takes them out (plants_drowned).
-				water_load_with_vel(&w.water, c, &b, b.init_vel, b.q_caps)
+				water_load(&w.water, c, &b)
 				if c.plant_buf != nil do sdl.ReleaseGPUBuffer(dev, c.plant_buf)
 				delete(c.plants)
 				c.plants, c.plant_buf, c.plant_count, c.drowned = b.plants, nil, u32(len(b.plants)), 0

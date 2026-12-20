@@ -13,8 +13,7 @@ Clock :: struct {
 	paused:  bool,
 }
 
-// The water steps thirty times a second of the world's time and no more than twice a frame
-// (water_update), so four times is as fast as it can follow at sixty frames a second.
+// At four times speed a 60 Hz frame uses four of the six available water ticks.
 SPEEDS :: [3]f64{1, 2, 4}
 
 // Let `dt` seconds of real time pass: the world's time that passed with them.

@@ -5,7 +5,7 @@ The world's time is one count of seconds (`Clock`, `clock.odin`), stepped each f
 ## Consequences
 
 - **A new thing that moves takes the world's time, never the wall clock.** The dwarves' world (`plan.md`, section 6) steps by the same count, on its own thread, and the same seed and orders must give the same events at any speed.
-- **The speeds are 1, 2 and 4.** The water steps thirty times a second of the world's time and at most twice a frame, so four times is as fast as it can follow at sixty frames a second. A faster speed needs a water step that can be skipped or shared out.
+- **The speeds are 1, 2 and 4.** As of 2026-12-20 water takes 60 fixed steps per world second, capped at six per frame. At 60 frames a second, four times speed takes four steps. If a frame takes more than 100 ms of world time the water loses the excess. Moving the camera while paused takes no water steps.
 - **The date and the hour are not the clock's yet.** A picture's day and hour are set by options and keys, so two pictures can be compared. Days and seasons that pass (P4) will move them from this clock.
 - **A picture's animals are posed from `--after`, not from the clock**, as before, so two runs show the same ones.
 - A key or a panel pauses the world and sets its speed by writing the clock's two fields.

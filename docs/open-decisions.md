@@ -6,6 +6,17 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
+**2026-12-20, by Codex during review** (water in motion)
+
+- Keep the shape of the land, the water supply and the one scene pass. Match the local surface to the water beyond it using the chunks that are actually loaded. Check the join at Windhead on the Linux inlet island, both from the water and from above.
+- Run wakes on the world's clock. Hold both the simulation and its window still during a pause. Keep the wave pattern fixed to the ground as the current turns, and cross-fade moving details before their clocks wrap.
+- Seed currents only on first load. A mesh rebuild must leave live currents alone. Publish splash events with the water state that produced them. Retire the unused second water mesh and its per-chunk buffers.
+- Sample steep submerged faces inside the visible part of each edge pixel. This keeps the real shelf edge visible and gets rid of stray light and dark pixels.
+- Use each parcel's time since it left the lip to stretch the falls. Reuse the foam texture for the spray breaking away from the sheet. Seed mist by water tick and retire old particles when the camera moves to another gorge. Cap spray at 384 particles per fall and let the discharge determine how many stay active. Check the plunge pool after the simulation has run.
+- Check the generated ribbons and falls while the forming test still owns its island. Release its global bindings before the next test uses an artificial basin at the same coordinates.
+- Limit the optional wave forcing to exposed, unroofed columns. A single exposed patch of beach used to drive every shallow cell in its 32 m square. Skip the waterfall mesh search where all four neighbours are too high to allow a drop.
+- Keep breaking surf and the push of waves on the shore together under `--surf`, off by default pending the owner's visual review as agreed below.
+
 **2026-12-20, by the owner** (water rendering, shaders and fluid dynamics)
 
 - Proceed with the full Tier 0 → Tier 1 → Tier 2 water upgrade path within the 120 Hz / 8.33 ms Apple Silicon frame budget (zero frames over 12.5 ms): async SIMD CPU bulk shallow-water simulation paired with GPU compute FFT ocean waves, interactive wakes, foam and turbidity advection, and waterfall spray, adding compute shader translation to `tools/spirv.py`.

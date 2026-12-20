@@ -211,11 +211,21 @@ world_make :: proc() {
 
 @(test)
 forming_is_deterministic :: proc(t: ^testing.T) {
+	// The test runner reuses this test's allocator. Later synthetic water
+	// chunks at the origin must never find this world through bind_at.
+	previous, islands, start_island := here, formed, home
+	defer {
+		formed, home = islands, start_island
+		bind(previous)
+	}
 	world_make()
 	// The start island, formed on this thread.
 	gen_init(home)
 	bind(home)
 	start := land_hash()
+	testing.expect_value(t, len(rivers.ribbon_flow), len(rivers.ribbon))
+	testing.expect_value(t, len(rivers.falls_ranges), len(rivers.drops))
+	if len(rivers.drops) > 0 do testing.expect(t, len(rivers.falls_curved) > len(rivers.falls))
 	check_drainage(t)
 	check_cave_roofs(t)
 	// Find the first metre-wide brook by its centre line. The block
@@ -235,13 +245,13 @@ forming_is_deterministic :: proc(t: ^testing.T) {
 	there := land_hash()
 	check_drainage(t)
 	check_cave_roofs(t)
-	@(static) again: Formed   // static: the bound names keep pointing at it after the test
+	@(static) again: Formed
 	again.island = formed[1].island
 	gen_init(&again)
 	bind(&again)
-	here := land_hash()
-	fmt.printfln("land hashes: start %x, island 1 %x (another thread) %x (this thread)", start, there, here)
-	testing.expect_value(t, here, there)
+	again_hash := land_hash()
+	fmt.printfln("land hashes: start %x, island 1 %x (another thread) %x (this thread)", start, there, again_hash)
+	testing.expect_value(t, again_hash, there)
 	testing.expect(t, slice.equal(rivers.rise[:], formed[1].rivers.rise[:]))
 	testing.expect_value(t, [2]u64{start, there}, GOLDEN)
 }

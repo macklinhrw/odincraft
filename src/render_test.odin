@@ -146,8 +146,8 @@ movie_camera :: proc(t: ^testing.T) {
 @(test)
 surf_option_toggle :: proc(t: ^testing.T) {
 	def := options({})
-	testing.expect(t, def.surf)
-	off := options({"--no-surf"})
+	testing.expect(t, !def.surf)
+	off := options({"--surf", "--no-surf"})
 	testing.expect(t, !off.surf)
 	on := options({"--no-surf", "--surf"})
 	testing.expect(t, on.surf)
@@ -261,8 +261,17 @@ gpu_pipelines_and_compute_init :: proc(t: ^testing.T) {
 	// Smoke-dispatch all Tier 2 compute kernels (3-cascade FFT + D2->D2_ARRAY copy, 512^2 ripple & secondary) and wait on fence.
 	cmd := sdl.AcquireGPUCommandBuffer(g.dev)
 	testing.expect(t, cmd != nil)
-	v := View{dt = 1.0/60.0, surf = true}
+	v := View{dt = 1.0/60.0, water_steps = 1, surf = true}
 	run_water_compute(&g, cmd, v, water_clock_phases(1.0), {0.7071, -0.7071}, 0.25, 0, 0, true)
+	origin, rip, sec := g.ripple_origin, g.ripple_idx, g.sec_idx
+	v.focus.x = 32
+	v.dt, v.water_steps = 0, 0
+	run_water_compute(&g, cmd, v, water_clock_phases(1.0), {0.7071, -0.7071}, 0.25, 0, 0, true)
+	testing.expect(t, g.ripple_origin == origin && g.ripple_idx == rip && g.sec_idx == sec)
+	// Two fixed ticks move the window once and swap each texture twice.
+	v.dt, v.water_steps = 2*DT_SUB, 2
+	run_water_compute(&g, cmd, v, water_clock_phases(1.0 + 2*DT_SUB), {0.7071, -0.7071}, 0.25, 0, 0, true)
+	testing.expect(t, g.ripple_origin.x == origin.x + 32 && g.ripple_idx == rip && g.sec_idx == sec)
 	fence := sdl.SubmitGPUCommandBufferAndAcquireFence(cmd)
 	testing.expect(t, fence != nil)
 	if fence != nil {

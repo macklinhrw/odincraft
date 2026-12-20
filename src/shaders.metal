@@ -63,7 +63,7 @@ struct GpuImpulse {
 struct SprayU {
     float4 origin_dt;    // xy: mist_origin.xz (world m), z: unused, w: dt
     float4 wind_time;    // xy: wind vel xz (m/s), z: fall_t, w: unused
-    uint4  counts;       // x: max_particles, y: emitter_count, z: frame_seed, w: pad
+    uint4  counts;       // x: max_particles, y: emitter_count, z: tick seed, w: number of particles to retain
 };
 
 struct GpuSprayEmitter {
@@ -278,7 +278,7 @@ static float3 underwater_shafts(float3 rel, float2 pixel, constant Frame &f,
     uint wt = min(uint(f.submerged.y + 0.5), 5u);
     WaterOptics opt = f.optics[wt];
     float3 sigma_t = opt.sigma_a.xyz + opt.sigma_s.xyz;
-    float jitter = hash21(pixel + fract(f.water_phase.x) * 17.0);
+    float jitter = hash21(pixel);
     float t_steps[4] = { 2.0, 5.5, 11.0, 18.0 };
     float3 accum = float3(0.0);
     float ph = 0.25 + 1.2 * hg_phase(dot(rd, f.sun.xyz), opt.sigma_a.w);
@@ -290,8 +290,8 @@ static float3 underwater_shafts(float3 rel, float2 pixel, constant Frame &f,
         float3 p = rd * t;
         float d_surf = max(f.submerged.x - p.y, 0.05);
         float2 w_xz = p.xz + f.cam.xz - sun.xz * (d_surf / (cos_s * 1.333));
-        float c0 = caustics.sample(caust_smp, w_xz * 0.24 + float2(f.water_phase.y * 0.06, -f.water_phase.y * 0.04), level(1.5)).r;
-        float c1 = caustics.sample(caust_smp, w_xz * 0.19 - float2(f.water_phase.y * 0.05, f.water_phase.y * 0.07), level(1.5)).r;
+        float c0 = caustics.sample(caust_smp, w_xz * 0.24 + f.water_phase.z * float2(4.0, -3.0) / 64.0, level(1.5)).r;
+        float c1 = caustics.sample(caust_smp, w_xz * 0.19 - f.water_phase.z * float2(3.0, 5.0) / 64.0, level(1.5)).r;
         float beam = pow(saturate(c0 * c1 * 2.2), 1.3);
         float4 lp = f.shadow_vp[0] * float4(p, 1.0);
         float2 suv = float2(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
@@ -395,8 +395,8 @@ static Cut cut_corner(QuadIn q, float y, float base, float cell, float4 cut) {
 
 struct TerrainV {
     float4 position [[position]];
-    float3 rel;
-    float ao;
+    float3 rel [[centroid_perspective]];
+    float ao [[centroid_perspective]];
     float cell [[flat]];
     uint info [[flat]];
     uint growth [[flat]];
@@ -461,16 +461,26 @@ static float2 turn_tile(float2 v, uint quarter) {
     return quarter == 1u ? float2(-v.y, v.x) : quarter == 2u ? -v : quarter == 3u ? float2(v.y, -v.x) : v;
 }
 
+// Two overlapping parcels pass each point. A parcel has zero weight
+// when it wraps. The phase varies continuously along a reach, so there
+// are no square patches changing direction as a whole.
+static float3 flow_phases(float2 xz, constant Frame &f) {
+    float t = f.water_phase.y / 1.8 + 0.28 * sin(dot(xz, float2(0.31, 0.19)));
+    float2 phases = fract(float2(t, t + 0.5));
+    float weight = 1.0 - abs(2.0 * phases.x - 1.0);
+    return float3((phases - 0.5) * 1.8, weight * weight * (3.0 - 2.0 * weight));
+}
+
 // Inline 2-tap counter-drifting flow-advected projected caustics (submerged sunlit faces <120 m).
 static float3 sample_caustics(float2 w_xz, float sub_depth, float2 flow, float dist, float3 sun, float turb_atten,
                               constant Frame &f, texture2d<float> caustics, sampler caust_smp) {
     if (dist > 120.0 || sub_depth <= 0.015 || sun.y <= 0.04) return float3(0.0);
     float cos_s = sqrt(max(1.0 - (1.0 - sun.y * sun.y) / (1.333 * 1.333), 0.18));
     float2 proj = w_xz - sun.xz * (sub_depth / (cos_s * 1.333));
-    float ft = f.water_phase.y;
-    float2 adv = flow * 0.25;
-    float2 uv0 = proj * 0.31 + float2(ft * 0.08, -ft * 0.06) - adv * (ft - 0.9);
-    float2 uv1 = proj * 0.23 - float2(ft * 0.06,  ft * 0.09) - adv * (fract(ft / 1.8 + 0.5) * 1.8 - 0.9);
+    float3 ph = flow_phases(w_xz, f);
+    float2 adv = flow * 0.18;
+    float2 uv0 = proj * 0.31 + f.water_phase.z * float2(5.0, -4.0) / 64.0 - adv * ph.x;
+    float2 uv1 = proj * 0.23 - f.water_phase.z * float2(4.0, 6.0) / 64.0 - adv * ph.y;
     float px = max(length(dfdx(proj)), length(dfdy(proj)));
     float lod = clamp(log2(max(px * 32.0, 1.0)), 0.0, 6.0);
     float3 c_rgb;
@@ -483,15 +493,15 @@ static float3 sample_caustics(float2 w_xz, float sub_depth, float2 flow, float d
         float r1 = caustics.sample(caust_smp, uv1 - disp, level(lod)).r;
         float g1 = caustics.sample(caust_smp, uv1,        level(lod)).r;
         float b1 = caustics.sample(caust_smp, uv1 + disp, level(lod)).r;
-        c_rgb = float3(r0 * r1, g0 * g1, b0 * b1);
+        c_rgb = mix(float3(r1, g1, b1), float3(r0, g0, b0), ph.z);
     } else {
         float c0 = caustics.sample(caust_smp, uv0, level(lod)).r;
         float c1 = caustics.sample(caust_smp, uv1, level(lod)).r;
-        c_rgb = float3(c0 * c1);
+        c_rgb = float3(mix(c1, c0, ph.z));
     }
     float fade = smoothstep(0.015, 0.14, sub_depth) * exp(-turb_atten * sub_depth) * (1.0 - smoothstep(70.0, 120.0, dist));
     float sharp = 1.0 - smoothstep(0.12, 0.55, px);
-    return pow(saturate(c_rgb * 2.4), float3(1.15)) * (1.35 * fade * (0.25 + 0.75 * sharp));
+    return pow(saturate(c_rgb * 1.45), float3(2.3)) * (1.35 * fade * (0.25 + 0.75 * sharp));
 }
 
 fragment float4 fs_terrain(TerrainV in [[stage_in]], constant Frame &f [[buffer(0)]],
@@ -926,7 +936,7 @@ fragment float4 fs_sky(ScreenV in [[stage_in]], constant Frame &f [[buffer(0)]],
     if (f.focus.w > 0.5) {
         // In overhead view, rays pointing below the horizon only hit sky through sub-pixel terrain T-junctions;
         // darken nadir sky smoothly so bright horizon sky never pokes as pale specks through submerged beds!
-        col = mix(col, f.bounce.xyz * 0.35, smoothstep(-0.02, -0.18, d.y));
+        col = mix(col, f.bounce.xyz * 0.35, (1.0 - smoothstep(-0.18, -0.02, d.y)));
         return float4(col, 1.0);
     }
     float4 c = clouds_seen(in.position.xy, f, seen, smp);
@@ -991,7 +1001,7 @@ static half3 sample_fft_slope_var(float2 w_xz, float px, float exposure, float d
     float k_cell[3] = { FFT_PATCH_L[0] / 256.0, FFT_PATCH_L[1] / 256.0, FFT_PATCH_L[2] / 256.0 };
     float k_var[3]  = { 0.0045, 0.0085, 0.0110 };
     for (uint i = 0u; i < 3u; i++) {
-        float keep = smoothstep(2.6 * k_cell[i], 0.55 * k_cell[i], px);
+        float keep = 1.0 - smoothstep(0.55 * k_cell[i], 2.6 * k_cell[i], px);
         if (keep > 0.005) {
             float2 s = fft_grad.sample(smp, w_xz / FFT_PATCH_L[i], i, level(0.0)).xy;
             slope += s * (keep * amp);
@@ -1005,36 +1015,27 @@ static half3 sample_fft_slope_var(float2 w_xz, float px, float exposure, float d
 // Returns (slope.x, slope.z, accumulated_slope_variance, crest_height).
 static half4 sample_wave_atlas_flow(float2 w_xz, float2 flow, float px, float scale_m,
                                     constant Frame &f, texture2d<float> wave_atlas, sampler smp) {
-    float speed = length(flow);
-    float period = 1.8;
-    float ft = f.water_phase.y;
-    // Tile-jittered phase breaks up any periodic pulsing across the water surface.
-    float jitter = hash21(floor(w_xz / 14.0)) * 0.5;
-    float t0 = fract(ft / period + jitter);
-    float t1 = fract(ft / period + jitter + 0.5);
-    float w0 = 1.0 - abs(2.0 * t0 - 1.0);
-    float w1 = 1.0 - abs(2.0 * t1 - 1.0);
-
-    // Anisotropic stretch along current direction for crisp fast-flowing rapids.
-    float2 dir = speed > 0.05 ? flow / speed : f.water_win.zw;
-    float2 perp = float2(-dir.y, dir.x);
-    float stretch = 1.0 + 0.45 * smoothstep(0.4, 3.0, speed);
-    float2 p_flow = float2(dot(w_xz, dir) / stretch, dot(w_xz, perp));
-    float2 drift_vel = speed > 0.05 ? float2(speed * 0.85, 0.0) : float2(0.32, 0.14);
-
-    float2 uv0 = (p_flow - drift_vel * ((t0 - 0.5) * period)) / scale_m;
-    float2 uv1 = (p_flow - drift_vel * ((t1 - 0.5) * period)) / scale_m + float2(0.37, 0.61);
-
+    // A velocity changes only the short displacement of a parcel. Rotating
+    // or scaling the whole world by local velocity made small eddies flicker
+    // wildly kilometres from the origin. Wind supplies the drift in still water.
+    float3 ph = flow_phases(w_xz, f);
+    float2 drift = f.water_win.zw * 0.26 + flow * 0.80;
+    float2 uv0 = (w_xz - drift * ph.x) / scale_m;
+    float2 uv1 = (w_xz - drift * ph.y) / scale_m + float2(0.37, 0.61);
     float lod = clamp(log2(max(px * (256.0 / scale_m), 1.0)), 0.0, 8.0);
     float4 s0 = wave_atlas.sample(smp, uv0, level(lod));
     float4 s1 = wave_atlas.sample(smp, uv1, level(lod));
 
-    // Rotate tangent-space slope back to world XZ.
-    float2 loc_n = (s0.xy * 2.0 - 1.0) * w0 + (s1.xy * 2.0 - 1.0) * w1;
-    float2 world_s = dir * (loc_n.x / stretch) + perp * loc_n.y;
-    float var_tok = s0.a * w0 + s1.a * w1;
-    float crest = s0.b * w0 + s1.b * w1;
-    return half4(half(world_s.x), half(world_s.y), half(var_tok), half(crest));
+    float4 wave = mix(s1, s0, ph.z);
+    float2 slope = (wave.xy * 2.0 - 1.0) * rsqrt(1.0 - 2.0 * ph.z * (1.0 - ph.z));
+    return half4(half2(slope), half(wave.a), half(wave.b));
+}
+
+// A pixel seen along the surface can be metres long but only centimetres
+// wide. Keep some cross-wave detail and limit the anisotropy to four.
+static float water_footprint(float2 rel) {
+    float a = length(dfdx(rel)), b = length(dfdy(rel));
+    return max(sqrt(a * b), 0.5 * max(a, b));
 }
 
 // 6-8 step heightfield gorge/cliff/forest reflection raymarcher using upgraded RGBA16F f.lifted
@@ -1056,12 +1057,12 @@ static half3 trace_water_reflection(float3 rel, float3 r, float roof, bool in_si
 
     float3 reflected = sky;
     float world_y0 = rel.y + f.cam.y;
-    bool hit = false;
+    float coverage = 0.0;
     float hit_t = 0.0;
     float hit_albedo = 0.12;
     float hit_y = world_y0;
 
-    if (r.y < 0.65) {
+    if (r.y < 0.78) {
         // 3 short near taps against exact 1 m toroidal water_floor for narrow gorges & riverbanks.
         if (in_sim) {
             float near_ts[3] = { 2.0, 5.0, 10.0 };
@@ -1072,46 +1073,54 @@ static half3 trace_water_reflection(float3 rel, float3 r, float roof, bool in_si
                 if (pf.x < 270.0 && pf.y < 270.0) {
                     uint2 tc = uint2(int2(floor(p.xz + f.cam_world.xy)) & 1023);
                     float fl = water_floor.read(tc).r;
-                    if (fl < 5e5 && fl > world_y0 + r.y * t + 0.65) {
-                        hit = true;
+                    float height = min(fl, f.cut.x + f.cam.y);
+                    float occ = smoothstep(0.08, 0.75 + 0.06 * t, height - world_y0 - r.y * t);
+                    if (fl < 5e5 && occ > coverage) {
+                        coverage = occ;
                         hit_t = t;
-                        hit_y = fl;
+                        hit_y = height;
                         float2 uv_l = (p.xz + f.cloud.zw) / f.weather.w;
                         hit_albedo = (uv_l.x > 0.005 && uv_l.x < 0.995 && uv_l.y > 0.005 && uv_l.y < 0.995)
                             ? lifted.sample(smp, uv_l, level(0.0)).a : 0.14;
-                        break;
+                        if (coverage >= 0.99) break;
                     }
                 }
             }
         }
         // 6 exponentially-spaced heightfield taps against upgraded f.lifted (G = terrain+canopy, A = albedo Y).
-        if (!hit) {
-            float far_ts[6] = { 16.0, 38.0, 90.0, 210.0, 500.0, 1200.0 };
-            for (int i = 0; i < 6; i++) {
+        if (coverage < 0.99) {
+            float far_ts[7] = { 16.0, 32.0, 56.0, 94.0, 180.0, 430.0, 1050.0 };
+            for (int i = 0; i < 7; i++) {
                 float t = far_ts[i];
                 float2 p_xz = rel.xz + r.xz * t;
                 float2 uv_l = (p_xz + f.cloud.zw) / f.weather.w;
                 if (uv_l.x <= 0.005 || uv_l.x >= 0.995 || uv_l.y <= 0.005 || uv_l.y >= 0.995) break;
                 float4 lm = lifted.sample(smp, uv_l, level(0.0));
                 float ray_y = world_y0 + r.y * t;
-                if (lm.g > ray_y + 0.35 && lm.g > f.cam.w + 0.25) {
-                    hit = true;
+                // Fade grazing hits over the footprint of the reflected sky.
+                // A binary intersection draws the height map's contour on the water.
+                float height = min(lm.g, f.cut.x + f.cam.y);
+                float occ = smoothstep(0.15, 2.5 + t * 0.065, height - ray_y);
+                if (occ > coverage) {
+                    coverage = occ;
                     hit_t = t;
-                    hit_y = lm.g;
+                    hit_y = height;
                     hit_albedo = lm.a;
-                    break;
+                    if (coverage >= 0.99) break;
                 }
             }
         }
     }
 
-    if (hit) {
+    if (coverage > 0.0) {
         // Tint dark vegetated hills slightly green-olive and rocky cliffs cool neutral.
-        float veg = smoothstep(0.22, 0.06, hit_albedo) * smoothstep(1.5, 8.0, hit_y);
-        float3 tint = mix(float3(0.95, 0.95, 0.97), float3(0.76, 1.08, 0.68), veg);
+        float veg = (1.0 - smoothstep(0.06, 0.22, hit_albedo)) * smoothstep(1.5, 8.0, hit_y);
+        float3 tint = mix(float3(0.80, 0.89, 1.0), float3(0.66, 0.94, 0.56), veg);
+        float silhouette = saturate((hit_y - world_y0 - hit_t*r.y) / max(hit_y - world_y0, 1.0));
+        hit_albedo *= mix(0.86, 0.44, silhouette);
         float3 hit_col = hit_albedo * tint * (f.skylight.xyz * 0.72 + f.sunlight.xyz * 0.32 * cloud_s + f.bounce.xyz * 0.45);
         float h_ref = haze(r * hit_t, f);
-        reflected = mix(hit_col, sky, h_ref);
+        reflected = mix(sky, hit_col, coverage * (1.0 - h_ref) * (1.0 - smoothstep(0.55, 0.78, r.y)));
     }
 
     // Darken smoothly under cave roofs / bridges.
@@ -1133,7 +1142,7 @@ static half3 water_specular_ggx(half3 N, half3 V, float3 sun, half alpha2, float
             half ndh = saturate(dot(N, H));
             half vdh = saturate(dot(V, H));
             half d_den = ndh * ndh * (alpha2 - 1.0h) + 1.0h;
-            float D = float(alpha2) / max(M_PI_F * float(d_den * d_den), 1e-5);
+            float D = float(alpha2) / max(M_PI_F * float(d_den) * float(d_den), 1e-5);
             float k = sqrt(float(alpha2));
             float Gv = float(ndv) / (float(ndv) * (1.0 - 0.5 * k) + 0.5 * k);
             float Gl = float(ndl) / (float(ndl) * (1.0 - 0.5 * k) + 0.5 * k);
@@ -1214,7 +1223,7 @@ static float4 shade_water_surface(
 
     half3 Nh = half3(N);
     half3 Vh = half3(-rd);
-    float ndv = max(dot(N, -rd), 0.001);
+    float ndv = clamp(dot(N, -rd), 0.001, 1.0);
     float rough_fres = max(ndv, far_rough);
     float fresnel = 0.02 + 0.98 * pow(1.0 - rough_fres, 5.0);
     // Slightly soften grazing Fresnel on rough distant waves (Bruneton energy conservation).
@@ -1247,14 +1256,28 @@ static float4 shade_water_surface(
     float3 sun_back = f.sunlight.xyz * (0.28 + 0.28 * hg_phase(dot(rd, f.sun.xyz), opt.sigma_a.w)) * cloud_s * direct_s;
     float3 L_inscatter = scatter_albedo * inscatter_frac * (sun_back + f.skylight.xyz * 0.58 + f.bounce.xyz * 0.16) * day_f * shade_eff * (1.0 - 0.75 * roof);
 
-    // Lacy aerated foam shading (reads wt.foam R lacy web + G soft bubbles).
-    float ft = f.water_phase.y;
-    float2 f_uv = (w_xz - flow * (ft * 0.35)) * 0.38;
-    float4 f_tex = foam_atlas.sample(foam_smp, f_uv);
-    float lacy = smoothstep(0.18, 0.82, mix(f_tex.g, f_tex.r, 0.68) + (foam_cov - 0.5) * 0.55);
-    float phi = saturate(foam_cov * (0.45 + 0.75 * lacy));
+    // Scattered skylight fills the dark side of shallow stream beds. Let the
+    // suspended material set the colour, keeping the pebbles visible beneath it.
+    if (!is_sea && water_type == 1u) {
+        L_inscatter += scatter_albedo * inscatter_frac * (f.skylight.xyz * 1.9) * day_f * (1.0 - roof);
+    }
+
+    // Keep foam in the same moving parcels as the small wave normals.
+    float phi = 0.0;
+    float web = 0.5;
+    if (foam_cov > 0.001) {
+        float3 ph = flow_phases(w_xz, f);
+        float2 drift = flow * 0.80 + f.water_win.zw * 0.15;
+        float lod = clamp(log2(max(dist * 0.055, 1.0)), 0.0, 8.0);
+        float2 a = foam_atlas.sample(foam_smp, (w_xz - drift * ph.x) * 0.38, level(lod)).rg;
+        float2 b = foam_atlas.sample(foam_smp, (w_xz - drift * ph.y) * 0.38 + 0.37, level(lod)).rg;
+        float2 foam = mix(b, a, ph.z);
+        web = foam.x;
+        float lacy = smoothstep(0.24, 0.76, mix(foam.y, web, 0.74) + (foam_cov - 0.5) * 0.45);
+        phi = saturate(foam_cov * (0.30 + 0.92 * lacy));
+    }
     float3 sky_n = mix(f.skylight.xyz, float3(dot(f.skylight.xyz, float3(0.333))), 0.62);
-    float3 L_foam = float3(0.84, 0.87, 0.90) * (f.sunlight.xyz * 0.34 * cloud_s * direct_s + sky_n * 0.85) * (0.78 + 0.28 * f_tex.r) * (1.0 - 0.65 * roof);
+    float3 L_foam = float3(0.84, 0.87, 0.90) * (f.sunlight.xyz * 0.34 * cloud_s * direct_s + sky_n * 0.85) * (0.78 + 0.28 * web) * (1.0 - 0.65 * roof);
 
     // ---- EXACT #14 Premultiplied-Alpha Transmittance (ZERO double-attenuation!) ----
     // Where Beer-Lambert seafloor transmittance max_T drops below 0.4% (optically black deep abyss),
@@ -1264,7 +1287,7 @@ static float4 shade_water_surface(
     float phi_eff = phi * shore_fade;
     float max_T = max(T_view.r, max(T_view.g, T_view.b));
     float far_opaque = is_sea ? smoothstep(8000.0, 16000.0, dist) : 0.0;
-    far_opaque = max(far_opaque, smoothstep(0.03, 0.004, max_T));
+    far_opaque = max(far_opaque, (1.0 - smoothstep(0.004, 0.03, max_T)));
     float k_dst = (1.0 - phi_eff) * (1.0 - F_eff) * (1.0 - far_opaque);
     float alpha = 1.0 - k_dst;
 
@@ -1280,8 +1303,9 @@ struct PoolV {
     float4 position [[position]];
     float3 rel;
     half2  flow;
+    half   bank;
     half4  meta;     // x: depth, y: churn/foam, z: turb, w: roof
-    uint   flags [[flat]];   // low bits: water_flags; bit 16 = calm chunk
+    uint   flags [[flat]];   // water_flags of the surface cell
     float  clip [[clip_distance]];
 };
 
@@ -1294,35 +1318,37 @@ vertex PoolV vs_pool(uint vid [[vertex_id]], uint iid [[instance_id]],
                      texture2d<float> lifted [[texture(4)]], sampler s4 [[sampler(4)]]) {
     PoolV o;
     o.flow = half2(0.0h);
+    o.bank = 0.0h;
     o.meta = half4(0.0h);
     o.flags = 0u;
     o.clip = 1.0;
 
-    bool is_calm = d.origin.w > 2.0;
-    if (is_calm) {
-        // Calm deep sea chunk (>= 5 m): 8x8 = 64 sub-quads (4x4 m each) matching far-sea FFT mesh seamlessly!
-        float sx = float((iid & 7u) + (vid & 1u)) * 4.0;
-        float sz = float((iid >> 3u) + (vid >> 1u)) * 4.0;
-        float3 rel = float3(d.origin.x + sx, f.cam.w - f.cam.y, d.origin.z + sz);
-        float2 w_xz = rel.xz + f.cam.xz;
-        float2 uv_l = (rel.xz + f.cloud.zw) / f.weather.w;
-        float4 lm = (uv_l.x > 0.002 && uv_l.x < 0.998 && uv_l.y > 0.002 && uv_l.y < 0.998)
-            ? lifted.sample(s4, uv_l, level(0.0)) : float4(0.0, -40.0, 0.85, 0.03);
-        float depth = max(f.cam.w - lm.g, 5.0);
-        float4 disp = sample_fft_disp(w_xz, rel, lm.b, depth, f, fft_disp, s3);
-        rel.xyz += disp.xyz;
-        o.rel = rel;
-        o.meta = half4(half(depth), 0.0h, 0.0h, 0.0h);
-        o.flags = 3u | (1u << 16u); // WF_WET | WF_SEA | calm
-        o.position = drawn(o.rel, f);
-        o.clip = f.cut.x - o.rel.y + 0.002;
-        return o;
+    // Calm chunks have a 6x6 interior of four-metre quads. Each side
+    // connects its six coarse edges to 32 metre edges. Coincident inner
+    // vertices turn the surplus quads into triangles. Adjacent chunks
+    // now share *every* displaced vertex, even when only one is calm.
+    uint2 corner = uint2(vid & 1u, vid >> 1u);
+    uint2 local_cell = uint2(iid & 31u, iid >> 5u);
+    if (d.origin.w > 2.0) {
+        uint2 point;
+        if (iid < 36u) {
+            point = (uint2(iid % 6u, iid / 6u) + 1u + corner) * 4u;
+        } else {
+            uint edge = (iid - 36u) >> 5u;
+            uint along = ((iid - 36u) & 31u) + corner.x;
+            uint inner = clamp((along + 2u) & 60u, 4u, 28u);
+            uint a = corner.y == 0u ? along : inner;
+            uint b = corner.y * 4u;
+            point = edge == 0u ? uint2(a, b) : edge == 1u ? uint2(32u-b, a)
+                  : edge == 2u ? uint2(32u-a, 32u-b) : uint2(b, 32u-a);
+        }
+        local_cell = min(point, uint2(31u));
+        corner = point - local_cell;
     }
 
-    // Active chunk: 1024 instances (32x32 1 m cells). Dry cells emit degenerate clip verts -> 0 FS!
-    uint lx = iid & 31u;
-    uint lz = iid >> 5u;
-    int2 base_cell = int2(floor(d.origin.xz + f.cam_world.xy)) + int2(int(lx), int(lz));
+    // The two fractional camera offsets cancel to an integer, up to
+    // float roundoff. Flooring that sum can shift an entire tile by 1 m.
+    int2 base_cell = int2(round(d.origin.xz + f.cam_world.xy)) + int2(local_cell);
     uint2 tc0 = uint2(base_cell & 1023);
     float fl0 = water_floor.read(tc0).r;
     float4 dyn0 = water_dyn.read(tc0);
@@ -1335,11 +1361,12 @@ vertex PoolV vs_pool(uint vid [[vertex_id]], uint iid [[instance_id]],
         return o;
     }
 
-    int u = int(vid & 1u);
-    int v = int(vid >> 1u);
-    // Exact 4-neighbor corner averaging & clamping matching CPU water_corner (water.odin).
+    int u = int(corner.x);
+    int v = int(corner.y);
+    // Use the same four columns in the same order on both sides of a tile edge.
     float sum_y = 0.0, cnt = 0.0, sum_d = 0.0, sum_roof = 0.0, sum_foam = 0.0, sum_turb = 0.0;
     float lo_y = 1e6, hi_y = -1e6;
+    bool open_sea = true;
     float2 sum_vel = float2(0.0);
     for (int dz = v - 1; dz <= v; dz++) {
         for (int dx = u - 1; dx <= u; dx++) {
@@ -1348,6 +1375,7 @@ vertex PoolV vs_pool(uint vid [[vertex_id]], uint iid [[instance_id]],
             float4 dn = water_dyn.read(tc);
             if (fl < 5e5 && dn.x > 0.015) {
                 uint fg = water_flags.read(tc).r;
+                open_sea = open_sea && (fg & 10u) == 2u;
                 float top = fl + dn.x;
                 sum_y += top;
                 cnt += 1.0;
@@ -1364,7 +1392,7 @@ vertex PoolV vs_pool(uint vid [[vertex_id]], uint iid [[instance_id]],
     }
 
     float y = cnt > 0.0 ? clamp(sum_y / cnt, fl0 + 0.01, fl0 + dyn0.x + 0.25) : (fl0 + dyn0.x);
-    float depth = cnt > 0.0 ? sum_d * 0.25 : dyn0.x;
+    float depth = cnt > 0.0 ? sum_d / cnt : dyn0.x;
     float2 vel = cnt > 0.0 ? sum_vel / cnt : dyn0.yz;
     // Scale slope-foam threshold above IEEE-754 f16 ULP (~depth/1024) so deep sea never draws quantization contours!
     float q_tol = max(0.05, depth * 0.0025);
@@ -1373,16 +1401,18 @@ vertex PoolV vs_pool(uint vid [[vertex_id]], uint iid [[instance_id]],
     float roof = cnt > 0.0 ? sum_roof / cnt : ((flg0 & 8u) != 0u ? 1.0 : 0.0);
     if (fl0 + dyn0.x > y + 0.12) foam = 0.0;
 
-    bool is_sea = (flg0 & 2u) != 0u && roof < 0.25;
+    bool is_sea = open_sea && cnt == 4.0;
     // Deep open sea (> 8 m) uses exact sea surface height before FFT displacement (avoiding f16 depth stair-steps).
     if (is_sea && depth > 8.0) {
         y = f.cam.w;
         foam = 0.0;
     }
 
-    float3 rel = float3(d.origin.x + float(lx + (vid & 1u)), y - f.cam.y, d.origin.z + float(lz + (vid >> 1u)));
+    float2 xz = d.origin.xz + float2(local_cell + corner);
+    float3 rel = float3(xz.x, y - f.cam.y, xz.y);
 
-    // Add coastal FFT displacement on open-sky sea cells so simulated sea matches far sea seamlessly!
+    // At a bank or a cave mouth the rim must stay against the block.
+    // All cells meeting at one corner must agree on its displacement.
     if (is_sea) {
         float2 w_xz = rel.xz + f.cam.xz;
         float2 uv_l = (rel.xz + f.cloud.zw) / f.weather.w;
@@ -1393,6 +1423,7 @@ vertex PoolV vs_pool(uint vid [[vertex_id]], uint iid [[instance_id]],
     }
 
     o.rel = rel;
+    o.bank = cnt < 4.0 ? 1.0h : 0.0h;
     o.flow = half2(vel);
     o.meta = half4(half(depth), half(foam), half(turb), half(roof));
     o.flags = flg0;
@@ -1415,10 +1446,9 @@ fragment float4 fs_pool(PoolV in [[stage_in]], constant Frame &f [[buffer(0)]],
     float dist = length(in.rel);
     float3 rd = in.rel / max(dist, 1e-4);
     float2 w_xz = in.rel.xz + f.cam.xz;
-    float px = max(length(dfdx(w_xz)), length(dfdy(w_xz)));
+    float px = water_footprint(in.rel.xz);
 
     bool is_sea = (in.flags & 2u) != 0u;
-    bool is_calm = (in.flags & (1u << 16u)) != 0u;
     uint water_type = (in.flags >> 4u) & 7u;
     float depth = float(in.meta.x);
     float2 flow = float2(in.flow);
@@ -1430,7 +1460,6 @@ fragment float4 fs_pool(PoolV in [[stage_in]], constant Frame &f [[buffer(0)]],
     float4 lm = (uv_l.x > 0.002 && uv_l.x < 0.998 && uv_l.y > 0.002 && uv_l.y < 0.998)
         ? lifted.sample(smp, uv_l, level(0.0)) : float4(0.0, -40.0, 0.85, 0.03);
     float exposure = lm.b;
-    if (is_calm) depth = max(f.cam.w - lm.g, 5.0);
 
     // Combine multi-scale wave normals: FFT (sea) + wt.waves Toksvig atlas + 0.25 m GPU ripple PDE!
     half2 slope = half2(0.0h);
@@ -1444,10 +1473,10 @@ fragment float4 fs_pool(PoolV in [[stage_in]], constant Frame &f [[buffer(0)]],
 
     // Jittered dual-phase wt.waves atlas (micro ripples on sea, flow-stretched waves on rivers).
     float speed = length(flow);
-    float wave_scale = is_sea ? 11.0 : mix(6.5, 4.2, saturate(speed * 0.4));
+    float wave_scale = is_sea ? 11.0 : 6.5;
     half4 wa = sample_wave_atlas_flow(w_xz, flow, px, wave_scale, f, wave_atlas, wave_smp);
-    float wa_amp = is_sea ? (0.14 + 0.16 * exposure) : (0.11 + 0.30 * saturate(speed * 0.65) + 0.15 * foam_in);
-    float px_fade = smoothstep(1.2, 0.06, px);
+    float wa_amp = is_sea ? (0.14 + 0.16 * exposure) : (0.13 + 0.33 * saturate(speed * 0.65) + 0.15 * foam_in);
+    float px_fade = (1.0 - smoothstep(0.06, 1.2, px));
     slope += wa.xy * half(wa_amp * px_fade);
     var_slope += wa.z * half(wa_amp * wa_amp);
 
@@ -1460,12 +1489,13 @@ fragment float4 fs_pool(PoolV in [[stage_in]], constant Frame &f [[buffer(0)]],
         float hR = ripple_cur.sample(rip_smp, ruv + float2(inv512, 0.0), level(0.0)).x;
         float hD = ripple_cur.sample(rip_smp, ruv - float2(0.0, inv512), level(0.0)).x;
         float hU = ripple_cur.sample(rip_smp, ruv + float2(0.0, inv512), level(0.0)).x;
-        float rip_fade = smoothstep(0.65, 0.12, px);
+        float window_fade = smoothstep(0.015, 0.10, min(min(ruv.x, ruv.y), min(1.0-ruv.x, 1.0-ruv.y)));
+        float rip_fade = (1.0 - smoothstep(0.12, 0.65, px)) * window_fade;
         slope += half2(float2(hR - hL, hU - hD) * (2.6 * rip_fade));
 
         float4 sec = secondary.sample(sec_smp, ruv, level(0.0));
-        adv_foam = sec.r;
-        turb = max(turb, sec.g * 0.75);
+        adv_foam = sec.r * window_fade;
+        turb = max(turb, sec.g * 0.75 * window_fade);
     }
 
     float3 N = normalize(float3(-float(slope.x), 1.0, -float(slope.y)));
@@ -1476,11 +1506,12 @@ fragment float4 fs_pool(PoolV in [[stage_in]], constant Frame &f [[buffer(0)]],
 
     if (is_sea && f.water_phase.w > 0.5 && roof < 0.25) {
         // Owner-gated coastal swash & breaking surf foam (only on exposed shores, calm in sheltered coves!).
-        float swash_zone = smoothstep(2.6, 0.12, depth) * smoothstep(0.02, 0.12, depth) * smoothstep(0.10, 0.42, exposure);
-        float phase_s = dot(w_xz, f.water_win.zw) * 0.45 - f.water_phase.x * 1.45;
+        float swash_zone = (1.0 - smoothstep(0.12, 2.6, depth)) * smoothstep(0.02, 0.12, depth) * smoothstep(0.10, 0.42, exposure);
+        float phase_s = dot(w_xz, f.water_win.zw) * (TAU_F / 24.0) - f.water_phase.x * (TAU_F * 61.0 / 256.0);
         float wave_band = pow(0.5 + 0.5 * sin(phase_s + float(wa.w) * 2.2), 3.0);
-        float shore_line = smoothstep(0.65, 0.05, depth) * smoothstep(0.06, 0.28, exposure);
-        foam_cov = max(foam_cov, saturate(swash_zone * wave_band * 0.85 + shore_line * 0.55));
+        float shore_line = float(in.bank) * smoothstep(0.06, 0.30, exposure)
+                         * (0.45 + 0.55 * wave_band) * (0.55 + 0.85 * float(wa.w));
+        foam_cov = max(foam_cov, saturate(swash_zone * wave_band * 0.85 + shore_line * 0.95));
         // Open-ocean whitecap folding foam
         float4 fd0 = fft_disp.sample(fft_d_smp, w_xz / FFT_PATCH_L[0], 0u, level(0.0));
         float4 fd1 = fft_disp.sample(fft_d_smp, w_xz / FFT_PATCH_L[1], 1u, level(0.0));
@@ -1500,7 +1531,7 @@ fragment float4 fs_pool(PoolV in [[stage_in]], constant Frame &f [[buffer(0)]],
     );
 }
 
-// ---- 2. g.river: Far Island Rivers & Lakes (depth_write = true, 0 discard via clip_distance) ----
+// ---- 2. g.river: Far island rivers and lakes ----
 
 struct RiverIn {
     float4 p  [[attribute(0)]];   // xyz rel region origin, w: -1..1 across river or 2+depth for lake
@@ -1515,8 +1546,7 @@ struct RiverV {
     float  clip [[clip_distance]];
 };
 
-vertex RiverV vs_river(RiverIn in [[stage_in]], constant Frame &f [[buffer(0)]], constant Draw &d [[buffer(1)]],
-                       texture2d<float> simulated [[texture(0)]], sampler s0 [[sampler(0)]]) {
+vertex RiverV vs_river(RiverIn in [[stage_in]], constant Frame &f [[buffer(0)]], constant Draw &d [[buffer(1)]]) {
     RiverV o;
     o.rel = in.p.xyz + d.origin.xyz;
     bool lake = in.p.w >= 2.0;
@@ -1525,19 +1555,7 @@ vertex RiverV vs_river(RiverIn in [[stage_in]], constant Frame &f [[buffer(0)]],
     o.meta = half4(half(depth), half(in.fl.w), half(lake ? 0.0 : in.p.w), half(lake ? 1.0 : 0.0));
     o.position = drawn(o.rel, f);
 
-    float cut_clip = f.cut.x - o.rel.y + 0.002;
-    // Hardware-clip far river/lake ribbon cleanly inside the loaded simulated ring (ZERO discard_fragment!).
-    float sim_clip = 1.0;
-    if (f.cam_world.z > 1.0) {
-        float2 w_xz = o.rel.xz + f.cam_world.xy;
-        int2 ch = int2(floor(w_xz / 32.0));
-        float r_focus = length(o.rel.xz - f.focus.xz);
-        bool chunk_sim = simulated.read(uint2(ch & 31)).r > 0.5;
-        if (chunk_sim || r_focus < f.cam_world.z - 8.0) {
-            sim_clip = r_focus - f.cam_world.z;
-        }
-    }
-    o.clip = min(cut_clip, sim_clip);
+    o.clip = f.cut.x - o.rel.y + 0.002;
     return o;
 }
 
@@ -1547,11 +1565,19 @@ fragment float4 fs_river(RiverV in [[stage_in]], constant Frame &f [[buffer(0)]]
                          depth2d_array<float> shadow_map [[texture(2)]], sampler shadow_smp [[sampler(2)]],
                          texture2d<float> wave_atlas [[texture(3)]], sampler wave_smp [[sampler(3)]],
                          texture2d<float> foam_atlas [[texture(4)]], sampler foam_smp [[sampler(4)]],
-                         texture2d<float> water_floor [[texture(5)]], sampler wf_smp [[sampler(5)]]) {
+                         texture2d<float> water_floor [[texture(5)]], sampler wf_smp [[sampler(5)]],
+                         texture2d<float> simulated [[texture(6)]], sampler sim_smp [[sampler(6)]]) {
+    // A triangle can straddle loaded and unloaded chunks. Test ownership
+    // per pixel. A transparent return would still write depth over the sea.
+    float2 delta = abs(in.rel.xz - f.focus.xz);
+    if (f.cam_world.z > 1.0 && max(delta.x, delta.y) < 320.0) {
+        int2 ch = int2(floor((in.rel.xz + f.cam_world.xy) / 32.0));
+        if (simulated.read(uint2(ch & 31)).r > 0.5) discard_fragment();
+    }
     float dist = length(in.rel);
     float3 rd = in.rel / max(dist, 1e-4);
     float2 w_xz = in.rel.xz + f.cam.xz;
-    float px = max(length(dfdx(w_xz)), length(dfdy(w_xz)));
+    float px = water_footprint(in.rel.xz);
 
     float depth = float(in.meta.x);
     float churn = float(in.meta.y);
@@ -1563,10 +1589,10 @@ fragment float4 fs_river(RiverV in [[stage_in]], constant Frame &f [[buffer(0)]]
     // Smooth bank taper on far rivers (matches simulated shallow shore).
     if (!is_lake) depth *= 1.0 - 0.72 * smoothstep(0.45, 0.96, abs(across));
 
-    float scale_m = is_lake ? 8.5 : mix(6.5, 4.2, saturate(speed * 0.4));
+    float scale_m = 6.5;
     half4 wa = sample_wave_atlas_flow(w_xz, flow, px, scale_m, f, wave_atlas, wave_smp);
     float amp = is_lake ? 0.14 : (0.12 + 0.28 * saturate(speed * 0.65) + 0.18 * churn);
-    float px_fade = smoothstep(2.0, 0.08, px);
+    float px_fade = (1.0 - smoothstep(0.08, 2.0, px));
     half2 slope = wa.xy * half(amp * px_fade);
     float3 N = normalize(float3(-float(slope.x), 1.0, -float(slope.y)));
 
@@ -1575,16 +1601,13 @@ fragment float4 fs_river(RiverV in [[stage_in]], constant Frame &f [[buffer(0)]]
     float direct_s = shadow_at(in.rel, float3(0, 1, 0), f, shadow_map, shadow_smp, true);
     uint wtype = (in.rel.y + f.cam.y - f.cam.w) < 0.5 ? 0u : 1u;
 
-    // 16 m radial collar smoothing near f.cam_world.z.
-    float collar = f.cam_world.z > 1.0 ? smoothstep(f.cam_world.z - 2.0, f.cam_world.z + f.cam_world.w, length(in.rel.xz - f.focus.xz)) : 1.0;
-    float4 res = shade_water_surface(
+    return shade_water_surface(
         in.rel, rd, dist, in.position.xy, w_xz,
         depth, wtype, flow, churn, 0.0, 0.0,
         false, 0.15, N, float(wa.z) * amp * amp, foam_cov,
         cloud_s, direct_s, false,
         f, lifted, smp, seen, water_floor, foam_atlas, foam_smp
     );
-    return res * (0.25 + 0.75 * collar);
 }
 
 // ---- 3. g.water: Far Ocean (depth_write = false, high nearshore ring density, 0 discard) ----
@@ -1593,7 +1616,7 @@ struct SeaV {
     float4 position [[position]];
     float3 rel;
     float2 base_xz;  // undisplaced rel.xz for exact simulated-chunk mask test (zero crack with displaced g.pool!)
-    half4  meta;     // x: unified depth (m), y: exposure, z: fft fold foam, w: is_cut_slice (1 when cut < sea)
+    uint   slice [[flat]];
     float  clip [[clip_distance]];
 };
 
@@ -1634,7 +1657,6 @@ vertex SeaV vs_water(uint vid [[vertex_id]], uint cell [[instance_id]], constant
     float depth = max((cut_below_sea ? (f.cam.y + f.cut.x) : f.cam.w) - lm.g, 0.0);
     float exposure = lm.b;
 
-    float fold = 0.0;
     if (!cut_below_sea) {
         // Near-focus vertex displacement fades to 0 before 225 m so far sea meets g.pool flush at sea_y;
         // smooth 2.5 cm depth bias behind g.pool across 0..420 m guarantees ALL straddling far-sea quad
@@ -1646,13 +1668,12 @@ vertex SeaV vs_water(uint vid [[vertex_id]], uint cell [[instance_id]], constant
             float bias = 0.025 * (1.0 - smoothstep(285.0, 420.0, r_foc));
             rel.y += (f.submerged.x > 0.0 ? bias : -bias);
         }
-        fold = disp.w;
     }
 
     SeaV o;
     o.rel = rel;
     o.base_xz = c;
-    o.meta = half4(half(depth), half(exposure), half(fold), half(cut_below_sea ? 1.0 : 0.0));
+    o.slice = cut_below_sea ? 1u : 0u;
     o.position = drawn(o.rel, f);
     o.clip = f.cut.x - o.rel.y + 0.004;
     return o;
@@ -1665,18 +1686,23 @@ fragment float4 fs_sea(SeaV in [[stage_in]], constant Frame &f [[buffer(0)]],
                        texture2d<float> wave_atlas [[texture(3)]], sampler wave_smp [[sampler(3)]],
                        texture2d<float> foam_atlas [[texture(4)]], sampler foam_smp [[sampler(4)]],
                        texture2d<float> water_floor [[texture(5)]], sampler wf_smp [[sampler(5)]],
-                       texture2d<float> water_dyn [[texture(6)]], sampler wd_smp [[sampler(6)]],
-                       texture2d_array<float> fft_disp [[texture(7)]], sampler fft_d_smp [[sampler(7)]],
-                       texture2d_array<float> fft_grad [[texture(8)]], sampler fft_g_smp [[sampler(8)]],
-                       texture2d<float> simulated [[texture(9)]], sampler sim_smp [[sampler(9)]]) {
+                       texture2d_array<float> fft_disp [[texture(6)]], sampler fft_d_smp [[sampler(6)]],
+                       texture2d_array<float> fft_grad [[texture(7)]], sampler fft_g_smp [[sampler(7)]],
+                       texture2d<float> simulated [[texture(8)]], sampler sim_smp [[sampler(8)]]) {
     float dist = length(in.rel);
     float3 rd = in.rel / max(dist, 1e-4);
     float2 w_xz = in.rel.xz + f.cam.xz;
-    float depth = float(in.meta.x);
-    float exposure = float(in.meta.y);
-    bool cut_slice = float(in.meta.w) > 0.5;
+    // The ocean grid expands to spans of hundreds of metres. Interpolating
+    // a depth from its corners paints triangles across bays and shallows.
+    float2 map_uv = (in.rel.xz + f.cloud.zw) / f.weather.w;
+    float4 coast = lifted.sample(smp, map_uv, level(0.0));
+    float edge = min(min(map_uv.x, map_uv.y), min(1.0 - map_uv.x, 1.0 - map_uv.y));
+    float inside = smoothstep(0.0, 0.01, edge);
+    float depth = mix(120.0, max(in.rel.y + f.cam.y - coast.g, 0.0), inside);
+    float exposure = mix(0.85, coast.b, inside);
+    bool cut_slice = in.slice != 0u;
 
-    // Inside loaded Level-0 chunks, suppress far sea with premul 0 (ZERO discard, ZERO double-blend!).
+    // Suppress the far sea inside the loaded block volume.
     // For surface sea, only suppress when `ch` AND all 4 cardinal neighbors are simulated: this still
     // blocks dry inland pits below sea level while letting 4x MSAA hardware depth (.GREATER at -4 mm)
     // seal the outermost simulated chunk rim with ZERO cracks at every grazing angle!
@@ -1705,21 +1731,21 @@ fragment float4 fs_sea(SeaV in [[stage_in]], constant Frame &f [[buffer(0)]],
         return apply_fog_premul(sl.rgb * sl.a, sl.a, in.rel, in.position.xy, f, lifted, smp, seen);
     }
 
-    float px = max(length(dfdx(w_xz)), length(dfdy(w_xz)));
+    float px = water_footprint(in.rel.xz);
     half3 fft_sv = sample_fft_slope_var(w_xz, px, exposure, max(depth, 0.5), fft_grad, fft_g_smp);
     half4 wa = sample_wave_atlas_flow(w_xz, float2(0.0), px, 11.0, f, wave_atlas, wave_smp);
     float wa_amp = 0.14 + 0.16 * exposure;
-    float px_fade = smoothstep(1.2, 0.06, px);
+    float px_fade = (1.0 - smoothstep(0.06, 1.2, px));
     half2 slope = fft_sv.xy + wa.xy * half(wa_amp * px_fade);
     float var_slope = float(fft_sv.z) + float(wa.z) * wa_amp * wa_amp;
     float3 N = normalize(float3(-float(slope.x), 1.0, -float(slope.y)));
 
     float foam_cov = 0.0;
     if (f.water_phase.w > 0.5) {
-        float swash_zone = smoothstep(2.6, 0.12, depth) * smoothstep(0.02, 0.12, depth) * smoothstep(0.10, 0.42, exposure);
-        float phase_s = dot(w_xz, f.water_win.zw) * 0.45 - f.water_phase.x * 1.45;
+        float swash_zone = (1.0 - smoothstep(0.12, 2.6, depth)) * smoothstep(0.02, 0.12, depth) * smoothstep(0.10, 0.42, exposure);
+        float phase_s = dot(w_xz, f.water_win.zw) * (TAU_F / 24.0) - f.water_phase.x * (TAU_F * 61.0 / 256.0);
         float wave_band = pow(0.5 + 0.5 * sin(phase_s + float(wa.w) * 2.2), 3.0);
-        float shore_line = smoothstep(0.65, 0.05, depth) * smoothstep(0.06, 0.28, exposure);
+        float shore_line = (1.0 - smoothstep(0.05, 0.65, depth)) * smoothstep(0.06, 0.28, exposure);
         foam_cov = saturate(swash_zone * wave_band * 0.85 + shore_line * 0.55);
         float4 fd0 = fft_disp.sample(fft_d_smp, w_xz / FFT_PATCH_L[0], 0u, level(0.0));
         float4 fd1 = fft_disp.sample(fft_d_smp, w_xz / FFT_PATCH_L[1], 1u, level(0.0));
@@ -1764,7 +1790,7 @@ vertex WaterCapV vs_water_cap(uint vid [[vertex_id]], uint iid [[instance_id]],
 
     uint lx = iid & 31u;
     uint lz = iid >> 5u;
-    int2 cell = int2(floor(d.origin.xz + f.cam_world.xy)) + int2(int(lx), int(lz));
+    int2 cell = int2(round(d.origin.xz + f.cam_world.xy)) + int2(int(lx), int(lz));
     uint2 tc = uint2(cell & 1023);
     float cut_y = f.cut.x + f.cam.y;
 
@@ -1886,7 +1912,7 @@ struct PoolIn {
 struct FallsV {
     float4 position [[position]];
     float3 rel;
-    half2  flow;
+    float2 flow;
     half4  kind;     // x: mode (0=sheet/sub, 1=impact, 2=fall), y: churn/foam/unit_q, z: depth/lip_half, w: roof
     float  clip [[clip_distance]];
 };
@@ -1897,7 +1923,7 @@ vertex FallsV vs_falls(PoolIn in [[stage_in]], uint vid [[vertex_id]],
     float4 m = vid == 0u ? in.m0 : vid == 1u ? in.m1 : vid == 2u ? in.m2 : in.m3;
     FallsV o;
     o.rel = p + d.origin.xyz;
-    o.flow = half2(m.xy);
+    o.flow = m.xy;
     float quarters = max(floor(m.w * 0.5), 0.0);
     float mw = m.w < 0.0 ? -m.w : (m.w - 2.0 * quarters);
     float mode = mw > 3.5 ? 2.0 : mw > 1.5 ? 1.0 : 0.0;
@@ -1937,19 +1963,23 @@ fragment float4 fs_falls(FallsV in [[stage_in]], constant Frame &f [[buffer(0)]]
         float broken = smoothstep(0.18, 2.2, age);
         float unit_q = max(mw - 4.0, 0.0);
 
-        // Sample 8:1 vertical aeration streaks (wt.foam.b) + lacy breakup (wt.foam.r).
-        float2 st_uv0 = float2(u * 0.55 + seed_v, left * 0.62);
-        float2 st_uv1 = float2(u * 1.15 - seed_v * 0.7, left * 1.25);
-        float4 f0 = foam_atlas.sample(foam_smp, st_uv0);
-        float4 f1 = foam_atlas.sample(foam_smp, st_uv1);
-        float streaks = f0.b * 0.62 + f1.b * 0.38;
-        float lacy = f0.r * 0.55 + f1.g * 0.45;
-        float body = streaks * 0.68 + lacy * 0.32 + 0.14 * smoothstep(0.004, 0.04, unit_q);
-
-        float edge = 1.0 - smoothstep(0.72, 1.02, abs(float(in.flow.x)) + 0.16 * (lacy - 0.5));
-        float air = smoothstep(-0.08, 0.48, age);
-        float opacity = edge * mix(0.68, smoothstep(0.20 + 0.14 * broken, 0.72, body), air);
-        if (opacity <= 0.005) return float4(0.0);
+        // "left" follows a parcel from the lip. Stretch the foam as it accelerates
+        // and let the edges separate into drifting tufts. All rates loop in 64 s.
+        float2 parcel = float2(u * 0.22 + seed_v, left * (29.0 / 64.0));
+        float4 plume = foam_atlas.sample(foam_smp, parcel);
+        float warp = (plume.a - 0.45) * (0.07 + 0.72 * broken);
+        float4 curls = foam_atlas.sample(foam_smp, float2((u + warp) * 0.47, left * (75.0 / 64.0) + seed_v));
+        float strand = u + warp + (curls.a - 0.45) * 0.26 * broken;
+        float4 detail = foam_atlas.sample(foam_smp, float2(strand * 0.92, left * (126.0 / 64.0)));
+        float discharge = smoothstep(0.0, 0.055, unit_q);
+        float streaks = mix(curls.b, detail.b, 0.38);
+        float billow = mix(plume.a, curls.a, 0.46);
+        float body = mix(streaks, billow, 0.24 + broken * 0.42) + 0.13 * detail.r;
+        float rim = abs(float(in.flow.x)) + (0.08 + 0.55 * broken) * (0.5 - billow);
+        float edge = 1.0 - smoothstep(0.68 - 0.23 * broken, 1.01, rim);
+        float air = smoothstep(-0.08, 0.55, age);
+        float density = smoothstep(0.19, 0.73, body + 0.10 * discharge - 0.11 * rim);
+        float opacity = edge * mix(0.68, density, air) * mix(0.24, 0.92, discharge);
 
         // Glassy Fresnel crest at the lip transitioning into backlit forward-scattered aerated white water!
         float3 geom_n = normalize(cross(dfdx(in.rel), dfdy(in.rel)));
@@ -1958,7 +1988,8 @@ fragment float4 fs_falls(FallsV in [[stage_in]], constant Frame &f [[buffer(0)]]
         float back_scatter = 0.30 + 0.70 * hg_phase(dot(rd, f.sun.xyz), 0.55);
         float3 white = float3(0.78, 0.85, 0.89) * (f.sunlight.xyz * (0.28 + 0.22 * back_scatter) * shade + sky_n * 0.95);
         float3 glassy = mix(float3(0.02, 0.08, 0.09) * (0.2 + 0.8 * daylight(f.sun.xyz)), sky_color(reflect(rd, geom_n), f), fres);
-        float3 col = mix(glassy, white, saturate(air * 0.78 + (body - 0.22) * 0.55));
+        float luminance = 0.66 + 0.55 * billow + 0.17 * detail.g;
+        float3 col = mix(glassy, white * luminance, saturate(air * 0.67 + (body - 0.14) * 0.55));
         return apply_fog_premul(col * opacity, opacity, in.rel, in.position.xy, f, lifted, smp, seen);
     }
 
@@ -1966,11 +1997,12 @@ fragment float4 fs_falls(FallsV in [[stage_in]], constant Frame &f [[buffer(0)]]
     if (mode > 0.5) {
         float ring_strength = saturate(mw - 2.0);
         float2 out_dir = normalize(float2(in.flow) + float2(1e-5, 0.0));
-        float2 uv_ring = w_xz * 0.34 - out_dir * (t_fall * 0.75);
+        float3 ph = flow_phases(w_xz, f);
+        float2 uv_ring = w_xz * 0.34 - out_dir * (ph.x * 0.75);
         float4 ft0 = foam_atlas.sample(foam_smp, uv_ring);
-        float4 ft1 = foam_atlas.sample(foam_smp, w_xz * 0.21 - out_dir * (t_fall * 0.42) + 0.31);
-        float pulse = 0.5 + 0.5 * sin(ring_strength * 12.0 - t_fall * 4.5 + ft1.g * 3.0);
-        float cov = smoothstep(0.18, 0.65, ft0.r * 0.6 + ft1.g * 0.4 + 0.55 * ring_strength + 0.14 * pulse) * ring_strength;
+        float4 ft1 = foam_atlas.sample(foam_smp, w_xz * 0.21 - out_dir * (ph.y * 0.42) + 0.31);
+        float pulse = 0.5 + 0.5 * sin(ring_strength * 12.0 - t_fall * (TAU_F * 46.0 / 64.0) + mix(ft1.g, ft0.r, ph.z) * 3.0);
+        float cov = smoothstep(0.18, 0.65, mix(ft1.g, ft0.r, ph.z) + 0.55 * ring_strength + 0.14 * pulse) * ring_strength;
         float alpha = saturate(cov * 0.92);
         if (alpha <= 0.005) return float4(0.0);
         float3 white = float3(0.86, 0.89, 0.92) * (f.sunlight.xyz * 0.36 * shade + sky_n * 0.92);
@@ -1981,11 +2013,11 @@ fragment float4 fs_falls(FallsV in [[stage_in]], constant Frame &f [[buffer(0)]]
     // (c) Lean-out step sheets & wet underground Extra_Span quads (mode == 0):
     float3 geom_n = normalize(cross(dfdx(in.rel), dfdy(in.rel)));
     float sheet = smoothstep(0.45, 0.85, 1.0 - abs(geom_n.y));
-    float px = max(length(dfdx(w_xz)), length(dfdy(w_xz)));
+    float px = water_footprint(in.rel.xz);
     half4 wa = sample_wave_atlas_flow(w_xz, float2(in.flow), px, 5.0, f, wave_atlas, wave_smp);
     float3 N = normalize(mix(float3(-float(wa.x) * 0.25, 1.0, -float(wa.y) * 0.25), geom_n, sheet * 0.7));
 
-    float streak = foam_atlas.sample(foam_smp, float2((w_xz.x + w_xz.y) * 0.65, (in.rel.y + f.cam.y) * 0.35 + t_fall * 0.85)).b;
+    float streak = foam_atlas.sample(foam_smp, float2((w_xz.x + w_xz.y) * 0.65, (in.rel.y + f.cam.y) * 0.35 + t_fall * (54.0 / 64.0))).b;
     float foam_cov = mix(mw * 0.75, mw * 0.82 * smoothstep(0.32, 0.78, streak), sheet);
     uint wtype = roof > 0.5 ? 2u : 1u;
 
@@ -2026,7 +2058,7 @@ vertex MistV vs_mist(uint vid [[vertex_id]], uint iid [[instance_id]],
     bool is_spray = pt.vel_size.w < 0.0;
     float sz = abs(pt.vel_size.w);
     float life_norm = saturate(pt.pos_life.w / (is_spray ? 1.1 : 2.6));
-    float fade = sin(life_norm * M_PI_F);
+    float fade = sin(life_norm * M_PI_F) * smoothstep(0.6, 3.4, length(d.origin.xyz + pt.pos_life.xyz));
     // Mist puffs expand softly as they rise.
     float radius = is_spray ? sz : (sz * (0.65 + 0.85 * (1.0 - life_norm)));
 
@@ -2062,9 +2094,9 @@ fragment float4 fs_mist(MistV in [[stage_in]], constant Frame &f [[buffer(0)]],
     if (is_spray) {
         alpha = saturate(radial * radial * fade * 0.72);
     } else {
-        float2 m_uv = float2(in.uv) * 0.85 + float2(seed_v, seed_v * 1.7 + f.water_phase.z * 0.08);
+        float2 m_uv = float2(in.uv) * 0.85 + float2(seed_v, seed_v * 1.7 + f.water_phase.z * (5.0 / 64.0));
         float noise_m = foam_atlas.sample(foam_smp, m_uv).a;
-        alpha = saturate(radial * radial * noise_m * fade * 0.25);
+        alpha = saturate(radial * radial * noise_m * fade * 0.10);
     }
     if (alpha <= 0.004) return float4(0.0);
 
@@ -2122,7 +2154,8 @@ static float tma_spectrum(float2 kvec, constant FftU &u) {
 
     float ratio = omega_p / max(omega, 1e-3);
     float sigma = omega <= omega_p ? 0.07 : 0.09;
-    float r_exp = exp(-0.5 * pow((omega - omega_p) / max(sigma * omega_p, 1e-3), 2.0));
+    float delta = (omega - omega_p) / max(sigma * omega_p, 1e-3);
+    float r_exp = exp(-0.5 * delta * delta);
     float jonswap = (alpha * g * g / pow(max(omega, 0.05), 5.0)) * exp(-1.25 * pow(ratio, 4.0)) * pow(3.3, r_exp);
 
     // Kitaigorodskii shallow-water TMA attenuation factor.
@@ -2382,29 +2415,33 @@ kernel void cs_ripple_step(
     // Semi-Lagrangian backtrace along SWE flow velocity + camera window shift.
     float2 back_tex = float2(gid) + 0.5 + u.origin_shift.zw - vel * (dt * 4.0);
     float2 uv = back_tex / 512.0;
-    float2 prev_state = (uv.x > 0.002 && uv.x < 0.998 && uv.y > 0.002 && uv.y < 0.998)
-        ? ripple_prev.sample(rip_smp, uv, level(0.0)).xy : float2(0.0);
-    float h_now = prev_state.x;
-    float h_prev = prev_state.y;
+    // Newly exposed texels have no wave history, but still receive this tick's splashes.
+    float h_now = 0.0, h_next = 0.0;
+    if (uv.x > 0.002 && uv.x < 0.998 && uv.y > 0.002 && uv.y < 0.998) {
+        float2 prev_state = ripple_prev.sample(rip_smp, uv, level(0.0)).xy;
+        h_now = prev_state.x;
+        float h_prev = prev_state.y;
 
-    // 5-point Laplacian with Neumann reflection against solid/dry boundaries.
-    float inv512 = 1.0 / 512.0;
-    float hL = ripple_prev.sample(rip_smp, uv + float2(-inv512, 0.0), level(0.0)).x;
-    float hR = ripple_prev.sample(rip_smp, uv + float2( inv512, 0.0), level(0.0)).x;
-    float hD = ripple_prev.sample(rip_smp, uv + float2(0.0, -inv512), level(0.0)).x;
-    float hU = ripple_prev.sample(rip_smp, uv + float2(0.0,  inv512), level(0.0)).x;
+        // 5-point Laplacian with Neumann reflection against solid/dry boundaries.
+        float inv512 = 1.0 / 512.0;
+        float hL = ripple_prev.sample(rip_smp, uv + float2(-inv512, 0.0), level(0.0)).x;
+        float hR = ripple_prev.sample(rip_smp, uv + float2( inv512, 0.0), level(0.0)).x;
+        float hD = ripple_prev.sample(rip_smp, uv + float2(0.0, -inv512), level(0.0)).x;
+        float hU = ripple_prev.sample(rip_smp, uv + float2(0.0,  inv512), level(0.0)).x;
 
-    // Neumann reflection when neighbor world cell is dry/solid.
-    if (water_dyn.read(uint2((cell + int2(-1, 0)) & 1023)).x <= 0.015) hL = h_now;
-    if (water_dyn.read(uint2((cell + int2( 1, 0)) & 1023)).x <= 0.015) hR = h_now;
-    if (water_dyn.read(uint2((cell + int2( 0,-1)) & 1023)).x <= 0.015) hD = h_now;
-    if (water_dyn.read(uint2((cell + int2( 0, 1)) & 1023)).x <= 0.015) hU = h_now;
+        // Only the boundary texel of each 4x4 group touches the next metre cell.
+        if ((gid.x & 3u) == 0u && water_dyn.read(uint2((cell + int2(-1, 0)) & 1023)).x <= 0.015) hL = h_now;
+        if ((gid.x & 3u) == 3u && water_dyn.read(uint2((cell + int2( 1, 0)) & 1023)).x <= 0.015) hR = h_now;
+        if ((gid.y & 3u) == 0u && water_dyn.read(uint2((cell + int2( 0,-1)) & 1023)).x <= 0.015) hD = h_now;
+        if ((gid.y & 3u) == 3u && water_dyn.read(uint2((cell + int2( 0, 1)) & 1023)).x <= 0.015) hU = h_now;
 
-    float lap = hL + hR + hD + hU - 4.0 * h_now;
+        float lap = hL + hR + hD + hU - 4.0 * h_now;
+        h_next = 2.0 * h_now - h_prev + 0.19 * lap;
+    }
     float edge_d = min(min(float(gid.x), float(511u - gid.x)), min(float(gid.y), float(511u - gid.y)));
     float sponge = smoothstep(0.0, 24.0, edge_d);
     float damp = mix(0.84, 0.984, sponge);
-    float h_next = (2.0 * h_now - h_prev + 0.19 * lap) * damp;
+    h_next *= damp;
 
     // Stamp wakes, splashes, waterfall impacts, and swash pulses.
     uint n_imp = min(uint(u.params.w + 0.5), 256u);
@@ -2429,8 +2466,8 @@ kernel void cs_ripple_step(
 
     // Procedural GPU raindrops when overcast/raining (on open-sky water only).
     if (u.params.y > 0.01 && (flg & 8u) == 0u) {
-        float t_bucket = floor(u.params.z * 18.0);
-        float rn = hash21(float2(gid >> 1u) + float2(t_bucket * 3.17, t_bucket * 7.31));
+        float t_bucket = round(u.params.z * 60.0);
+        float rn = hash21(floor(world_xz * 2.0) + float2(t_bucket * 3.17, t_bucket * 7.31));
         if (rn > 1.0 - 0.0028 * u.params.y) {
             h_next -= 0.045 * u.params.y;
         }
@@ -2510,7 +2547,7 @@ kernel void cs_spray_particles(
     GpuParticle pt = particles[id];
     float dt = clamp(u.origin_dt.w, 0.0, 0.05);
 
-    if (pt.pos_life.w <= 0.0) {
+    if (id >= u.counts.w || pt.pos_life.w <= 0.0) {
         if (u.counts.y == 0u) {
             pt.pos_life.w = 0.0;
             particles[id] = pt;
@@ -2521,8 +2558,9 @@ kernel void cs_spray_particles(
         float q_s = em.dir_speed.w;
         float h = max(em.land_h.w, 2.5);
         float h_scale = smoothstep(2.5, 22.0, h);
-        // Scale active particle density smoothly with live coupled SWE discharge & drop height!
-        float r0 = hash21(float2(float(id & 1023u), float((id >> 10u) + u.counts.z * 7u)));
+        // A stable subset lives at each discharge. Rerolling this each tick
+        // eventually filled the entire pool even for a trickle.
+        float r0 = hash21(float2(float(id & 1023u), float(id >> 10u) + 17.3));
         if (q_s < 0.03 || r0 > saturate(q_s * mix(0.28, 0.85, h_scale))) {
             pt.pos_life.w = 0.0;
             particles[id] = pt;
@@ -2536,7 +2574,8 @@ kernel void cs_spray_particles(
         float2 side = float2(-dir.y, dir.x);
         float half_w = max(em.lip_half.w, 0.5);
 
-        if ((id % 3u) == 0u) {
+        // Distribute droplets within each emitter, including multiples of three.
+        if (((id / u.counts.y) % 3u) == 0u) {
             // Fine spray droplet shed along the falling sheet edge (ballistic gravity).
             float fall_t = sqrt(2.0 * h / 9.81);
             float t_along = fall_t * r1;
@@ -2544,7 +2583,7 @@ kernel void cs_spray_particles(
             float2 xz = em.lip_half.xz + dir * (em.dir_speed.z * t_along + 0.35 * r4) + side * side_s;
             float y = em.lip_half.y - 4.905 * t_along * t_along;
             pt.pos_life = float4(xz.x, y, xz.y, 0.45 + 0.65 * r4);
-            pt.vel_size = float4(dir.x * em.dir_speed.z + (r3 - 0.5) * 1.4, -4.9 * t_along * 0.35 + 0.8 * r2, dir.y * em.dir_speed.z + (r4 - 0.5) * 1.4, -(0.05 + 0.07 * r2));
+            pt.vel_size = float4(dir.x * em.dir_speed.z + (r3 - 0.5) * 1.4, -9.81 * t_along + 0.8 * r2, dir.y * em.dir_speed.z + (r4 - 0.5) * 1.4, -(0.05 + 0.07 * r2));
         } else {
             // Rising billowy plunge-pool mist puff + thrown impact spray (scaled smoothly with drop height h).
             float ang = TAU_F * r1;
@@ -2556,7 +2595,17 @@ kernel void cs_spray_particles(
             float2 h_v = rad_d * (0.5 + 1.2 * r3) + dir * 0.65 + u.wind_time.xy * 0.35;
             float life = mix(0.8, 1.5, h_scale) + mix(0.7, 2.0, h_scale) * r4;
             float sz = (0.40 + 0.65 * r3) * mix(0.42, 2.0, h_scale);
-            pt.pos_life = float4(xz.x, y, xz.y, life);
+            // Stagger initial ages to avoid a single puff when a fall enters view.
+            float age = id >= u.counts.w ? life * hash21(float2(float(id), 7.1)) : 0.0;
+            float2 wind = u.wind_time.xy * 0.45;
+            float2 drift = h_v - wind;
+            float drag = exp(-0.85 * age);
+            float rise = exp(-0.65 * age);
+            xz += wind * age + drift * ((1.0 - drag) / 0.85);
+            y += 0.55 * age + (up_v - 0.55) * ((1.0 - rise) / 0.65);
+            h_v = wind + drift * drag;
+            up_v = mix(0.55, up_v, rise);
+            pt.pos_life = float4(xz.x, y, xz.y, life - age);
             pt.vel_size = float4(h_v.x, up_v, h_v.y, sz);
         }
     } else if (dt > 0.0) {

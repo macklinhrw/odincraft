@@ -1029,10 +1029,12 @@ def translate_entry(
                     else:
                         slot = location
                     needs_flat = is_varying and ("[[flat]]" in tags or glsl_t in INT_GLSL_TYPES)
-                    flat = "flat " if needs_flat else ""
+                    qualifier = "flat " if needs_flat else ""
+                    if is_varying and "[[centroid_perspective]]" in tags:
+                        qualifier = "centroid "
                     direction = "in" if incoming else "out"
                     var = f"{direction}_{glsl_field}"
-                    code.append(f"layout(location={slot}) {flat}{direction} {glsl_t} {var};")
+                    code.append(f"layout(location={slot}) {qualifier}{direction} {glsl_t} {var};")
                     values.append(var)
                     if not incoming:
                         outputs.append(f"{var} = v.{glsl_field};")
