@@ -216,6 +216,9 @@ world_make :: proc() {
 
 @(test)
 forming_is_deterministic :: proc(t: ^testing.T) {
+	// Keep shared() helper-pool allocations (helping.shares) on the process heap so live
+	// worker threads never reference a freed per-test Rollback_Stack allocator.
+	context.allocator = runtime.heap_allocator()
 	world_make()
 	// The start island, formed on this thread.
 	gen_init(home)
@@ -281,8 +284,8 @@ continent_macro_hash :: proc() -> u64 {
 
 @(test)
 continent_macro_is_deterministic :: proc(t: ^testing.T) {
-	ensure_world_ready()
 	context.allocator = runtime.heap_allocator()
+	ensure_world_ready()
 	cache := continent_path()
 	_ = os.remove(cache)
 	continent_world.ready = false
@@ -439,6 +442,9 @@ form_cluster :: proc(tx0, tz0: i32, parallel: bool) -> (tiles: ^[4]Formed, bands
 
 @(test)
 continent_tile_seams_and_determinism :: proc(t: ^testing.T) {
+	// Keep shared() helper-pool allocations (helping.shares) on the process heap so live
+	// worker threads outlive this test safely.
+	context.allocator = runtime.heap_allocator()
 	prev := bind(here)
 	defer bind(prev)
 	ensure_world_ready()
@@ -763,4 +769,21 @@ continent_tile_seams_and_determinism :: proc(t: ^testing.T) {
 	testing.expect(t, max_rain_diff < 120)
 	testing.expect(t, soil_p95 < 0.40 && soil_max < 1.0)
 	testing.expect(t, tree_rel < 0.15)
+
+	// 6. Verify cropped array strides (including land.valley) and pure-ocean tile safety.
+	for i in 0..<4 {
+		bound(&tiles_a[i])
+		n2 := land.n*land.n
+		testing.expect_value(t, len(land.valley), n2)
+		testing.expect_value(t, len(land.slope), n2)
+	}
+	ocean_f := new(Formed)
+	defer { tile_free(ocean_f); free(ocean_f) }
+	quiet = true
+	tile_form(-120, -120, {}, ocean_f, nil)
+	quiet = false
+	bound(ocean_f)
+	testing.expect_value(t, len(land.slope), land.n*land.n)
+	testing.expect_value(t, len(land.valley), land.n*land.n)
+	testing.expect_value(t, len(land.rain), (land.n >> 2)*(land.n >> 2))
 }

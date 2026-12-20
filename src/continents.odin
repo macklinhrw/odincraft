@@ -774,6 +774,7 @@ tile_crop :: proc(old: ^Grid) -> ^Grid {
 	swap_crop(&land.above, old_n, new_n, off)
 	swap_crop(&land.table, old_n, new_n, off)
 	swap_crop(&land.soil, old_n, new_n, off)
+	swap_crop(&land.valley, old_n, new_n, off)
 	swap_crop(&land.slid, old_n, new_n, off)
 	swap_crop(&land.lake, old_n, new_n, off)
 	swap_crop(&land.swell, old_n, new_n, off)
@@ -803,13 +804,15 @@ tile_crop :: proc(old: ^Grid) -> ^Grid {
 		}
 	}
 	// Refresh slope over the kept grid (incorporating any wide river belt carving).
-	for y in 0..<new_n do for x in 0..<new_n {
-		c := y*new_n + x
-		x0, x1 := max(x - 1, 0), min(x + 1, new_n - 1)
-		y0, y1 := max(y - 1, 0), min(y + 1, new_n - 1)
-		dx := (ng.z[y*new_n + x1] - ng.z[y*new_n + x0])/(f32(max(x1 - x0, 1))*ng.d)
-		dz := (ng.z[y1*new_n + x] - ng.z[y0*new_n + x])/(f32(max(y1 - y0, 1))*ng.d)
-		land.slope[c] = math.hypot(dx, dz)
+	if len(land.slope) == new_n*new_n {
+		for y in 0..<new_n do for x in 0..<new_n {
+			c := y*new_n + x
+			x0, x1 := max(x - 1, 0), min(x + 1, new_n - 1)
+			y0, y1 := max(y - 1, 0), min(y + 1, new_n - 1)
+			dx := (ng.z[y*new_n + x1] - ng.z[y*new_n + x0])/(f32(max(x1 - x0, 1))*ng.d)
+			dz := (ng.z[y1*new_n + x] - ng.z[y0*new_n + x])/(f32(max(y1 - y0, 1))*ng.d)
+			land.slope[c] = math.hypot(dx, dz)
+		}
 	}
 
 	grid_free(old)
@@ -985,8 +988,29 @@ tile_form :: proc(tx, tz: i32, bands: [8]^Tile_Band, out: ^Formed, out_band: ^Ti
 		places_make()
 		creatures_make()
 	} else {
-		// Pure-ocean tile fallback: initialize empty slices safely for queries.
+		// Pure-ocean tile fallback: initialize all queried Land/Rivers slices safely.
 		n := g.n
+		land.slope, land.wet, land.live = make([]f32, n*n), make([]f32, n*n), make([]f32, n*n)
+		for y in 0..<n do for x in 0..<n {
+			c := y*n + x
+			x0, x1 := max(x - 1, 0), min(x + 1, n - 1)
+			y0, y1 := max(y - 1, 0), min(y + 1, n - 1)
+			dx := (g.z[y*n + x1] - g.z[y*n + x0])/(f32(max(x1 - x0, 1))*g.d)
+			dz := (g.z[y1*n + x] - g.z[y0*n + x])/(f32(max(y1 - y0, 1))*g.d)
+			land.slope[c] = math.hypot(dx, dz)
+		}
+		land.belt, land.belt_rise = make([]f32, n*n), make([]f32, n*n)
+		slice.fill(land.belt, f32(NO_WATER))
+		land.facing, land.hump, land.inland = make([]f32, n*n), make([]f32, n*n), make([]f32, n*n)
+		land.sun, land.exposed = make([]f32, n*n), make([]f32, n*n)
+		land.above, land.table, land.soil, land.valley = make([]f32, n*n), make([]f32, n*n), make([]f32, n*n), make([]f32, n*n)
+		land.swell, land.surf, land.supply, land.lifted = make([]f32, n*n), make([]f32, n*n), make([]f32, n*n), make([]f32, n*n)
+		land.pebble, land.mouth = make([]Mat, n*n), make([]u16, n*n)
+		land.hydro, land.flow = make([]Hydrology, n*n), make([]f32, n*n)
+		rn := n >> 2
+		land.rain = make([]f32, rn*rn)
+		slice.fill(land.rain, region.climate.rain)
+		land.rained = region.climate.rain
 		land.community = make([]u8, n*n)
 		slice.fill(land.community, 255)
 		land.age = make([]f32, n*n)
