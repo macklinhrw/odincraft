@@ -74,14 +74,14 @@ known_read :: proc() {
 	k := &known
 	k^ = {seed = world_seed, centre = r.window, east = r.east, north = r.north, samples = make([]Known_Sample, KNOWN_N*KNOWN_N), past = regional_past()}
 	// Materialize 1e9 into unstamped regional Front/Slab cells once before sampling.
-	fvis, svis := r.exp_gen[.Front]*2, r.exp_gen[.Slab]*2
+	fvis_sh, svis_sh := u32(r.exp_gen[.Front]*4) << SPREAD_SHIFT, u32(r.exp_gen[.Slab]*4) << SPREAD_SHIFT
 	for c in 0..<r.n_cells {
-		if r.exp_stamp[.Front][c] < fvis do r.df[.Front][c].dist = 1e9
-		if r.exp_stamp[.Slab][c] < svis do r.df[.Slab][c].dist = 1e9
+		if r.df[.Front][c].tag < fvis_sh do r.df[.Front][c].dist = 1e9
+		if r.df[.Slab][c].tag < svis_sh do r.df[.Slab][c].dist = 1e9
 	}
 	globe = r
 	defer globe = &planet
-	crew_run(KNOWN_N*KNOWN_N, proc(id, lo, hi: int) {
+	crew_run_dyn(KNOWN_N*KNOWN_N, proc(id, lo, hi: int) {
 		r := &regional
 		fdf := r.df[.Front]
 		sdf := r.df[.Slab]
@@ -112,8 +112,12 @@ known_read :: proc() {
 			}
 			return sum/total if total > 0 else 1e4
 		}
+		row := lo/KNOWN_N
+		col := lo - row*KNOWN_N
 		for i in lo..<hi {
-			e, s := (f32(i%KNOWN_N) + 0.5)*KNOWN_STEP - WINDOW/2, (f32(i/KNOWN_N) + 0.5)*KNOWN_STEP - WINDOW/2
+			e, s := (f32(col) + 0.5)*KNOWN_STEP - WINDOW/2, (f32(row) + 0.5)*KNOWN_STEP - WINDOW/2
+			col += 1
+			if col == KNOWN_N { col = 0; row += 1 }
 			p := window_point(e, s)
 			cells, share := square(e, s)
 			o := &known.samples[i]
@@ -121,7 +125,7 @@ known_read :: proc() {
 			{
 				sum, total: f32
 				for c, j in cells do if sv := fdf[c]; sv.dist < 1e8 {
-					sum += share[j]*setbacks[sv.from]
+					sum += share[j]*setbacks[sv.tag & SPREAD_FROM_MASK]
 					total += share[j]
 				}
 				o.setback = sum/total if total > 0 else 1e4
@@ -165,7 +169,9 @@ known_read :: proc() {
 // its middle, and their shares.
 square :: #force_inline proc(e, s: f32) -> (cells: [4]i32, share: [4]f32) {
 	u, v := (e + REGION_SIDE/2)/REGION_KM - 0.5, (s + REGION_SIDE/2)/REGION_KM - 0.5
-	i, j := clamp(int(math.floor(u)), 0, REGION_N - 2), clamp(int(math.floor(v)), 0, REGION_N - 2)
+	iu, _ := fast_floor(u)
+	iv, _ := fast_floor(v)
+	i, j := clamp(int(iu), 0, REGION_N - 2), clamp(int(iv), 0, REGION_N - 2)
 	fx, fy := clamp(u - f32(i), 0, 1), clamp(v - f32(j), 0, 1)
 	c := i32(j*REGION_N + i)
 	return {c, c + 1, c + REGION_N, c + REGION_N + 1}, {(1 - fx)*(1 - fy), fx*(1 - fy), (1 - fx)*fy, fx*fy}
@@ -470,14 +476,14 @@ known_make :: proc() {
 // Let the histories' grids go once the known world is read from them.
 globe_free :: proc() {
 	for g in ([2]^Globe{&planet, &regional}) {
-		delete(g.centre); delete(g.cx); delete(g.cy); delete(g.cz); delete(g.area); delete(g.nbr); delete(g.block); delete(g.near); delete(g.masks); delete(g.block_reach); delete(g.window_cells)
+		delete(g.centre); delete(g.cx); delete(g.cy); delete(g.cz); delete(g.cell_xyza); delete(g.area); delete(g.nbr); delete(g.block); delete(g.near); delete(g.block_cx); delete(g.block_cy); delete(g.block_cz); delete(g.masks); delete(g.block_reach); delete(g.window_cells)
 		delete(g.plate); delete(g.cont); delete(g.thick); delete(g.born); delete(g.q)
 		delete(g.q_id); delete(g.next_q_id); delete(g.q_table); delete(g.q_owner)
 		delete(g.next_plate); delete(g.next_cont); delete(g.next_thick); delete(g.next_born); delete(g.next_q)
 		delete(g.lift); delete(g.next_lift); delete(g.went); delete(g.next_went)
 		delete(g.crust); delete(g.next); delete(g.h); delete(g.sank); delete(g.src); delete(g.before); delete(g.setback)
-		delete(g.bound); delete(g.collide); delete(g.fresh); delete(g.worn); delete(g.flow); delete(g.incoming); delete(g.rose); delete(g.active_stamp)
-		for f in Globe_Field { delete(g.df[f]); delete(g.exp_stamp[f]) }
+		delete(g.bound); delete(g.collide); delete(g.fresh); delete(g.worn); delete(g.flow); delete(g.incoming); delete(g.rose); delete(g.active_stamp); delete(g.slab_blk); delete(g.spot_blk); delete(g.sea_bits)
+		for f in Globe_Field do delete(g.df[f])
 		delete(g.volcanoes); delete(g.hotspots); delete(g.events)
 		g^ = {}
 	}

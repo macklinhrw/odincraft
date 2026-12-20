@@ -36,6 +36,32 @@ SOILS := [?]Soil{
 	{"brown forest soil", "fallen leaves rot into loam over the weathered rock", .Loam, .Dirt, .Dirt, 0, {}, {0.42, 0.34, 0.26}},
 }
 
+Soil_Hints :: struct {
+	any_peat:         bool,
+	any_salt:         bool,
+	any_alluv:        bool,
+	maybe_above25:    bool,
+	maybe_shore_sand: bool,
+	maybe_red_soil:   bool,
+}
+
+soil_row_hints :: #force_inline proc(p: ^Point, sh: Soil_Hints) -> int {
+	if p.former > 0.25 do return 0
+	if sh.any_peat || sh.any_salt || sh.any_alluv {
+		h := land.hydro[point_cell(p)]
+		if sh.any_peat && h.peat > 0.4 do return 1
+		if sh.any_salt && h.salt > 0.12 && point_slope(p) <= 0.05 do return 2
+		if sh.any_alluv && h.deposit > 0.035 && h.flood > 0 do return 3
+	}
+	slope := point_slope(p)
+	if sh.maybe_above25 && slope <= 0.15 && grid_le(land.above, p, 2.5) do return 4
+	if sh.maybe_shore_sand && grid_le(land.inland, p, 120) && grid_le(land.above, p, 10) do return 5
+	if slope > 0.65 do return 6
+	if region.story.drape do return 7
+	if sh.maybe_red_soil && grid_gt(land.hump, p, 3) && grid_le(land.wet, p, 0.3) && point_warmth(p) > 180 do return 8
+	return 9
+}
+
 soil_row :: proc(p: ^Point) -> int {
 	if p.former > 0.25 do return 0
 	h := land.hydro[point_cell(p)]
@@ -213,7 +239,7 @@ island_mix :: proc(shares: Shares, missing: bit_set[Tree_Kind]) -> Mix {
 	return mix_of(left)
 }
 
-wood_at :: proc(k: Community_Kind, c: int) -> Mix {
+wood_at :: #force_inline proc(k: Community_Kind, c: int) -> Mix {
 	if f := land.flora[c]; f != 0 do return land.mix[f]
 	return local_mix[k]
 }
@@ -374,7 +400,7 @@ plants_init :: proc() {
 					rain_val = rain_v,
 					cached   = {.Cell, .Rain},
 				}
-				k, _, _ := race_cached(&p, &race_nc)
+				k := race_first(&p, &race_nc)
 				land.community[c] = u8(k)
 				land.flora[c] = flora_at(&p, k, hash01(i32(x), i32(y), seed + 602))
 				land.age[c] = stand_draw_fast(&w.st, px, pz, c, &stand_nc)

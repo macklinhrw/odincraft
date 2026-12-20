@@ -142,17 +142,20 @@ places_make :: proc() {
 	// ground it touches that is already taken, whose highest cell is its summit; where two such
 	// grounds meet, the cell is the pass between them, and the lower summit's prominence is its
 	// height over that pass.
-	cells := slice.clone(g.order[:], context.temp_allocator)
-	slice.sort_by(cells, proc(a, b: i32) -> bool { return land.grid.z[a] > land.grid.z[b] })
+	Cell_Z :: struct { z: f32, c: i32 }
+	cells := make([]Cell_Z, len(g.order), context.temp_allocator)
+	#no_bounds_check for ci, i in g.order do cells[i] = {g.z[ci], ci}
+	slice.sort_by(cells, proc(a, b: Cell_Z) -> bool { return a.z > b.z })
 	up, col := make([]i32, n*n, context.temp_allocator), make([]i32, n*n, context.temp_allocator)
 	slice.fill(up, -1)
-	find :: proc(up: []i32, c: i32) -> i32 {
+	find :: #force_inline proc(up: []i32, c: i32) -> i32 #no_bounds_check {
 		r := c
 		for up[r] != r do r = up[r]
 		for k := c; k != r; k, up[k] = up[k], r {}
 		return r
 	}
-	for c in cells {
+	#no_bounds_check for cz in cells {
+		c := cz.c
 		up[c], col[c] = c, -1
 		for o in OFFSETS do if k := c + i32(o.y*n + o.x); up[k] >= 0 {
 			a, b := find(up, c), find(up, k)
@@ -161,13 +164,15 @@ places_make :: proc() {
 			up[b], col[b] = a, c
 		}
 	}
-	for c in cells {
+	for cz in cells {
+		c := cz.c
 		prominence := g.z[c] - g.z[col[c]] if col[c] >= 0 else g.z[c]
 		if prominence < 30 do continue
+		mc := middle_of(g, int(c))
 		ring: f32
-		for a in 0..<24 do ring += max(land_at(land.z[0], n, middle_of(g, int(c)).x + 800*math.cos(f64(a)*math.PI/12), middle_of(g, int(c)).y + 800*math.sin(f64(a)*math.PI/12)), 0)/24
+		for a in 0..<24 do ring += max(land_at(land.z[0], n, mc.x + 800*math.cos(f64(a)*math.PI/12), mc.y + 800*math.sin(f64(a)*math.PI/12)), 0)/24
 		relief := max(g.z[c] - ring, 0)   // it stands out by the lesser of this and its prominence
-		add(.Summit, middle_of(g, int(c)), g.z[c] + 2, min(prominence, relief), relief, -1, rock_at(int(c), g.z[c] - 2),
+		add(.Summit, mc, g.z[c] + 2, min(prominence, relief), relief, -1, rock_at(int(c), g.z[c] - 2),
 			fmt.aprintf("a summit %.0f m high, %.0f m over the ground 800 m round it, %.0f m over the pass to any higher ground", g.z[c], relief, prominence))
 		if col[c] >= 0 && prominence >= 40 do add(.Pass, middle_of(g, int(col[c])), g.z[col[c]] + 2, prominence, prominence, -1, rock_at(int(col[c]), g.z[col[c]] - 2),
 			fmt.aprintf("a pass at %.0f m, %.0f m under the summit on its lower side", g.z[col[c]], prominence))
@@ -176,37 +181,31 @@ places_make :: proc() {
 	// Faces: from each cell the drop down the drainage while the ground stays steeper than 45°, as
 	// land_stats finds the tallest, and the tallest of them 400 m apart.
 	drop, foot := make([]f32, n*n, context.temp_allocator), make([]i32, n*n, context.temp_allocator)
-	tops := make([dynamic]i32, context.temp_allocator)
-	for ci in g.order {
+	tops := make([dynamic]Cell_Z, context.temp_allocator)
+	#no_bounds_check for ci in g.order {
 		c, r := int(ci), g.next[ci]
 		foot[c] = ci
 		if r >= 0 && (g.z[c] - g.z[r])/span(g, c, int(r)) >= 1 do drop[c], foot[c] = drop[r] + g.z[c] - g.z[r], foot[r]
-		if drop[c] >= 25 do append(&tops, ci)
+		if drop[c] >= 25 do append(&tops, Cell_Z{drop[c], ci})
 	}
+	slice.sort_by(tops[:], proc(a, b: Cell_Z) -> bool { return a.z > b.z || (a.z == b.z && a.c < b.c) })
 	faces := make([dynamic]int, context.temp_allocator)
 	face_pos := make([dynamic][2]f64, context.temp_allocator)
 	d64_f, half_f := f64(g.d), region.size/2
-	#no_bounds_check for len(faces) < 16 {
-		best := -1
-		best_drop := f32(-1)
-		next: for t in tops {
-			c := int(t)
-			dc := drop[c]
-			if dc <= best_drop do continue
-			cx, cy := fast_divmod(c, dm)
-			px, pz := (f64(cx) + 0.5)*d64_f - half_f, (f64(cy) + 0.5)*d64_f - half_f
-			for fp in face_pos {
-				dx, dz := fp.x - px, fp.y - pz
-				if dx*dx + dz*dz < 400*400 do continue next
-			}
-			best, best_drop = c, dc
+	#no_bounds_check next_face: for t in tops {
+		if len(faces) >= 16 do break
+		c := int(t.c)
+		cx, cy := fast_divmod(c, dm)
+		px, pz := (f64(cx) + 0.5)*d64_f - half_f, (f64(cy) + 0.5)*d64_f - half_f
+		for fp in face_pos {
+			dx, dz := fp.x - px, fp.y - pz
+			if dx*dx + dz*dz < 400*400 do continue next_face
 		}
-		if best < 0 do break
-		append(&faces, best)
-		append(&face_pos, middle_of(g, best))
-		mid := (g.z[best] + g.z[foot[best]])/2
-		add(.Face, (middle_of(g, best) + middle_of(g, int(foot[best])))/2, mid, drop[best], drop[best], -1, rock_at(best, mid),
-			fmt.aprintf("a face %.0f m tall, from %.0f m down to %.0f m", drop[best], g.z[best], g.z[foot[best]]))
+		append(&faces, c)
+		append(&face_pos, [2]f64{px, pz})
+		mid := (g.z[c] + g.z[foot[c]])/2
+		add(.Face, ([2]f64{px, pz} + middle_of(g, int(foot[c])))/2, mid, drop[c], drop[c], -1, rock_at(c, mid),
+			fmt.aprintf("a face %.0f m tall, from %.0f m down to %.0f m", drop[c], g.z[c], g.z[foot[c]]))
 	}
 
 	// What the events and the water left, each a feature already.
@@ -275,42 +274,56 @@ places_make :: proc() {
 	}
 	slice.sort_by(candidates[:], proc(a, b: Candidate) -> bool { return a.score > b.score })
 	builtin.resize(candidates, min(len(candidates), 48))
-	Vis_Ctx :: struct {
-		cands:  []Candidate,
-		sin_t:  [24]f64,
-		cos_t:  [24]f64,
+	// Precompute per-cell canopy/lake screening height once for O(1) visibility ray steps.
+	screen_h := make([]f32, n*n, context.temp_allocator)
+	#no_bounds_check for c in 0..<n*n {
+		if lk := land.lake[c]; lk > 0 {
+			screen_h[c] = region.features[lk - 1].level
+		} else {
+			cm := land.community[c]
+			canopy := 15*COMMUNITIES[Community_Kind(cm)].density if cm != 255 && land.slope[c] < SOIL_HOLDS else f32(0)
+			screen_h[c] = max(land.z[0][c], 0) + canopy
+		}
 	}
-	vctx := Vis_Ctx{cands = candidates[:]}
+	Vis_Ctx :: struct {
+		cands:    []Candidate,
+		screen_h: []f32,
+		n:        int,
+		sin_t:    [24]f64,
+		cos_t:    [24]f64,
+	}
+	vctx := Vis_Ctx{cands = candidates[:], screen_h = screen_h, n = n}
 	for a in 0..<24 {
 		bearing := f64(a)*math.PI/12
 		vctx.sin_t[a] = math.sin(bearing)
 		vctx.cos_t[a] = math.cos(bearing)
 	}
 	shared(len(candidates), 1, &vctx, proc(vc: ^Vis_Ctx, lo, hi: int) {
-		screen :: #force_inline proc(x, z: f64) -> f32 #no_bounds_check {
-			c := land_cell(x, z)
-			if land.lake[c] > 0 do return region.features[land.lake[c] - 1].level
-			return max(land.z[0][c], 0) + (15*COMMUNITIES[Community_Kind(land.community[c])].density if land.community[c] != 255 && land.slope[c] < SOIL_HOLDS else 0)
-		}
-		sight :: proc(e, t: [3]f64, own: f64, skyline: bool) -> (clear: f64) #no_bounds_check {   // the least the line clears by, under 3 m if it does not
+		n := vc.n
+		sh := raw_data(vc.screen_h)
+		half := region.size*0.5
+		scale := f64(n)/region.size
+		sight :: #force_inline proc(sh: [^]f32, n: int, half, scale: f64, e, t: [3]f64, own: f64, skyline: bool) -> (clear: f64) #no_bounds_check {
 			d := t - e
 			long := math.hypot(d.x, d.z)
-			rim := region.size/2 - LAND_CELL
+			rim := half - LAND_CELL
 			clear = 1e9
 			for s := f64(LAND_CELL); ; s += LAND_CELL {
 				if s > long - own && s < long + 32 do continue   // the place itself
 				if s >= long + 32 && !skyline do return
 				q := e + d*s/long
 				if max(abs(q.x), abs(q.z)) > rim do return
-				clear = min(clear, q.y - f64(screen(q.x, q.z)))
+				ix := clamp(int(math.floor((q.x + half)*scale)), 0, n - 1)
+				iz := clamp(int(math.floor((q.z + half)*scale)), 0, n - 1)
+				clear = min(clear, q.y - f64(sh[iz*n + ix]))
 				if clear < 3 do return
 			}
 		}
-		rim64 := region.size/2 - 64
-		for i in lo..<hi {
+		rim64 := half - 64
+		#no_bounds_check for i in lo..<hi {
 			c := &vc.cands[i]
 			row := PLACE_ROWS[c.kind]
-			if c.kind in ON_TOP do c.top = max(c.top, screen(c.at.x, c.at.y) + 2)
+			if c.kind in ON_TOP do c.top = max(c.top, sh[land_cell(c.at.x, c.at.y)] + 2)
 			t := [3]f64{c.at.x, f64(c.top), c.at.y}
 			best := f64(1e9)   // none yet
 			own := f64(max(row.own, c.size/2))
@@ -322,7 +335,7 @@ places_make :: proc() {
 					if max(abs(x), abs(z)) > rim64 do continue
 					ec := land_cell(x, z)
 					e := [3]f64{x, f64(max(land.z[0][ec], 0) + row.eye), z}
-					clear := sight(e, t, own, row.skyline)
+					clear := sight(sh, n, half, scale, e, t, own, row.skyline)
 					if clear < 3 do continue
 					c.seen += 1.0/120
 					if v := min(clear, 100) - abs(d - 1500)/25; clear >= 15 && land.slope[ec] < 0.3 && (v > best || best == 1e9) do c.view, best = e, v

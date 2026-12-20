@@ -1,5 +1,6 @@
 package main
 
+import "base:intrinsics"
 import "core:math"
 
 // Meshing. Every visible face is one Quad, drawn as an instanced four-vertex strip, so a
@@ -56,22 +57,32 @@ quad :: proc(x, y, z, a, b: i32, face: int, m: Mat, corners: [4]u16, slope: [2]u
 // outer faces and the faces within them. Grouping by part first keeps all six facings of a part
 // contiguous (so a leafy crown draws in a single command) while still letting face culling drop
 // back-facing sides before shading.
-by_face :: proc(quads: []Quad, parts: [4][2]u32) -> (ranges: [4][6][2]u32) {
+// Single-pass scatter from temporary `src` into an exact-sized heap slice grouped by part then facing.
+by_face_out :: proc(src: []Quad, parts: [4][2]u32) -> (dst: []Quad, ranges: [4][6][2]u32) #no_bounds_check {
+	if len(src) == 0 do return
 	at := u32(0)
-	for p in 0..<4 do for q in quads[parts[p][0]:][:parts[p][1]] do ranges[p][q.info & 7][1] += 1
+	for p in 0..<4 do for q in src[parts[p][0]:][:parts[p][1]] do ranges[p][q.info & 7][1] += 1
 	for p in 0..<4 do for f in 0..<6 {
 		ranges[p][f][0] = at
 		at += ranges[p][f][1]
 	}
-	meshed := make([]Quad, len(quads), context.temp_allocator)
-	copy(meshed, quads)
+	dst = make([]Quad, len(src))
 	next := ranges
-	for p in 0..<4 do for q in meshed[parts[p][0]:][:parts[p][1]] {
+	for p in 0..<4 do for q in src[parts[p][0]:][:parts[p][1]] {
 		f := q.info & 7
-		quads[next[p][f][0]] = q
+		dst[next[p][f][0]] = q
 		next[p][f][0] += 1
 	}
 	return
+}
+
+// Read-only sentinel layers for branchless y-1 / y+1 lookups in mesh_volume.
+MESH_ALL_SOLID: [P*P]u8
+MESH_ALL_AIR:   [P*P]u8
+
+@(init)
+mesh_tables_init :: proc "contextless" () {
+	for &v in MESH_ALL_SOLID do v = 1
 }
 
 // ---- near: a true block volume ------------------------------------------------------------
@@ -146,7 +157,7 @@ grain :: proc(blocks: []Mat, h, x, y, z: i32, n: [3]i32, m: Mat) -> Mat {
 // 2D greedy merge of 1x1 quads sharing a part (solid, outer leaves, or inner leaves).
 // Uniform-AO faces merge across both U and V; 1-axis-constant-AO faces merge along their constant
 // axis; varying 4-corner AO faces stay 1x1 so diagonal shading stays bit-for-bit identical.
-greedy_merge_volume :: proc(src: []Quad, h: i32, dst: ^[dynamic]Quad) {
+greedy_merge_volume :: proc(src: []Quad, h: i32, grid: []u32, dst: ^[dynamic]Quad, uniform_within := false) #no_bounds_check {
 	if len(src) <= 1 {
 		append(dst, ..src)
 		return
@@ -172,26 +183,39 @@ greedy_merge_volume :: proc(src: []Quad, h: i32, dst: ^[dynamic]Quad) {
 		counts[face_off[f] + slice_of(q, f)] += 1
 	}
 	starts := make([]u32, total_slices + 1, context.temp_allocator)
-	for i in 0..<total_slices do starts[i + 1] = starts[i] + counts[i]
+	acc := u32(0)
+	for i in 0..<total_slices {
+		starts[i] = acc
+		acc += counts[i]
+		counts[i] = starts[i]
+	}
+	starts[total_slices] = acc
 	buckets := make([]Quad, len(src), context.temp_allocator)
-	cursor := make([]u32, total_slices, context.temp_allocator)
-	copy(cursor, starts[:total_slices])
 	for q in src {
 		f := q.info & 7
 		idx := face_off[f] + slice_of(q, f)
-		buckets[cursor[idx]] = q
-		cursor[idx] += 1
+		pos := counts[idx]
+		buckets[pos] = q
+		counts[idx] = pos + 1
 	}
 
-	max_cells := int(CHUNK) * max(int(CHUNK), int(h))
-	grid := make([]u32, max_cells, context.temp_allocator)
 	same_face :: #force_inline proc(a, b: Quad) -> bool {
 		return a.mat == b.mat && a.ao == b.ao && a.info == b.info && a.slope == b.slope && a.growth == b.growth
 	}
+	uv_of :: #force_inline proc(q: Quad, f: u16) -> (u, v: int) {
+		switch f {
+		case 0: return int(q.y), int(q.z)
+		case 1: return int(q.z), int(q.y)
+		case 2: return int(q.z), int(q.x)
+		case 3: return int(q.x), int(q.z)
+		case 4: return int(q.x), int(q.y)
+		case:   return int(q.y), int(q.x)
+		}
+	}
 
 	for f in u16(0)..<6 {
+		if uniform_within && (f & 1) != 0 do continue   // within only emits faces 0, 2, 4
 		u_dim := int(h) if (f == 0 || f == 5) else int(CHUNK)
-		v_dim := int(h) if (f == 1 || f == 4) else int(CHUNK)
 		fo := face_off[f]
 		for s in 0..<int(slice_count[f]) {
 			beg, end := starts[fo + s], starts[fo + s + 1]
@@ -202,67 +226,223 @@ greedy_merge_volume :: proc(src: []Quad, h: i32, dst: ^[dynamic]Quad) {
 				continue
 			}
 			sl := buckets[beg:end]
-			u_lo, v_lo := u_dim, v_dim
-			u_hi, v_hi := 0, 0
-			for q, idx in sl {
-				u, v: int
-				switch f {
-				case 0: u, v = int(q.y), int(q.z)
-				case 1: u, v = int(q.z), int(q.y)
-				case 2: u, v = int(q.z), int(q.x)
-				case 3: u, v = int(q.x), int(q.z)
-				case 4: u, v = int(q.x), int(q.y)
-				case 5: u, v = int(q.y), int(q.x)
+			if n == 2 {
+				q0, q1 := sl[0], sl[1]
+				if (uniform_within && q0.mat == q1.mat) || (!uniform_within && same_face(q0, q1)) {
+					u0, v0 := uv_of(q0, f)
+					u1, v1 := uv_of(q1, f)
+					if v0 == v1 && abs(u0 - u1) == 1 && (uniform_within || (q0.ao & 0x0F0F) == ((q0.ao >> 4) & 0x0F0F)) {
+						q := q0 if u0 < u1 else q1
+						q.a = 2
+						append(dst, q)
+						continue
+					}
+					if u0 == u1 && abs(v0 - v1) == 1 && (uniform_within || (q0.ao & 0x00FF) == (q0.ao >> 8)) {
+						q := q0 if v0 < v1 else q1
+						q.b = 2
+						append(dst, q)
+						continue
+					}
 				}
-				grid[v*u_dim + u] = u32(idx + 1)
-				if u < u_lo do u_lo = u
-				if u > u_hi do u_hi = u
-				if v < v_lo do v_lo = v
-				if v > v_hi do v_hi = v
+				append(dst, q0, q1)
+				continue
 			}
-			for v in v_lo..=v_hi {
-				row := v*u_dim
-				for u := u_lo; u <= u_hi; {
-					id := grid[row + u]
-					if id == 0 { u += 1; continue }
-					q := sl[id - 1]
-					const_u := (q.ao & 0x0F0F) == ((q.ao >> 4) & 0x0F0F)
-					const_v := (q.ao & 0x00FF) == (q.ao >> 8)
-					du := 1
-					if const_u {
-						for u + du <= u_hi {
-							nid := grid[row + u + du]
-							if nid == 0 || !same_face(q, sl[nid - 1]) do break
-							du += 1
-						}
-					}
-					dv := 1
-					if const_v {
-						grow_v: for v + dv <= v_hi {
-							nrow := (v + dv)*u_dim + u
-							for k in 0..<du {
-								nid := grid[nrow + k]
-								if nid == 0 || !same_face(q, sl[nid - 1]) do break grow_v
+
+			// Every face has at least one 32-wide axis: faces 1..4 have u_dim == 32 (per-row u32 bitmask
+			// jumps directly to occupied cells via count_trailing_zeros); faces 0 & 5 have v_dim == 32
+			// (nonempty row bitmask + tight per-row [u_lo..u_hi] skips empty diagonal space).
+			if u_dim == int(CHUNK) {
+				row_mask := make([]u32, int(h) if (f == 1 || f == 4) else int(CHUNK), context.temp_allocator)
+				v_lo, v_hi := len(row_mask), 0
+				for q, idx in sl {
+					u, v := uv_of(q, f)
+					grid[v*int(CHUNK) + u] = u32(idx + 1)
+					row_mask[v] |= u32(1) << uint(u)
+					if v < v_lo do v_lo = v
+					if v > v_hi do v_hi = v
+				}
+				if uniform_within {
+					for v in v_lo..=v_hi {
+						for row_mask[v] != 0 {
+							u := int(intrinsics.count_trailing_zeros(row_mask[v]))
+							row := v*int(CHUNK)
+							q := sl[grid[row + u] - 1]
+							qm := q.mat
+							du := 1
+							for u + du < int(CHUNK) {
+								nid := grid[row + u + du]
+								if nid == 0 || sl[nid - 1].mat != qm do break
+								du += 1
 							}
-							dv += 1
+							dv := 1
+							span_mask := u32(0xFFFFFFFF) if du == 32 else ((u32(1) << uint(du)) - 1) << uint(u)
+							grow_vw1: for v + dv <= v_hi {
+								if row_mask[v + dv] & span_mask != span_mask do break
+								nrow := (v + dv)*int(CHUNK) + u
+								for k in 0..<du {
+									if sl[grid[nrow + k] - 1].mat != qm do break grow_vw1
+								}
+								dv += 1
+							}
+							for j in 0..<dv {
+								row_mask[v + j] &~= span_mask
+								crow := (v + j)*int(CHUNK) + u
+								for k in 0..<du do grid[crow + k] = 0
+							}
+							q.a = i16(du)
+							q.b = u16(dv)
+							append(dst, q)
 						}
 					}
-					for j in 0..<dv {
-						crow := (v + j)*u_dim + u
-						for k in 0..<du do grid[crow + k] = 0
+				} else {
+					for v in v_lo..=v_hi {
+						for row_mask[v] != 0 {
+							u := int(intrinsics.count_trailing_zeros(row_mask[v]))
+							row := v*int(CHUNK)
+							q := sl[grid[row + u] - 1]
+							const_u := (q.ao & 0x0F0F) == ((q.ao >> 4) & 0x0F0F)
+							const_v := (q.ao & 0x00FF) == (q.ao >> 8)
+							du := 1
+							if const_u {
+								for u + du < int(CHUNK) {
+									nid := grid[row + u + du]
+									if nid == 0 || !same_face(q, sl[nid - 1]) do break
+									du += 1
+								}
+							}
+							dv := 1
+							span_mask := u32(0xFFFFFFFF) if du == 32 else ((u32(1) << uint(du)) - 1) << uint(u)
+							if const_v {
+								grow_v1: for v + dv <= v_hi {
+									if row_mask[v + dv] & span_mask != span_mask do break
+									nrow := (v + dv)*int(CHUNK) + u
+									for k in 0..<du {
+										if !same_face(q, sl[grid[nrow + k] - 1]) do break grow_v1
+									}
+									dv += 1
+								}
+							}
+							for j in 0..<dv {
+								row_mask[v + j] &~= span_mask
+								crow := (v + j)*int(CHUNK) + u
+								for k in 0..<du do grid[crow + k] = 0
+							}
+							q.a = i16(du)
+							q.b = u16(dv)
+							append(dst, q)
+						}
 					}
-					q.a = i16(du)
-					q.b = u16(dv)
-					append(dst, q)
-					u += du
+				}
+			} else {
+				// Faces 0 and 5: v_dim == 32, u_dim == h. Track active rows in a u32 bitmask and tight [u_lo..u_hi] per row.
+				row_bits := u32(0)
+				row_ulo: [CHUNK]int = ---
+				row_uhi: [CHUNK]int = ---
+				for q, idx in sl {
+					u, v := uv_of(q, f)
+					grid[v*u_dim + u] = u32(idx + 1)
+					bit := u32(1) << uint(v)
+					if row_bits & bit == 0 {
+						row_bits |= bit
+						row_ulo[v] = u
+						row_uhi[v] = u
+					} else {
+						if u < row_ulo[v] do row_ulo[v] = u
+						if u > row_uhi[v] do row_uhi[v] = u
+					}
+				}
+				if uniform_within {
+					for rb := row_bits; rb != 0; rb &= rb - 1 {
+						v := int(intrinsics.count_trailing_zeros(rb))
+						row := v*u_dim
+						uhi := row_uhi[v]
+						for u := row_ulo[v]; u <= uhi; {
+							id := grid[row + u]
+							if id == 0 { u += 1; continue }
+							q := sl[id - 1]
+							qm := q.mat
+							du := 1
+							for u + du <= uhi {
+								nid := grid[row + u + du]
+								if nid == 0 || sl[nid - 1].mat != qm do break
+								du += 1
+							}
+							dv := 1
+							grow_vw2: for v + dv < int(CHUNK) {
+								if row_bits & (u32(1) << uint(v + dv)) == 0 do break
+								if u < row_ulo[v + dv] || u + du - 1 > row_uhi[v + dv] do break
+								nrow := (v + dv)*u_dim + u
+								for k in 0..<du {
+									nid := grid[nrow + k]
+									if nid == 0 || sl[nid - 1].mat != qm do break grow_vw2
+								}
+								dv += 1
+							}
+							for j in 0..<dv {
+								crow := (v + j)*u_dim + u
+								for k in 0..<du do grid[crow + k] = 0
+							}
+							q.a = i16(du)
+							q.b = u16(dv)
+							append(dst, q)
+							u += du
+						}
+					}
+				} else {
+					for rb := row_bits; rb != 0; rb &= rb - 1 {
+						v := int(intrinsics.count_trailing_zeros(rb))
+						row := v*u_dim
+						uhi := row_uhi[v]
+						for u := row_ulo[v]; u <= uhi; {
+							id := grid[row + u]
+							if id == 0 { u += 1; continue }
+							q := sl[id - 1]
+							const_u := (q.ao & 0x0F0F) == ((q.ao >> 4) & 0x0F0F)
+							const_v := (q.ao & 0x00FF) == (q.ao >> 8)
+							du := 1
+							if const_u {
+								for u + du <= uhi {
+									nid := grid[row + u + du]
+									if nid == 0 || !same_face(q, sl[nid - 1]) do break
+									du += 1
+								}
+							}
+							dv := 1
+							if const_v {
+								grow_v2: for v + dv < int(CHUNK) {
+									if row_bits & (u32(1) << uint(v + dv)) == 0 do break
+									if u < row_ulo[v + dv] || u + du - 1 > row_uhi[v + dv] do break
+									nrow := (v + dv)*u_dim + u
+									for k in 0..<du {
+										nid := grid[nrow + k]
+										if nid == 0 || !same_face(q, sl[nid - 1]) do break grow_v2
+									}
+									dv += 1
+								}
+							}
+							for j in 0..<dv {
+								crow := (v + j)*u_dim + u
+								for k in 0..<du do grid[crow + k] = 0
+							}
+							q.a = i16(du)
+							q.b = u16(dv)
+							append(dst, q)
+							u += du
+						}
+					}
 				}
 			}
 		}
 	}
 }
 
-mesh_volume :: proc(blocks: []Mat, h: i32, c: ^Columns, out, plants: ^[dynamic]Quad, at: [3]i32) -> (outer, inner: u32) {
-	leaf :: #force_inline proc(blocks: []Mat, h, x, y, z: i32) -> bool { return y >= 0 && y < h && is(blocks[(x + 1) + (z + 1)*P + y*P*P], LEAVES) }
+ao_quad :: #force_inline proc(s_u0, s_u1, s_v0, s_v1, s_00, s_10, s_01, s_11: u16) -> [4]u16 {
+	c :: #force_inline proc(s1, s2, sc: u16) -> u16 { return 0 if (s1 & s2) != 0 else (3 - s1 - s2 - sc)*5 }
+	return {c(s_u0, s_v0, s_00), c(s_u1, s_v0, s_10), c(s_u0, s_v1, s_01), c(s_u1, s_v1, s_11)}
+}
+
+mesh_volume :: proc(blocks: []Mat, h: i32, c: ^Columns, out, plants: ^[dynamic]Quad, at: [3]i32) -> (outer, inner: u32) #no_bounds_check {
+	if h <= 0 do return 0, 0
 	solids := make([dynamic]Quad, 0, 2048, context.temp_allocator)
 	leaves := make([dynamic]Quad, 0, 1024, context.temp_allocator)
 	within := make([dynamic]Quad, 0, 1024, context.temp_allocator)
@@ -270,30 +450,42 @@ mesh_volume :: proc(blocks: []Mat, h: i32, c: ^Columns, out, plants: ^[dynamic]Q
 	crown:    [P*P]i32 = ---
 	top_any:  [P*P]i32 = ---   // highest non-air block in each column (-1 if empty)
 	bot_open: [P*P]i32 = ---   // lowest layer in each column that is air or leaves (h if solid throughout)
-	stride := int(P*P)
 	for k in 0..<P*P {
-		cov, crn, tany := i32(-1), i32(-1), i32(-1)
-		for y := h - 1; y >= 0; y -= 1 {
-			m := blocks[k + int(y)*stride]
-			if m == .Air do continue
-			if tany < 0 do tany = y
-			if !is(m, PLANT_BLOCKS) {
-				cov = y
-				break
-			}
-			if crn < 0 && is(m, LEAVES) do crn = y
-		}
-		cover[k], crown[k], top_any[k] = cov, crn, tany
-		bo := h
-		for y in i32(0)..<h {
-			m := blocks[k + int(y)*stride]
-			if m == .Air || is(m, LEAVES) {
-				bo = y
-				break
-			}
-		}
-		bot_open[k] = bo
+		cover[k], crown[k], top_any[k], bot_open[k] = -1, -1, -1, h
 	}
+	stride := int(P*P)
+	// Compact per-block classification built in ONE cache-linear Y-outer scan:
+	// 0 = Air, 1 = solid non-plant, 2 = plant non-leaf (bark/stem), 3 = leaf.
+	kind_buf := make([]u8, int(h)*stride, context.temp_allocator)
+	for y in i32(0)..<h {
+		base := int(y)*stride
+		b_row := blocks[base:base + stride]
+		k_row := kind_buf[base:base + stride]
+		for k in 0..<P*P {
+			m := b_row[k]
+			if m == .Air {
+				k_row[k] = 0
+				if bot_open[k] == h do bot_open[k] = y
+				continue
+			}
+			top_any[k] = y
+			tr := TRAITS[m]
+			if tr & PLANT_BLOCKS == {} {
+				k_row[k] = 1
+				cover[k] = y
+				crown[k] = -1
+			} else if tr & LEAVES != {} {
+				k_row[k] = 3
+				crown[k] = y
+				if bot_open[k] == h do bot_open[k] = y
+			} else {
+				k_row[k] = 2
+			}
+		}
+	}
+
+	col_lo: [P*P]i32 = ---
+	min_y, max_y := h, i32(-1)
 	for z in 0..<i32(CHUNK) {
 		row_k := (z + 1)*P + 1
 		pad_b: i32 = 4 if z == 0 else 0
@@ -301,71 +493,166 @@ mesh_volume :: proc(blocks: []Mat, h: i32, c: ^Columns, out, plants: ^[dynamic]Q
 		for x in 0..<i32(CHUNK) {
 			k := row_k + x
 			y_hi := top_any[k]
-			if y_hi < 0 do continue
+			if y_hi < 0 { col_lo[k] = h; continue }
 			pad_l: i32 = 4 if x == 0 else 0
 			pad_r: i32 = 4 if x == CHUNK - 1 else 0
 			y_lo := min(bot_open[k] - 1, bot_open[k - 1] - pad_l, bot_open[k + 1] - pad_r, bot_open[k - P] - pad_b, bot_open[k + P] - pad_f)
 			if y_lo < 0 do y_lo = 0
-			for y := y_lo; y <= y_hi; y += 1 {
-				layer := y*P*P
-				m := blocks[k + layer]
-				if m == .Air do continue
-				is_leaf := is(m, LEAVES)
-				is_plant := is_leaf || is(m, PLANT_BLOCKS)
-				slope := c.slope[k] if !is_plant else {}
-				if is_leaf do for f in ([3]int{0, 2, 4}) {
-					n := FACE_N[f]
-					if leaf(blocks, h, x + n.x, y + n.y, z + n.z) do append(&within, quad(x + n.x, y + n.y, z + n.z, 1, 1, f, m, {6, 6, 6, 6}, {}))
+			col_lo[k] = y_lo
+			if y_lo < min_y do min_y = y_lo
+			if y_hi > max_y do max_y = y_hi
+		}
+	}
+	if min_y > max_y do return 0, 0
+
+	// Y-outer main meshing loop: only three 1.1 KB kind layers (y-1, y, y+1) stay hot in L1 cache.
+	all_solid := MESH_ALL_SOLID[:]
+	all_air := MESH_ALL_AIR[:]
+	for y := min_y; y <= max_y; y += 1 {
+		base := int(y)*stride
+		b_cur := blocks[base:base + stride]
+		kd_cur := kind_buf[base:base + stride]
+		kd_dn := kind_buf[base - stride:base] if y > 0 else all_solid
+		kd_up := kind_buf[base + stride:base + 2*stride] if y + 1 < h else all_air
+		has_y4 := y + 4 < h
+		kd_y4 := kind_buf[int(y + 4)*stride:int(y + 5)*stride] if has_y4 else all_air
+		has_y2 := y + 2 < h
+		kd_y2 := kind_buf[int(y + 2)*stride:int(y + 3)*stride] if has_y2 else all_air
+
+		for z in 0..<i32(CHUNK) {
+			row_k := (z + 1)*P + 1
+			z_rim_lo := z == 0
+			z_rim_hi := z == CHUNK - 1
+			for x in 0..<i32(CHUNK) {
+				k := row_k + x
+				ck := kd_cur[k]
+				if ck == 0 || y < col_lo[k] || y > top_any[k] do continue
+
+				n0 := kd_cur[k + 1]
+				n1 := kd_cur[k - 1]
+				n2 := kd_up[k]
+				n3 := kd_dn[k]
+				n4 := kd_cur[k + P]
+				n5 := kd_cur[k - P]
+
+				is_leaf := ck == 3
+				on_rim := x == 0 || x == CHUNK - 1 || z_rim_lo || z_rim_hi
+				if !is_leaf && !on_rim {
+					// Fast interior cull: if all 6 neighbours are non-air, non-leaf (kind 1 or 2), skip immediately.
+					if (((n0 - 1) | (n1 - 1) | (n2 - 1) | (n3 - 1) | (n4 - 1) | (n5 - 1)) & ~u8(1)) == 0 do continue
 				}
+
+				m := b_cur[k]
+				slope := c.slope[k] if ck == 1 else [2]u8{}
+				if is_leaf {
+					if n0 == 3 do append(&within, quad(x + 1, y, z, 1, 1, 0, m, {6, 6, 6, 6}, {}))
+					if n2 == 3 do append(&within, quad(x, y + 1, z, 1, 1, 2, m, {6, 6, 6, 6}, {}))
+					if n4 == 3 do append(&within, quad(x, y, z + 1, 1, 1, 4, m, {6, 6, 6, 6}, {}))
+				}
+
+				// Compute visible face bitmask across all 6 faces.
+				fmask: u8
+				if is_leaf {
+					if n0 == 0 || (x == CHUNK - 1 && kd_y4[k + 1] == 0) do fmask |= 1
+					if n1 == 0 || (x == 0 && kd_y4[k - 1] == 0) do fmask |= 2
+					if n2 == 0 do fmask |= 4
+					if n3 == 0 do fmask |= 8
+					if n4 == 0 || (z_rim_hi && kd_y4[k + P] == 0) do fmask |= 16
+					if n5 == 0 || (z_rim_lo && kd_y4[k - P] == 0) do fmask |= 32
+				} else {
+					if n0 == 0 || n0 == 3 || (x == CHUNK - 1 && kd_y4[k + 1] == 0) do fmask |= 1
+					if n1 == 0 || n1 == 3 || (x == 0 && kd_y4[k - 1] == 0) do fmask |= 2
+					if n2 == 0 || n2 == 3 do fmask |= 4
+					if n3 == 0 || n3 == 3 do fmask |= 8
+					if n4 == 0 || n4 == 3 || (z_rim_hi && kd_y4[k + P] == 0) do fmask |= 16
+					if n5 == 0 || n5 == 3 || (z_rim_lo && kd_y4[k - P] == 0) do fmask |= 32
+				}
+				if fmask == 0 do continue
+
+				// Precompute per-block lighting metadata shared across all exposed faces of this block.
+				crown_bits: u16
+				if !is_leaf {
+					cnt := u16(crown[k] > y) + u16(crown[k - 1] > y) + u16(crown[k + 1] > y) + u16(crown[k - P] > y) + u16(crown[k + P] > y)
+					crown_bits = cnt << CROWN_SHIFT
+				}
+				has_grain := GRAIN[m] != {}
+				is_wet_mat := !is_leaf && (MATERIALS[m].strength > 0 || is(m, PEBBLES))
+				growth_val: u16
+				if c.forest != nil {
+					site := c.forest[k]
+					if at.y + y == c.top[k] && is(m, {.Bark}) {
+						growth_val = u16(site.moss) | u16(site.decay > 36) << 4
+					} else if at.y + y == c.top[k] - 1 && m == c.mat[k] && moss_ground(m, site) {
+						growth_val = u16(site.moss)
+					}
+				}
+
+				nbs := [6]u8{n0, n1, n2, n3, n4, n5}
 				for f in 0..<6 {
+					if fmask & (1 << uint(f)) == 0 do continue
 					n := FACE_N[f]
 					nx, ny, nz := x + n.x, y + n.y, z + n.z
-					n_solid := solid(blocks, h, nx, ny, nz)
-					if n_solid && (is_leaf || !leaf(blocks, h, nx, ny, nz)) {   // a limb shows through the leaves round it
-						// A buried face on the chunk's rim is kept for four blocks below the
-						// surface. The neighbour may be drawn at a coarser level whose ground
-						// sits a little lower, and this closes the gap.
-						rim := (f == 0 && x == CHUNK - 1) || (f == 1 && x == 0) || (f == 4 && z == CHUNK - 1) || (f == 5 && z == 0)
-						if !rim || solid(blocks, h, nx, ny + 4, nz) do continue
-					}
-					// Corner light: count the blocks crowding each corner of the face.
-					u, v := FACE_U[f], FACE_V[f]
+					nk := nbs[f]
+					nidx := k + n.x + n.z*P
+
 					corners: [4]u16
-					for ci in 0..<4 {
-						du: i32 = 1 if ci & 1 == 1 else -1
-						dv: i32 = 1 if ci >= 2 else -1
-						s1 := solid(blocks, h, nx + u.x*du, ny + u.y*du, nz + u.z*du)
-						s2 := solid(blocks, h, nx + v.x*dv, ny + v.y*dv, nz + v.z*dv)
-						sc := solid(blocks, h, nx + u.x*du + v.x*dv, ny + u.y*du + v.y*dv, nz + u.z*du + v.z*dv)
-						corners[ci] = 0 if s1 && s2 else u16(3 - int(s1) - int(s2) - int(sc))*5
+					switch f {
+					case 0: // N=+X, U=+Y, V=+Z at nidx=k+1
+						corners = ao_quad(
+							u16(kd_dn[nidx] != 0), u16(kd_up[nidx] != 0),
+							u16(kd_cur[nidx - P] != 0), u16(kd_cur[nidx + P] != 0),
+							u16(kd_dn[nidx - P] != 0), u16(kd_up[nidx - P] != 0),
+							u16(kd_dn[nidx + P] != 0), u16(kd_up[nidx + P] != 0))
+					case 1: // N=-X, U=+Z, V=+Y at nidx=k-1
+						corners = ao_quad(
+							u16(kd_cur[nidx - P] != 0), u16(kd_cur[nidx + P] != 0),
+							u16(kd_dn[nidx] != 0), u16(kd_up[nidx] != 0),
+							u16(kd_dn[nidx - P] != 0), u16(kd_dn[nidx + P] != 0),
+							u16(kd_up[nidx - P] != 0), u16(kd_up[nidx + P] != 0))
+					case 2: // N=+Y, U=+Z, V=+X in kd_up at k
+						corners = ao_quad(
+							u16(kd_up[k - P] != 0), u16(kd_up[k + P] != 0),
+							u16(kd_up[k - 1] != 0), u16(kd_up[k + 1] != 0),
+							u16(kd_up[k - P - 1] != 0), u16(kd_up[k + P - 1] != 0),
+							u16(kd_up[k - P + 1] != 0), u16(kd_up[k + P + 1] != 0))
+					case 3: // N=-Y, U=+X, V=+Z in kd_dn at k
+						corners = ao_quad(
+							u16(kd_dn[k - 1] != 0), u16(kd_dn[k + 1] != 0),
+							u16(kd_dn[k - P] != 0), u16(kd_dn[k + P] != 0),
+							u16(kd_dn[k - P - 1] != 0), u16(kd_dn[k - P + 1] != 0),
+							u16(kd_dn[k + P - 1] != 0), u16(kd_dn[k + P + 1] != 0))
+					case 4: // N=+Z, U=+X, V=+Y at nidx=k+P
+						corners = ao_quad(
+							u16(kd_cur[nidx - 1] != 0), u16(kd_cur[nidx + 1] != 0),
+							u16(kd_dn[nidx] != 0), u16(kd_up[nidx] != 0),
+							u16(kd_dn[nidx - 1] != 0), u16(kd_dn[nidx + 1] != 0),
+							u16(kd_up[nidx - 1] != 0), u16(kd_up[nidx + 1] != 0))
+					case 5: // N=-Z, U=+Y, V=+X at nidx=k-P
+						corners = ao_quad(
+							u16(kd_dn[nidx] != 0), u16(kd_up[nidx] != 0),
+							u16(kd_cur[nidx - 1] != 0), u16(kd_cur[nidx + 1] != 0),
+							u16(kd_dn[nidx - 1] != 0), u16(kd_up[nidx - 1] != 0),
+							u16(kd_dn[nidx + 1] != 0), u16(kd_up[nidx + 1] != 0))
 					}
+
 					// Under a roof a face is lit by its own direction and by the share of the sky it sees.
 					face_slope := slope
 					closed: u16
-					if !n_solid && ny < cover[(nx + 1) + (nz + 1)*P] {
-						closed = u16(math.round(13*(1 - math.sqrt(sky_seen(blocks, h, &cover, at, nx, ny, nz, n)))))   // light the walls throw keeps the deepest from black
+					if nk == 0 && ny < cover[nidx] {
+						closed = u16(math.round(13*(1 - math.sqrt(sky_seen(blocks, h, &cover, at, nx, ny, nz, n)))))
 						face_slope = {}
 					}
-					q := quad(x + max(n.x, 0), y + max(n.y, 0), z + max(n.z, 0), 1, 1, f, grain(blocks, h, x, y, z, n, m) if GRAIN[m] != {} else m, corners, face_slope)
+					fm := grain(blocks, h, x, y, z, n, m) if has_grain else m
+					q := quad(x + max(n.x, 0), y + max(n.y, 0), z + max(n.z, 0), 1, 1, f, fm, corners, face_slope)
 					q.info |= closed << 4
-					if c.forest != nil {
-						site := c.forest[k]
-						if at.y + y == c.top[k] && is(m, {.Bark}) {
-							q.growth = u16(site.moss) | u16(site.decay > 36) << 4
-						} else if at.y + y == c.top[k] - 1 && m == c.mat[k] && moss_ground(m, site) {
-							q.growth = u16(site.moss)
-						}
-					}
+					q.growth = growth_val
 					if is_leaf {
 						q.info |= LEAF_FACE
 						append(&leaves, q)
 					} else {
-						// Five columns fit even on a chunk edge. The cover is
-						// for diffuse light only. Direct sun uses the shadow map.
-						for d in ([5]i32{0, -1, 1, -P, P}) do if crown[k + d] > y do q.info += 1 << CROWN_SHIFT
-						// A dark, damp rim just above a persistent waterline.
-						if MATERIALS[m].strength > 0 || is(m, PEBBLES) {
-							wet := c.water[(nz + 1)*P + nx + 1]
+						q.info |= crown_bits
+						if is_wet_mat {
+							wet := c.water[nidx]
 							if f == 2 do wet = max(wet, c.water[k - 1], c.water[k + 1], c.water[k - P], c.water[k + P])
 							if abs(f32(at.y + y + 1) - wet) < 1 do q.info |= WET_FACE
 						}
@@ -373,7 +660,7 @@ mesh_volume :: proc(blocks: []Mat, h: i32, c: ^Columns, out, plants: ^[dynamic]Q
 					}
 					if f == 2 && c.plant[k] > 0 && at.y + y == c.top[k] - 1 {
 						row := GROUND_PLANTS[Plant_Kind(c.plant[k] - 1)]
-						if is(m, row.on) && (!row.tall || !solid(blocks, h, x, y + 2, z)) {
+						if is(m, row.on) && (!row.tall || kd_y2[k] == 0) {
 							append(plants, plant_quad(x, y + 1, z, Plant_Kind(c.plant[k] - 1), at.x + x, at.z + z, (corners[0] + corners[1] + corners[2] + corners[3])/4 | closed << 4 | (q.info & (7 << CROWN_SHIFT)), face_slope))
 						}
 					}
@@ -381,11 +668,12 @@ mesh_volume :: proc(blocks: []Mat, h: i32, c: ^Columns, out, plants: ^[dynamic]Q
 			}
 		}
 	}
-	greedy_merge_volume(solids[:], h, out)
+	grid := make([]u32, int(CHUNK)*max(int(CHUNK), int(h)), context.temp_allocator)
+	greedy_merge_volume(solids[:], h, grid, out)
 	n0 := len(out)
-	greedy_merge_volume(leaves[:], h, out)
+	greedy_merge_volume(leaves[:], h, grid, out)
 	n1 := len(out)
-	greedy_merge_volume(within[:], h, out)
+	greedy_merge_volume(within[:], h, grid, out, true)
 	n2 := len(out)
 	return u32(n1 - n0), u32(n2 - n1)
 }
@@ -406,7 +694,7 @@ wall :: proc(out: ^[dynamic]Quad, x, z, w, y, h: i32, face: int, m: Mat, slope: 
 // whole metres, so a far hillside keeps the same share of tops and risers as a near one
 // and takes the light the same way. Quads are grouped by quarter of the chunk, because a
 // quarter is hidden when the finer chunk covering it is ready.
-mesh_columns :: proc(c: ^Columns, s, y_base: i32, out: ^[dynamic]Quad, ranges: ^[4][2]u32) {
+mesh_columns :: proc(c: ^Columns, s, y_base: i32, out: ^[dynamic]Quad, ranges: ^[4][2]u32) #no_bounds_check {
 	HALF :: CHUNK/2
 	inv_s := 1.0 / f32(s)
 	// Light at the corners of a top face at height t: higher neighbours shade the corner they
@@ -516,6 +804,7 @@ mesh_columns :: proc(c: ^Columns, s, y_base: i32, out: ^[dynamic]Quad, ranges: ^
 		start := u32(len(out))
 		tops, ctops, cbots: [HALF*HALF]Quad = ---, ---, ---
 		has_top, has_ctop, has_cbot: [HALF*HALF]bool
+		n_top, n_ctop, n_cbot := 0, 0, 0
 		prev_z: [HALF]Wall_List = ---
 		cur_z:  [HALF]Wall_List = ---
 		for li in 0..<HALF do prev_z[li].n = 0
@@ -546,6 +835,7 @@ mesh_columns :: proc(c: ^Columns, s, y_base: i32, out: ^[dynamic]Quad, ranges: ^
 				if canopy != 0 do tq.floor = c.floor[k]
 				tops[cell_idx] = tq
 				has_top[cell_idx] = true
+				n_top += 1
 
 				// Risers down to each lower neighbour.
 				sides := [4][3]i32{{1, 0, 0}, {-1, 0, 1}, {0, 1, 4}, {0, -1, 5}}
@@ -556,6 +846,7 @@ mesh_columns :: proc(c: ^Columns, s, y_base: i32, out: ^[dynamic]Quad, ranges: ^
 					edge := (side.x == 1 && i == x0 + HALF - 1) || (side.x == -1 && i == x0) ||
 					        (side.y == 1 && j == z0 + HALF - 1) || (side.y == -1 && j == z0)
 					if edge do bottom = min(c.ground[nk], ground) - 2*s
+					if bottom >= t do continue
 					bare := ground - c.ground[nk] > s + s/4 || MATERIALS[m].strength > 0
 					for at := bottom; at < t; {
 						wall_of, drop := m, t - at
@@ -594,10 +885,12 @@ mesh_columns :: proc(c: ^Columns, s, y_base: i32, out: ^[dynamic]Quad, ranges: ^
 					ct := quad(i*s, over - y_base, j*s, s, s, 2, tree.leaf, corners(c, k, over, inv_s, true), {})
 					ct.info |= leaf_info
 					ctops[cell_idx], has_ctop[cell_idx] = ct, true
+					n_ctop += 1
 					if under > t {
 						cb := quad(i*s, under - y_base, j*s, s, s, 3, tree.leaf, OPEN, {})
 						cb.info |= leaf_info
 						cbots[cell_idx], has_cbot[cell_idx] = cb, true
+						n_cbot += 1
 					}
 					for side in sides {
 						beside := c.crown[k + side.y*P + side.x]
@@ -625,9 +918,9 @@ mesh_columns :: proc(c: ^Columns, s, y_base: i32, out: ^[dynamic]Quad, ranges: ^
 			}
 			prev_z = cur_z
 		}
-		emit_horiz_2d(&tops, &has_top, s, 2, out)
-		emit_horiz_2d(&ctops, &has_ctop, s, 2, out)
-		emit_horiz_2d(&cbots, &has_cbot, s, 3, out)
+		if n_top > 0 do emit_horiz_2d(&tops, &has_top, s, 2, out)
+		if n_ctop > 0 do emit_horiz_2d(&ctops, &has_ctop, s, 2, out)
+		if n_cbot > 0 do emit_horiz_2d(&cbots, &has_cbot, s, 3, out)
 		ranges[q] = {start, u32(len(out)) - start}
 	}
 }

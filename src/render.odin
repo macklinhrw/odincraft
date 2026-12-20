@@ -90,7 +90,7 @@ shadow_updates :: proc(cache: ^Shadow_Cache, view: Shadow_View, frame: int) -> (
 // strictly inside both the 0.10*r lookup margin and the 0.07*r caster frustum margin, small
 // turns inside WIDE=1.4, and sub-texel sun shifts, unless an overlapping chunk changed.
 shadow_updates_spatial :: proc(cache: ^Shadow_Cache, view: Shadow_View, frame: int,
-                               l_right, l_up: [3]f32, dirty: []Shadow_Dirty_Box) -> (draw: [4]bool) {
+                               l_right, l_up: [3]f32, dirty: []Shadow_Dirty_Box, force_all := false) -> (draw: [4]bool) {
 	if view.sun.y <= -0.04 {
 		cache^ = {}
 		return
@@ -130,16 +130,25 @@ shadow_updates_spatial :: proc(cache: ^Shadow_Cache, view: Shadow_View, frame: i
 			}
 		}
 	}
+	level_soft := [4]f64{0.5, 0.5, 1.0, 4.0}
 	urgent: [4]bool
 	for i in 0..<4 {
 		s := cache.stamps[i]
 		r := f64(radius[i])
-		if s.level != view.level || s.bare != view.bare || s.tan_x != view.tan_x || s.tan_y != view.tan_y {
+		if s.bare != view.bare || s.tan_x != view.tan_x || s.tan_y != view.tan_y || (s.level < NO_CUT) != (view.level < NO_CUT) {
 			cache.current[i] = false
 			urgent[i] = true
 			continue
 		}
-		if linalg.dot(s.sun, view.sun) < 0.9999998 {
+		if s.level != view.level {
+			dl := abs(view.level - s.level)
+			if dl >= level_soft[i] || force_all {
+				cache.current[i] = false
+				if force_all do urgent[i] = true
+			}
+		}
+		ds := view.sun - s.sun
+		if ds.x*ds.x + ds.y*ds.y + ds.z*ds.z > 0.0006*0.0006 {
 			cache.current[i] = false
 		}
 		dyaw := abs(view.yaw - s.yaw)
@@ -161,7 +170,7 @@ shadow_updates_spatial :: proc(cache: ^Shadow_Cache, view: Shadow_View, frame: i
 	picked := false
 	for i in 0..<4 {
 		if cache.current[i] do continue
-		if urgent[i] {
+		if urgent[i] || force_all {
 			draw[i] = true
 			picked = true
 		} else if !picked {
@@ -184,6 +193,38 @@ shadow_updates_spatial :: proc(cache: ^Shadow_Cache, view: Shadow_View, frame: i
 	return
 }
 
+Cmd_Cache_Key :: struct {
+	eye, focus:   [3]f64,
+	yaw, pitch, tan_x, tan_y: f32,
+	level:        f64,
+	bare, above:  bool,
+	meshes, volume, water_ver, cap_ver, island_ver: int,
+}
+
+Cmd_Cache :: struct {
+	valid:           bool,
+	key:             Cmd_Cache_Key,
+	terrain_range:   Cmd_Range,
+	scene_cap_range: Cmd_Range,
+	leaf_range:      Cmd_Range,
+	plant_range:     Cmd_Range,
+	pool_range:      Cmd_Range,
+	calm_count:      u32,
+	quads_drawn:     int,
+	plants_drawn:    int,
+	water_drawn:     int,
+	vis_islands:     [dynamic]int,
+}
+
+Cloud_Cache_Key :: struct {
+	cam_y:        f32,
+	cam_r, cam_u, cam_f, cloud, weather, sky_zenith, sky_horizon, sky_misc: [4]f32,
+	sun:          [3]f32,
+	sunlight, skylight: [3]f32,
+	w, h:         u32,
+	lifted:       ^sdl.GPUTexture,
+}
+
 Gpu :: struct {
 	dev:            ^sdl.GPUDevice,
 	window:         ^sdl.Window,
@@ -200,12 +241,14 @@ Gpu :: struct {
 	plant_sampler:  ^sdl.GPUSampler,
 	block_sampler:  ^sdl.GPUSampler,
 	linear:         ^sdl.GPUSampler,
-	terrain, depth_pre, leaf, shadow_pipe, sky, water, river, pool, present, plant, cloud_pipe, box: ^sdl.GPUGraphicsPipeline,
+	terrain, leaf_pre, leaf, shadow_pipe, sky, water, river, pool, present, plant, cloud_pipe, box: ^sdl.GPUGraphicsPipeline,
 	uploads:        Upload_Batch,
 	terrain_arena:  Gpu_Arena,
 	plant_arena:    Gpu_Arena,
 	water_arena:    Gpu_Arena,
-	cap_arena:      Gpu_Arena,
+	cap_buf:        ^sdl.GPUBuffer,
+	cap_origins:    ^sdl.GPUBuffer,
+	cap_cap:        int,   // capacity in QUAD_PAGE pages
 	indirect:       ^sdl.GPUBuffer,
 	indirect_cap:   int,
 	idx_indirect:   ^sdl.GPUBuffer,
@@ -216,6 +259,11 @@ Gpu :: struct {
 	calm_cap:       int,
 	old_dyn:        [RETIRE_FRAMES][dynamic]^sdl.GPUBuffer,
 	dyn_slot:       int,
+	cap_ver:        int,
+	island_ver:     int,
+	cmd_cache:      Cmd_Cache,
+	cloud_valid:    bool,
+	cloud_key:      Cloud_Cache_Key,
 	boxes:          ^sdl.GPUBuffer,    // the creatures' boxes, written each frame
 	boxes_drawn:    int,
 	quads_drawn:    int,
@@ -276,7 +324,6 @@ gpu_tick :: proc(g: ^Gpu) {
 	arena_tick(&g.terrain_arena, g.dev)
 	arena_tick(&g.plant_arena, g.dev)
 	arena_tick(&g.water_arena, g.dev)
-	arena_tick(&g.cap_arena, g.dev)
 	g.dyn_slot = (g.dyn_slot + 1) % RETIRE_FRAMES
 	for b in g.old_dyn[g.dyn_slot] do sdl.ReleaseGPUBuffer(g.dev, b)
 	clear(&g.old_dyn[g.dyn_slot])
@@ -290,90 +337,110 @@ gpu_flush_standalone :: proc(g: ^Gpu) {
 	_ = sdl.SubmitGPUCommandBuffer(cmd)
 }
 
-// Incrementally update cut-cap meshes for level-0 chunks whose cut level, bare mode, or blocks changed.
-// Each chunk's slice is 2D greedy-merged along both X and Z and stored in g.cap_arena.
-caps_update :: proc(g: ^Gpu, w: ^World, level: i32, bare: bool) {
-	was := here
-	defer bind(was)
-	mats: [CHUNK*CHUNK]Mat
-	quads := make([dynamic]Quad, 0, 256, context.temp_allocator)
-	for c in w.l0_list {
-		if len(c.blocks) == 0 do continue
-		if c.cap_level == level && c.cap_bare == bare && c.cap_built == c.cap_ver do continue
-		c.cap_level, c.cap_bare, c.cap_built = level, bare, c.cap_ver
-		arena_free(&g.cap_arena, c.cap_span)
-		c.cap_span, c.cap_count = {}, 0
-		ly := level - 1 - c.y_base   // the layer under the level
-		if ly >= c.h do continue      // the level passes over everything here
-		if ly < 0 {
-			sea := !bind_at(f64(c.key.x*CHUNK + CHUNK/2), f64(c.key.z*CHUNK + CHUNK/2))
-			if sea {
-				q := quad(0, level - c.y_base, 0, CHUNK, CHUNK, 2, .Sand, OPEN, {})
-				q.info |= CAP
-				c.cap_span = arena_upload(&g.cap_arena, g.dev, &g.uploads, &q, 1, {c.key.x*CHUNK, c.y_base, c.key.z*CHUNK, 1})
-				c.cap_count = 1
-				continue
-			}
+// Build the 2D greedy-merged cut-cap mesh for a single level-0 chunk at (level, bare).
+// Thread-safe: binds the chunk's island into thread-local storage and restores the caller's binding.
+cap_build_chunk :: proc(c: ^Chunk, level: i32, bare: bool) #no_bounds_check {
+	delete(c.cap_quads)
+	c.cap_quads = nil
+	c.cap_level, c.cap_bare, c.cap_built = level, bare, c.cap_ver
+	ly := level - 1 - c.y_base   // the layer under the level
+	if ly >= c.h do return       // the level passes over everything here
+	mats: [CHUNK*CHUNK]Mat = ---
+	if ly < 0 {
+		was := here
+		defer bind(was)
+		sea := !bind_at(f64(c.key.x*CHUNK + CHUNK/2), f64(c.key.z*CHUNK + CHUNK/2))
+		if sea {
+			q := quad(0, level - c.y_base, 0, CHUNK, CHUNK, 2, .Sand, OPEN, {})
+			q.info |= CAP
+			c.cap_quads = make([]Quad, 1)
+			c.cap_quads[0] = q
+			return
+		}
+		has_over := ly + 1 >= 0 && ly + 1 < c.h
+		fy := f32(level - 1) + 0.5
+		if !has_over && ly + 1 < 0 {
+			// Pure bedrock slice strictly below the block volume: over is guaranteed Stone,
+			// and rock is never Air, Leaves, or bark grain.
+			under := raw_data(c.under)
 			for z in 0..<i32(CHUNK) {
+				row_k := int(z + 1)*P + 1
+				row_m := int(z)*CHUNK
 				for x in 0..<i32(CHUNK) {
-					k := int(x + 1) + int(z + 1)*P
-					m := under_rock(c, k, level - 1, false)
-					over := Mat.Air if ly + 1 >= c.h else c.blocks[k + int(ly + 1)*P*P] if ly + 1 >= 0 else Mat.Stone
-					if m == .Air || over == .Air || is(over, LEAVES) && !is(m, LEAVES) || bare && is(m, LEAVES) {
-						mats[z*CHUNK + x] = .Air
-					} else {
-						if GRAIN[m] != {} do m = GRAIN[m][0]
-						mats[z*CHUNK + x] = m
-					}
+					mats[row_m + int(x)] = block_rock(fy, under[row_k + int(x)], 0)
 				}
 			}
 		} else {
-			layer0 := c.blocks[int(ly)*P*P:]
-			has_over := ly + 1 < c.h
 			layer1 := c.blocks[int(ly + 1)*P*P:] if has_over else nil
 			for z in 0..<i32(CHUNK) {
 				row_k := int(z + 1)*P + 1
+				row_m := int(z)*CHUNK
 				for x in 0..<i32(CHUNK) {
-					m := layer0[row_k + int(x)]
-					over := layer1[row_k + int(x)] if has_over else Mat.Air
-					if m == .Air || over == .Air || is(over, LEAVES) && !is(m, LEAVES) || bare && is(m, LEAVES) {
-						mats[z*CHUNK + x] = .Air
+					k := row_k + int(x)
+					m := under_rock(c, k, level - 1, false)
+					over := layer1[k] if has_over else (Mat.Air if ly + 1 >= c.h else Mat.Stone)
+					if m == .Air || over == .Air || (is(over, LEAVES) && !is(m, LEAVES)) || (bare && is(m, LEAVES)) {
+						mats[row_m + int(x)] = .Air
 					} else {
 						if GRAIN[m] != {} do m = GRAIN[m][0]
-						mats[z*CHUNK + x] = m
+						mats[row_m + int(x)] = m
 					}
 				}
 			}
 		}
-		clear(&quads)
+	} else {
+		layer0 := c.blocks[int(ly)*P*P:]
+		has_over := ly + 1 < c.h
+		layer1 := c.blocks[int(ly + 1)*P*P:] if has_over else nil
 		for z in 0..<i32(CHUNK) {
-			for x := i32(0); x < CHUNK; {
-				m := mats[z*CHUNK + x]
-				if m == .Air { x += 1; continue }
-				rw := i32(1)
-				for x + rw < CHUNK && mats[z*CHUNK + x + rw] == m do rw += 1
-				rh := i32(1)
-				grow_z: for z + rh < CHUNK {
-					row := (z + rh)*CHUNK + x
-					for dx in 0..<rw do if mats[row + dx] != m do break grow_z
-					rh += 1
+			row_k := int(z + 1)*P + 1
+			row_m := int(z)*CHUNK
+			for x in 0..<i32(CHUNK) {
+				m := layer0[row_k + int(x)]
+				over := layer1[row_k + int(x)] if has_over else Mat.Air
+				if m == .Air || over == .Air || (is(over, LEAVES) && !is(m, LEAVES)) || (bare && is(m, LEAVES)) {
+					mats[row_m + int(x)] = .Air
+				} else {
+					if GRAIN[m] != {} do m = GRAIN[m][0]
+					mats[row_m + int(x)] = m
 				}
-				for dz in 0..<rh {
-					row := (z + dz)*CHUNK + x
-					for dx in 0..<rw do mats[row + dx] = .Air
-				}
-				// FACE_U[2] = +Z (a = rh), FACE_V[2] = +X (b = rw).
-				q := quad(x, level - c.y_base, z, rh, rw, 2, m, OPEN, {})
-				q.info |= CAP
-				append(&quads, q)
-				x += rw
 			}
 		}
-		if len(quads) > 0 {
-			c.cap_span = arena_upload(&g.cap_arena, g.dev, &g.uploads, raw_data(quads), u32(len(quads)), {c.key.x*CHUNK, c.y_base, c.key.z*CHUNK, 1})
-			c.cap_count = u32(len(quads))
+	}
+	quads := make([dynamic]Quad, 0, 128, context.temp_allocator)
+	for z in 0..<i32(CHUNK) {
+		for x := i32(0); x < CHUNK; {
+			m := mats[z*CHUNK + x]
+			if m == .Air { x += 1; continue }
+			rw := i32(1)
+			for x + rw < CHUNK && mats[z*CHUNK + x + rw] == m do rw += 1
+			rh := i32(1)
+			grow_z: for z + rh < CHUNK {
+				row := (z + rh)*CHUNK + x
+				for dx in 0..<rw do if mats[row + dx] != m do break grow_z
+				rh += 1
+			}
+			for dz in 0..<rh {
+				row := (z + dz)*CHUNK + x
+				for dx in 0..<rw do mats[row + dx] = .Air
+			}
+			// FACE_U[2] = +Z (a = rh), FACE_V[2] = +X (b = rw).
+			q := quad(x, level - c.y_base, z, rh, rw, 2, m, OPEN, {})
+			q.info |= CAP
+			append(&quads, q)
+			x += rw
 		}
 	}
+	if len(quads) > 0 {
+		c.cap_quads = make([]Quad, len(quads))
+		copy(c.cap_quads, quads[:])
+	}
+}
+
+// Rebuild stale cut-cap chunks on demand directly on the frame thread (avoids helper-thread
+// wakeup contention and OS preemption convoys against background worldgen workers).
+caps_build_stale :: proc(stale: []^Chunk, level: i32, bare: bool) {
+	for c in stale do cap_build_chunk(c, level, bare)
 }
 
 // The sky through the year, from the 1991-2020 normals at Tanegashima (30.7° N, 25 m high, the
@@ -577,20 +644,21 @@ gpu_init :: proc(g: ^Gpu, window: ^sdl.Window) {
 	})
 
 	// Depth runs from 1 at the near plane to 0 at infinity, which keeps precision at long range.
-	// Opaque terrain runs a depth-only prepass inside the scene pass so occluded hills and
-	// forest floors beneath tree crowns never execute fs_terrain or shadow PCF lookups.
-	g.depth_pre = make_pipeline(g, {
-		vs = "vs_depth", fs = "fs_shadow", vs_uniforms = 1, vs_storage = 2, indexed_quads = true,
-		cull = .BACK, color = g.format, no_color_write = true, samples = ._4, depth = true, depth_write = true, compare = .GREATER,
-	})
+	// Opaque terrain is drawn front-to-back in 32 distance bins for hardware Early-Z in a single pass.
 	g.terrain = make_pipeline(g, {
 		vs = "vs_terrain", fs = "fs_terrain", vs_uniforms = 1, vs_storage = 2, fs_uniforms = 1, fs_samplers = 4, indexed_quads = true,
-		cull = .BACK, color = g.format, samples = ._4, depth = true, depth_write = false, compare = .EQUAL,
+		cull = .BACK, color = g.format, samples = ._4, depth = true, depth_write = true, compare = .GREATER,
+	})
+	// Opaque-core leaf depth prepass: fills reversed-Z for fully opaque leaf texels (cut >= 0.99)
+	// before terrain and leaf shading so hidden canopy layers and ground under crowns never shade.
+	g.leaf_pre = make_pipeline(g, {
+		vs = "vs_leaf_depth", fs = "fs_leaf_depth", vs_uniforms = 1, vs_storage = 2, fs_uniforms = 1, fs_samplers = 1, indexed_quads = true,
+		cull = .NONE, color = g.format, no_color_write = true, samples = ._4, depth = true, depth_write = true, compare = .GREATER,
 	})
 	// Leaves near by: the terrain's faces with the gaps in their tiles cut out by alpha to coverage, seen from both sides.
 	g.leaf = make_pipeline(g, {
 		vs = "vs_terrain", fs = "fs_leaf", vs_uniforms = 1, vs_storage = 2, fs_uniforms = 1, fs_samplers = 4, indexed_quads = true,
-		cull = .NONE, color = g.format, samples = ._4, depth = true, depth_write = true, compare = .GREATER, coverage = true,
+		cull = .NONE, color = g.format, samples = ._4, depth = true, depth_write = true, compare = .GREATER_OR_EQUAL, coverage = true,
 	})
 	// Ground plants: crossed pictures cut out by alpha to coverage, seen from both sides, casting no shadow.
 	g.plant = make_pipeline(g, {
@@ -609,7 +677,7 @@ gpu_init :: proc(g: ^Gpu, window: ^sdl.Window) {
 	})
 	g.sky = make_pipeline(g, {vs = "vs_screen", fs = "fs_sky", fs_uniforms = 1, fs_samplers = 1, color = g.format, samples = ._4, depth = true, compare = .GREATER_OR_EQUAL})   // drawn where the terrain left the depth cleared
 	g.water = make_pipeline(g, {
-		vs = "vs_water", fs = "fs_water", vs_uniforms = 1, fs_uniforms = 1, fs_samplers = 4,
+		vs = "vs_water", fs = "fs_sea", vs_uniforms = 1, fs_uniforms = 1, fs_samplers = 4,
 		color = g.format, samples = ._4, depth = true, compare = .GREATER, blend = true,
 	})
 	// Simulated water writes depth, so a sheet of falling water is not seen through the pool in front of it.
@@ -625,11 +693,13 @@ gpu_init :: proc(g: ^Gpu, window: ^sdl.Window) {
 		color = g.format, samples = ._4, depth = true, depth_write = true, compare = .GREATER, blend = true,
 	})
 
-	upload_init(&g.uploads, g.dev, 16 << 20)
-	arena_init(&g.terrain_arena, g.dev, 65536, QUAD_PAGE, size_of(Quad))
-	arena_init(&g.plant_arena, g.dev, 8192, QUAD_PAGE, size_of(Quad))
-	arena_init(&g.water_arena, g.dev, 4096, WATER_PAGE, size_of(Water_Quad))
-	arena_init(&g.cap_arena, g.dev, 4096, QUAD_PAGE, size_of(Quad))
+	upload_init(&g.uploads, g.dev, 8 << 20)
+	arena_init(&g.terrain_arena, g.dev, 32768, QUAD_PAGE, size_of(Quad))
+	arena_init(&g.plant_arena, g.dev, 1024, QUAD_PAGE, size_of(Quad))
+	arena_init(&g.water_arena, g.dev, 512, WATER_PAGE, size_of(Water_Quad))
+	g.cap_cap = 256
+	g.cap_buf = sdl.CreateGPUBuffer(g.dev, {usage = {.VERTEX, .GRAPHICS_STORAGE_READ}, size = u32(g.cap_cap)*QUAD_PAGE*size_of(Quad)})
+	g.cap_origins = sdl.CreateGPUBuffer(g.dev, {usage = {.GRAPHICS_STORAGE_READ}, size = u32(g.cap_cap)*size_of([4]i32)})
 	g.indirect_cap = 16384
 	g.indirect = sdl.CreateGPUBuffer(g.dev, {usage = {.INDIRECT}, size = u32(g.indirect_cap*size_of(sdl.GPUIndirectDrawCommand))})
 	g.idx_ind_cap = 16384
@@ -655,6 +725,7 @@ gpu_init :: proc(g: ^Gpu, window: ^sdl.Window) {
 // the land, for the cloud cap. All copies stage into g.uploads for the frame's single copy pass.
 islands_upload :: proc(g: ^Gpu, flood: f32) {
 	for &f in formed do if f.lifted == nil && is_formed(&f) {
+		g.island_ver += 1
 		r, n := &f.rivers, u32(f.land.n)
 		ribbon := river_surface(r, flood)
 		f.ribbon_count = u32(len(ribbon))
@@ -688,6 +759,7 @@ resize :: proc(g: ^Gpu, w, h: u32) {
 	g.depth = target(g, .D32_FLOAT, {.DEPTH_STENCIL_TARGET}, ._4)
 	g.scene = target(g, g.format, {.COLOR_TARGET, .SAMPLER}, ._1)
 	g.clouds = sdl.CreateGPUTexture(g.dev, {type = .D2, format = .R16G16B16A16_FLOAT, usage = {.COLOR_TARGET, .SAMPLER}, width = (w + 1)/2, height = (h + 1)/2, layer_count_or_depth = 1, num_levels = 1})
+	g.cloud_valid = false
 }
 
 // The direction to the sun at an hour of solar time on a day of the year, at the region's latitude:
@@ -743,13 +815,22 @@ emit_indexed_run :: #force_inline proc(cmds: ^[dynamic]sdl.GPUIndexedIndirectDra
 }
 
 // Append merged indexed indirect draw commands for a single part of a chunk.
-emit_part_cmds :: #force_inline proc(cmds: ^[dynamic]sdl.GPUIndexedIndirectDrawCommand, base: u32, rpart: ^[6][2]u32, fm: u8) -> (quads: int) {
-	if fm == 0 do return 0
+emit_part_cmds :: #force_inline proc(cmds: ^[dynamic]sdl.GPUIndexedIndirectDrawCommand, c: ^Chunk, p: int, fm: u8) -> (quads: int) {
+	ne := c.nonempty[p]
+	m := fm & ne
+	if m == 0 do return 0
+	base := c.quad_span.start * QUAD_PAGE
+	if m == ne {
+		cnt := c.part_count[p]
+		emit_indexed_run(cmds, base + c.part_first[p], cnt)
+		return int(cnt)
+	}
+	rpart := &c.ranges[p]
 	first, count := u32(0), u32(0)
 	for f in 0..<6 {
 		r := rpart[f]
 		if r[1] == 0 do continue
-		if fm & (1 << uint(f)) != 0 {
+		if m & (1 << uint(f)) != 0 {
 			if count == 0 do first = r[0]
 			count += r[1]
 		} else if count > 0 {
@@ -766,14 +847,15 @@ emit_part_cmds :: #force_inline proc(cmds: ^[dynamic]sdl.GPUIndexedIndirectDrawC
 }
 
 // Append merged indexed indirect draw commands for a chunk's visible parts and facings.
-// Quads are stored by part first, then facing (+X to -Z), so contiguous runs merge into
-// minimal non-instanced indexed triangle-list commands.
+// Quads are stored by part first, then facing (+X to -Z), so contiguous runs (including
+// whole parts when all non-empty faces are visible) merge into minimal commands.
 emit_item_cmds :: #force_inline proc(cmds: ^[dynamic]sdl.GPUIndexedIndirectDrawCommand, c: ^Chunk, faces: [4]u8, n_parts := 4) -> (quads: int) {
 	base := c.quad_span.start * QUAD_PAGE
 	first, count := u32(0), u32(0)
 	for p in 0..<n_parts {
-		fm := faces[p]
-		if fm == 0 {
+		ne := c.nonempty[p]
+		m := faces[p] & ne
+		if m == 0 {
 			if count > 0 {
 				emit_indexed_run(cmds, base + first, count)
 				quads += int(count)
@@ -781,11 +863,16 @@ emit_item_cmds :: #force_inline proc(cmds: ^[dynamic]sdl.GPUIndexedIndirectDrawC
 			}
 			continue
 		}
+		if m == ne {
+			if count == 0 do first = c.part_first[p]
+			count += c.part_count[p]
+			continue
+		}
 		rpart := &c.ranges[p]
 		for f in 0..<6 {
 			r := rpart[f]
 			if r[1] == 0 do continue
-			if fm & (1 << uint(f)) != 0 {
+			if m & (1 << uint(f)) != 0 {
 				if count == 0 do first = r[0]
 				count += r[1]
 			} else if count > 0 {
@@ -912,7 +999,6 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	}
 
 	cut := v.level < NO_CUT
-	if cut do caps_update(g, w, i32(v.level), v.bare)
 
 	// Camera. Positions sent to the GPU are relative to the eye.
 	tan_y := math.tan(math.to_radians(v.fov)/2)
@@ -975,7 +1061,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	redraw := shadow_updates_spatial(&g.shadows, {
 		eye = v.eye, focus = v.focus, sun = sun, yaw = v.yaw, pitch = v.pitch, tan_x = tan_x, tan_y = tan_y,
 		level = v.level, bare = v.bare, meshes = w.meshes, volume = w.volume,
-	}, g.frame, l_right, l_up, w.shadow_dirty[:])
+	}, g.frame, l_right, l_up, w.shadow_dirty[:], shot != "")
 	clear(&w.shadow_dirty)
 	offset: [4][3]f32
 	for r, i in radius {
@@ -998,297 +1084,411 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	}
 	g.frame += 1
 
-	// Single cache-linear pass over compact 32-byte Cull_Entry array: frustum-culls the main
-	// view directly into 32 O(N) logarithmic front-to-back bins (no pointer chasing, no O(N log N)
-	// sort), and collects shadow candidates only on frames that actually redraw a cascade.
-	Vis_Item :: struct {
-		idx:      u32,
-		lo, hi:   [3]f32,
-		near_sq:  f32,
-		level:    u8,
-		mask:     u8,
-		frustum:  u8,   // 1 = intersecting, 2 = strictly inside
-		bin:      u8,
-	}
-	Shadow_Item :: struct {
-		idx:    u32,
-		lo, hi: [3]f32,
-		level:  u8,
-		mask:   u8,
-	}
-	planes := [4][3]f32{fwd*tan_x + right, fwd*tan_x - right, fwd*tan_y + up, fwd*tan_y - up}
-	need_shadow := redraw != {}
-	shadow_min_hi := f32(SEA_SURFACE - DARK - v.eye.y)
-	inv_2earth :: f32(1.0 / (2.0 * EARTH))
-	vis_raw := make([dynamic]Vis_Item, 0, len(w.cull_list)/2 + 16, context.temp_allocator)
-	shadow_items := make([dynamic]Shadow_Item, 0, len(w.cull_list) if need_shadow else 0, context.temp_allocator)
-	bin_counts: [32]u32
-	lowest := f32(0)
-	ex, ey, ez := v.eye.x, v.eye.y, v.eye.z
-	cut_x := f.cut.x
-
-	for e, idx in w.cull_list {
-		if e.quad_count == 0 do continue
-		if e.level == 0 && f64(e.y_lo) >= v.level do continue
-		x := f32(f64(e.wx) - ex)
-		z := f32(f64(e.wz) - ez)
-		sz := f32(e.size)
-		lo_y := f32(f64(e.y_lo) - ey)
-		hi_y := f32(f64(e.y_hi) - ey)
-		lowest = min(lowest, lo_y)
-		if cut && e.level > 0 {
-			lo_y = min(lo_y, cut_x)
-			hi_y = min(hi_y, cut_x)
-		}
-		x1, z1 := x + sz, z + sz
-		mx := max(x*x, x1*x1)
-		mz := max(z*z, z1*z1)
-		lo := [3]f32{x, lo_y - (mx + mz)*inv_2earth, z}
-		hi := [3]f32{x1, hi_y, z1}
-		if need_shadow && hi_y >= shadow_min_hi {
-			append(&shadow_items, Shadow_Item{idx = u32(idx), lo = lo, hi = hi, level = e.level, mask = e.child_mask})
-		}
-		if e.level > 0 && e.child_mask == 0 do continue
-		fr := classify_frustum(planes, lo, hi)
-		if fr == 0 do continue
-		cx := clamp(f32(0), lo.x, hi.x)
-		cz := clamp(f32(0), lo.z, hi.z)
-		nsq := cx*cx + cz*cz
-		bin := u8(31 - intrinsics.count_leading_zeros(u32(nsq) | 1))
-		bin_counts[bin] += 1
-		append(&vis_raw, Vis_Item{idx = u32(idx), lo = lo, hi = hi, near_sq = nsq, level = e.level, mask = e.child_mask, frustum = fr, bin = bin})
-	}
-
-	// Build all indirect draw commands upfront so every upload lands in one copy pass and
-	// every render pass issues one indirect draw per pipeline.
-	idx_cmds := make([dynamic]sdl.GPUIndexedIndirectDrawCommand, 0, 4096, context.temp_allocator)
-	cmds := make([dynamic]sdl.GPUIndirectDrawCommand, 0, 512, context.temp_allocator)
 	shadow_ranges: [4]Cmd_Range
 	shadow_cap_ranges: [4]Cmd_Range
-	g.shadow_layers = 0
-	if need_shadow {
-		min_level := CASCADE_MIN_LEVEL
-		WIDE :: 1.4
-		wide := [4][3]f32{fwd*tan_x*WIDE + right, fwd*tan_x*WIDE - right, fwd*tan_y*WIDE + up, fwd*tan_y*WIDE - up}
-		wide_light: [4]f32
-		wide_len: [4]f32
-		for p, pi in wide {
-			wide_light[pi] = max(linalg.dot(p, light), 0)
-			wide_len[pi] = linalg.length(p)
-		}
-		inv_ly := 1.0 / max(-light.y, 0.05)
-		abs_r := [3]f32{abs(l_right.x), abs(l_right.y), abs(l_right.z)}
-		abs_u := [3]f32{abs(l_up.x), abs(l_up.y), abs(l_up.z)}
-		lit_faces: u8
-		if sun.x > 0 do lit_faces |= 1
-		if sun.x < 0 do lit_faces |= 2
-		if sun.y > 0 do lit_faces |= 4
-		if sun.y < 0 do lit_faces |= 8
-		if sun.z > 0 do lit_faces |= 16
-		if sun.z < 0 do lit_faces |= 32
-		for r, i in radius {
-			if !redraw[i] do continue
-			g.shadow_layers += 1
-			wide_margin: [4]f32
-			for pi in 0..<4 do wide_margin[pi] = 0.07 * r * wide_len[pi]
-			cascade := Caster{
-				r = r, max_fall = 2*r, offset = offset[i],
-				l_right = l_right, l_up = l_up, abs_r = abs_r, abs_u = abs_u,
-				inv_ly = inv_ly, lowest = lowest, wide = wide,
-				wide_light = wide_light, wide_margin = wide_margin,
-			}
-			ml := u8(min_level[i])
-			first := u32(len(idx_cmds))
-			for &it in shadow_items {
-				if it.level < ml || !shades(cascade, it.lo, it.hi) do continue
-				c := w.ready_list[it.idx]
-				if it.level == 0 {
-					faces := [4]u8{lit_faces, 0 if v.bare else lit_faces, 0, 0}
-					g.shadow_quads += emit_item_cmds(&idx_cmds, c, faces, 2)
-				} else {
-					faces: [4]u8
-					force_all := it.level == ml
-					for q in 0..<4 {
-						if !force_all && (it.mask & (1 << uint(q))) == 0 do continue
-						qlo, qhi := quarter_box(it.lo, it.hi, q)
-						if shades(cascade, qlo, qhi) do faces[q] = lit_faces
-					}
-					g.shadow_quads += emit_item_cmds(&idx_cmds, c, faces, 4)
-				}
-			}
-			shadow_ranges[i] = {first, u32(len(idx_cmds)) - first}
-			if ml == 0 && cut {
-				cfirst := u32(len(idx_cmds))
-				for c in w.l0_list {
-					if c.cap_count == 0 do continue
-					x, z := f32(f64(c.key.x*CHUNK) - ex), f32(f64(c.key.z*CHUNK) - ez)
-					lo, hi := [3]f32{x, cut_x - 1, z}, [3]f32{x + CHUNK, cut_x, z + CHUNK}
-					if !shades(cascade, lo, hi) do continue
-					emit_indexed_run(&idx_cmds, c.cap_span.start*QUAD_PAGE, c.cap_count)
-					g.shadow_quads += int(c.cap_count)
-				}
-				shadow_cap_ranges[i] = {cfirst, u32(len(idx_cmds)) - cfirst}
-			}
-		}
-	}
-
-	// O(N) counting sort into front-to-back logarithmic distance buckets for Early-Z.
-	bin_off: [32]u32
-	acc := u32(0)
-	for b in 0..<32 {
-		bin_off[b] = acc
-		acc += bin_counts[b]
-	}
-	vis := make([]Vis_Item, len(vis_raw), context.temp_allocator)
-	for it in vis_raw {
-		pos := bin_off[it.bin]
-		bin_off[it.bin] = pos + 1
-		vis[pos] = it
-	}
-
-	lacy := make([dynamic]^Chunk, 0, 64, context.temp_allocator)
-	seen_l0 := make([dynamic]Vis_Item, 0, 128, context.temp_allocator)
-	LEAF_FAR_SQ :: f32(LEAF_FAR * LEAF_FAR)
-	terrain_first := u32(len(idx_cmds))
-	for &it in vis {
-		c := w.ready_list[it.idx]
-		if it.level == 0 {
-			append(&seen_l0, it)
-			toward := facing_eye(it.lo, it.hi)
-			if v.above {
-				faces := [4]u8{toward, 0 if v.bare else toward, 0, 0}
-				g.quads_drawn += emit_item_cmds(&idx_cmds, c, faces, 2)
-			} else if it.near_sq < LEAF_FAR_SQ {
-				g.quads_drawn += emit_part_cmds(&idx_cmds, c.quad_span.start*QUAD_PAGE, &c.ranges[0], toward)
-				if c.leaf_count > 0 do append(&lacy, c)
-			} else {
-				faces := [4]u8{toward, toward, 0, 0}
-				g.quads_drawn += emit_item_cmds(&idx_cmds, c, faces, 2)
-			}
-		} else {
-			faces: [4]u8
-			same_side := (it.lo.x >= 0 || it.hi.x <= 0) && (it.lo.z >= 0 || it.hi.z <= 0)
-			if it.frustum == 2 && same_side {
-				toward := facing_eye(it.lo, it.hi)
-				for q in 0..<4 do if it.mask & (1 << uint(q)) != 0 do faces[q] = toward
-			} else {
-				for q in 0..<4 {
-					if it.mask & (1 << uint(q)) == 0 do continue
-					qlo, qhi := quarter_box(it.lo, it.hi, q)
-					if it.frustum == 2 || !outside(planes, qlo, qhi) do faces[q] = facing_eye(qlo, qhi)
-				}
-			}
-			g.quads_drawn += emit_item_cmds(&idx_cmds, c, faces, 4)
-		}
-	}
-	terrain_range := Cmd_Range{terrain_first, u32(len(idx_cmds)) - terrain_first}
-
-	scene_cap_range: Cmd_Range
-	if cut {
-		cfirst := u32(len(idx_cmds))
-		for c in w.l0_list {
-			if c.cap_count == 0 do continue
-			x, z := f32(f64(c.key.x*CHUNK) - ex), f32(f64(c.key.z*CHUNK) - ez)
-			lo, hi := [3]f32{x, cut_x - 1, z}, [3]f32{x + CHUNK, cut_x, z + CHUNK}
-			lo.y -= (max(lo.x*lo.x, hi.x*hi.x) + max(lo.z*lo.z, hi.z*hi.z))*inv_2earth
-			if outside(planes, lo, hi) do continue
-			emit_indexed_run(&idx_cmds, c.cap_span.start*QUAD_PAGE, c.cap_count)
-			g.quads_drawn += int(c.cap_count)
-		}
-		scene_cap_range = {cfirst, u32(len(idx_cmds)) - cfirst}
-	}
-
-	// Outer + inner leaves are stored contiguously (parts 1 and 2): 1 indirect command per lacy chunk.
-	leaf_first := u32(len(idx_cmds))
-	for c in lacy {
-		emit_indexed_run(&idx_cmds, c.leaf_first, c.leaf_count)
-		g.quads_drawn += int(c.leaf_count)
-	}
-	leaf_range := Cmd_Range{leaf_first, u32(len(idx_cmds)) - leaf_first}
-
-	plant_first := u32(len(idx_cmds))
-	PLANT_FAR_SQ := f32(256*256 if v.above else 190*190)
-	MAX_INDEXED_PLANTS :: MAX_INDEXED_QUADS/2
-	for &it in seen_l0 {
-		c := w.ready_list[it.idx]
-		if c.plant_count == 0 do continue
-		nx := clamp(focus.x, it.lo.x, it.hi.x) - focus.x
-		nz := clamp(focus.z, it.lo.z, it.hi.z) - focus.z
-		if nx*nx + nz*nz > PLANT_FAR_SQ do continue
-		pos, rem := c.plant_span.start*QUAD_PAGE, c.plant_count
-		for rem > 0 {
-			n := min(rem, MAX_INDEXED_PLANTS)
-			append(&idx_cmds, sdl.GPUIndexedIndirectDrawCommand{
-				num_indices = n*12, num_instances = 1, first_index = 0, vertex_offset = i32(pos*8), first_instance = 0,
-			})
-			pos += n
-			rem -= n
-		}
-		g.plants_drawn += int(c.plant_count)
-	}
-	plant_range := Cmd_Range{plant_first, u32(len(idx_cmds)) - plant_first}
-
-	// Visible islands for river ribbons and falls.
+	terrain_range, scene_cap_range, leaf_range, plant_range, pool_range: Cmd_Range
+	calm_count := u32(0)
 	vis_islands := make([dynamic]^Formed, 0, len(formed), context.temp_allocator)
-	for &isl in formed {
-		if isl.ribbon == nil && isl.falls_count == 0 do continue
-		half := isl.region.size*0.5
-		ox, oz := f64(isl.region.origin.x), f64(isl.region.origin.y)
-		lo := [3]f32{f32(ox - half - ex), f32(-100 - ey), f32(oz - half - ez)}
-		hi := [3]f32{f32(ox + half - ex), f32(2200 - ey), f32(oz + half - ez)}
-		lo.y -= (max(lo.x*lo.x, hi.x*hi.x) + max(lo.z*lo.z, hi.z*hi.z))*inv_2earth
-		if !outside(planes, lo, hi) do append(&vis_islands, &isl)
-	}
+	g.shadow_layers = 0
 
-	pool_first := u32(len(cmds))
-	calm_quads := make([dynamic]Water_Quad, 0, 128, context.temp_allocator)
-	for &it in seen_l0 {
-		c := w.ready_list[it.idx]
-		if c.calm {
-			ox, oz := f32(c.key.x*CHUNK - eye_i.x), f32(c.key.z*CHUNK - eye_i.z)
-			append(&calm_quads, Water_Quad{
-				{{ox, SEA_SURFACE, oz}, {ox + CHUNK, SEA_SURFACE, oz}, {ox, SEA_SURFACE, oz + CHUNK}, {ox + CHUNK, SEA_SURFACE, oz + CHUNK}},
-				{CALM, CALM, CALM, CALM},
-			})
-			g.water_drawn += 1
-		} else if c.water_count > 0 {
-			append(&cmds, sdl.GPUIndirectDrawCommand{4, c.water_count, 0, c.water_span.start*WATER_PAGE})
-			g.water_drawn += int(c.water_count)
+	cmd_key := Cmd_Cache_Key{
+		eye = v.eye, focus = v.focus, yaw = v.yaw, pitch = v.pitch, tan_x = tan_x, tan_y = tan_y,
+		level = v.level, bare = v.bare, above = v.above,
+		meshes = w.meshes, volume = w.volume, water_ver = w.water.ver, cap_ver = g.cap_ver, island_ver = g.island_ver,
+	}
+	need_shadow := redraw != {}
+	if !need_shadow && g.cmd_cache.valid && g.cmd_cache.key == cmd_key {
+		terrain_range = g.cmd_cache.terrain_range
+		scene_cap_range = g.cmd_cache.scene_cap_range
+		leaf_range = g.cmd_cache.leaf_range
+		plant_range = g.cmd_cache.plant_range
+		pool_range = g.cmd_cache.pool_range
+		calm_count = g.cmd_cache.calm_count
+		g.quads_drawn = g.cmd_cache.quads_drawn
+		g.plants_drawn = g.cmd_cache.plants_drawn
+		g.water_drawn = g.cmd_cache.water_drawn
+		for idx in g.cmd_cache.vis_islands do append(&vis_islands, &formed[idx])
+	} else {
+		// Single cache-linear pass over compact 32-byte Cull_Entry array: frustum-culls the main
+		// view directly into 32 O(N) logarithmic front-to-back bins (no pointer chasing, no O(N log N)
+		// sort), and collects shadow candidates only on frames that actually redraw a cascade.
+		Vis_Item :: struct {
+			idx:      u32,
+			lo, hi:   [3]f32,
+			near_sq:  f32,
+			level:    u8,
+			mask:     u8,
+			frustum:  u8,   // 1 = intersecting, 2 = strictly inside
+			bin:      u8,
 		}
-	}
-	for isl in vis_islands do if isl.falls_count > 0 {
-		append(&cmds, sdl.GPUIndirectDrawCommand{4, isl.falls_count, 0, isl.falls_span.start*WATER_PAGE})
-	}
-	pool_range := Cmd_Range{pool_first, u32(len(cmds)) - pool_first}
+		Shadow_Item :: struct {
+			idx:    u32,
+			lo, hi: [3]f32,
+			level:  u8,
+			mask:   u8,
+		}
+		planes := [4][3]f32{fwd*tan_x + right, fwd*tan_x - right, fwd*tan_y + up, fwd*tan_y - up}
+		shadow_min_hi := f32(SEA_SURFACE - DARK - v.eye.y)
+		inv_2earth :: f32(1.0 / (2.0 * EARTH))
+		vis_raw := make([dynamic]Vis_Item, 0, len(w.cull_list)/2 + 16, context.temp_allocator)
+		shadow_items := make([dynamic]Shadow_Item, 0, len(w.cull_list) if need_shadow else 0, context.temp_allocator)
+		bin_counts: [32]u32
+		lowest := f32(0)
+		ex, ey, ez := v.eye.x, v.eye.y, v.eye.z
+		cut_x := f.cut.x
 
-	if len(idx_cmds) > 0 {
-		if len(idx_cmds) > g.idx_ind_cap {
-			append(&g.old_dyn[g.dyn_slot], g.idx_indirect)
-			for g.idx_ind_cap < len(idx_cmds) do g.idx_ind_cap *= 2
-			g.idx_indirect = sdl.CreateGPUBuffer(g.dev, {usage = {.INDIRECT}, size = u32(g.idx_ind_cap*size_of(sdl.GPUIndexedIndirectDrawCommand))})
+		for e, idx in w.cull_list {
+			if e.quad_count == 0 do continue
+			if e.level == 0 && f64(e.y_lo) >= v.level do continue
+			x := f32(f64(e.wx) - ex)
+			z := f32(f64(e.wz) - ez)
+			sz := f32(e.size)
+			lo_y := f32(f64(e.y_lo) - ey)
+			hi_y := f32(f64(e.y_hi) - ey)
+			lowest = min(lowest, lo_y)
+			if cut && e.level > 0 {
+				lo_y = min(lo_y, cut_x)
+				hi_y = min(hi_y, cut_x)
+			}
+			x1, z1 := x + sz, z + sz
+			mx := max(x*x, x1*x1)
+			mz := max(z*z, z1*z1)
+			lo := [3]f32{x, lo_y - (mx + mz)*inv_2earth, z}
+			hi := [3]f32{x1, hi_y, z1}
+			if need_shadow && hi_y >= shadow_min_hi {
+				append(&shadow_items, Shadow_Item{idx = u32(idx), lo = lo, hi = hi, level = e.level, mask = e.child_mask})
+			}
+			if e.level > 0 && e.child_mask == 0 do continue
+			fr := classify_frustum(planes, lo, hi)
+			if fr == 0 do continue
+			cx := clamp(f32(0), lo.x, hi.x)
+			cz := clamp(f32(0), lo.z, hi.z)
+			nsq := cx*cx + cz*cz
+			bin := u8(31 - intrinsics.count_leading_zeros(u32(nsq) | 1))
+			bin_counts[bin] += 1
+			append(&vis_raw, Vis_Item{idx = u32(idx), lo = lo, hi = hi, near_sq = nsq, level = e.level, mask = e.child_mask, frustum = fr, bin = bin})
 		}
-		upload_buf(&g.uploads, g.idx_indirect, 0, raw_data(idx_cmds), u32(len(idx_cmds)*size_of(sdl.GPUIndexedIndirectDrawCommand)), true)
-	}
-	if len(cmds) > 0 {
-		if len(cmds) > g.indirect_cap {
-			append(&g.old_dyn[g.dyn_slot], g.indirect)
-			for g.indirect_cap < len(cmds) do g.indirect_cap *= 2
-			g.indirect = sdl.CreateGPUBuffer(g.dev, {usage = {.INDIRECT}, size = u32(g.indirect_cap*size_of(sdl.GPUIndirectDrawCommand))})
+
+		// On-demand cut-cap tracking: collect only visible / shadow-casting L0 chunks, build stale
+		// caps in parallel, and batch-upload all active caps in 2 UploadToGPUBuffer calls total.
+		cap_tag := make([]i32, len(w.l0_list) if cut else 0, context.temp_allocator)
+		for &t in cap_tag do t = -1
+		need_caps := make([dynamic]^Chunk, 0, 64 if cut else 0, context.temp_allocator)
+		shadow_cap_chunks: [2][dynamic]int
+		scene_cap_chunks := make([dynamic]int, 0, 64 if cut else 0, context.temp_allocator)
+		add_cap_chunk :: #force_inline proc(cap_tag: []i32, need_caps: ^[dynamic]^Chunk, c: ^Chunk) -> int {
+			if cap_tag[c.l0_idx] < 0 {
+				cap_tag[c.l0_idx] = i32(len(need_caps))
+				append(need_caps, c)
+			}
+			return int(cap_tag[c.l0_idx])
 		}
-		upload_buf(&g.uploads, g.indirect, 0, raw_data(cmds), u32(len(cmds)*size_of(sdl.GPUIndirectDrawCommand)), true)
-	}
-	if len(calm_quads) > 0 {
-		if len(calm_quads) > g.calm_cap {
-			append(&g.old_dyn[g.dyn_slot], g.calm_buf, g.calm_origins)
-			for g.calm_cap < len(calm_quads) do g.calm_cap *= 2
-			g.calm_buf = sdl.CreateGPUBuffer(g.dev, {usage = {.VERTEX}, size = u32(g.calm_cap*size_of(Water_Quad))})
-			g.calm_origins = sdl.CreateGPUBuffer(g.dev, {usage = {.GRAPHICS_STORAGE_READ}, size = u32(((g.calm_cap + int(WATER_PAGE) - 1)/int(WATER_PAGE))*size_of([4]i32))})
+
+		// Build all indirect draw commands upfront so every upload lands in one copy pass and
+		// every render pass issues one indirect draw per pipeline.
+		idx_cmds := make([dynamic]sdl.GPUIndexedIndirectDrawCommand, 0, 4096, context.temp_allocator)
+		cmds := make([dynamic]sdl.GPUIndirectDrawCommand, 0, 512, context.temp_allocator)
+		if need_shadow {
+			min_level := CASCADE_MIN_LEVEL
+			WIDE :: 1.4
+			wide := [4][3]f32{fwd*tan_x*WIDE + right, fwd*tan_x*WIDE - right, fwd*tan_y*WIDE + up, fwd*tan_y*WIDE - up}
+			wide_light: [4]f32
+			wide_len: [4]f32
+			for p, pi in wide {
+				wide_light[pi] = max(linalg.dot(p, light), 0)
+				wide_len[pi] = linalg.length(p)
+			}
+			inv_ly := 1.0 / max(-light.y, 0.05)
+			abs_r := [3]f32{abs(l_right.x), abs(l_right.y), abs(l_right.z)}
+			abs_u := [3]f32{abs(l_up.x), abs(l_up.y), abs(l_up.z)}
+			lit_faces: u8
+			if sun.x > 0 do lit_faces |= 1
+			if sun.x < 0 do lit_faces |= 2
+			if sun.y > 0 do lit_faces |= 4
+			if sun.y < 0 do lit_faces |= 8
+			if sun.z > 0 do lit_faces |= 16
+			if sun.z < 0 do lit_faces |= 32
+			for r, i in radius {
+				if !redraw[i] do continue
+				g.shadow_layers += 1
+				wide_margin: [4]f32
+				for pi in 0..<4 do wide_margin[pi] = 0.07 * r * wide_len[pi]
+				cascade := Caster{
+					r = r, max_fall = 2*r, offset = offset[i],
+					l_right = l_right, l_up = l_up, abs_r = abs_r, abs_u = abs_u,
+					inv_ly = inv_ly, lowest = lowest, wide = wide,
+					wide_light = wide_light, wide_margin = wide_margin,
+				}
+				ml := u8(min_level[i])
+				first := u32(len(idx_cmds))
+				for &it in shadow_items {
+					if it.level < ml || !shades(cascade, it.lo, it.hi) do continue
+					c := w.ready_list[it.idx]
+					if it.level == 0 {
+						faces := [4]u8{lit_faces, 0 if v.bare else lit_faces, 0, 0}
+						g.shadow_quads += emit_item_cmds(&idx_cmds, c, faces, 2)
+					} else {
+						faces: [4]u8
+						force_all := it.level == ml
+						for q in 0..<4 {
+							if !force_all && (it.mask & (1 << uint(q))) == 0 do continue
+							qlo, qhi := quarter_box(it.lo, it.hi, q)
+							if shades(cascade, qlo, qhi) do faces[q] = lit_faces
+						}
+						g.shadow_quads += emit_item_cmds(&idx_cmds, c, faces, 4)
+					}
+				}
+				shadow_ranges[i] = {first, u32(len(idx_cmds)) - first}
+				if ml == 0 && cut {
+					shadow_cap_chunks[i] = make([dynamic]int, 0, 64, context.temp_allocator)
+					for c in w.l0_list {
+						if len(c.blocks) == 0 || i32(v.level) - 1 - c.y_base >= c.h do continue
+						x, z := f32(f64(c.key.x*CHUNK) - ex), f32(f64(c.key.z*CHUNK) - ez)
+						lo, hi := [3]f32{x, cut_x - 1, z}, [3]f32{x + CHUNK, cut_x, z + CHUNK}
+						if !shades(cascade, lo, hi) do continue
+						append(&shadow_cap_chunks[i], add_cap_chunk(cap_tag, &need_caps, c))
+					}
+				}
+			}
 		}
-		upload_buf(&g.uploads, g.calm_buf, 0, raw_data(calm_quads), u32(len(calm_quads)*size_of(Water_Quad)), true)
-		pages := (len(calm_quads) + int(WATER_PAGE) - 1)/int(WATER_PAGE)
-		calm_orgs := make([][4]i32, pages, context.temp_allocator)
-		for &o in calm_orgs do o = {eye_i.x, 0, eye_i.z, 1}
-		upload_buf(&g.uploads, g.calm_origins, 0, raw_data(calm_orgs), u32(pages*size_of([4]i32)), true)
+
+		// O(N) counting sort into front-to-back logarithmic distance buckets for Early-Z.
+		bin_off: [32]u32
+		acc := u32(0)
+		for b in 0..<32 {
+			bin_off[b] = acc
+			acc += bin_counts[b]
+		}
+		vis := make([]Vis_Item, len(vis_raw), context.temp_allocator)
+		for it in vis_raw {
+			pos := bin_off[it.bin]
+			bin_off[it.bin] = pos + 1
+			vis[pos] = it
+		}
+
+		lacy := make([dynamic]^Chunk, 0, 64, context.temp_allocator)
+		seen_l0 := make([dynamic]Vis_Item, 0, 128, context.temp_allocator)
+		LEAF_FAR_SQ :: f32(LEAF_FAR * LEAF_FAR)
+		terrain_first := u32(len(idx_cmds))
+		for &it in vis {
+			c := w.ready_list[it.idx]
+			if it.level == 0 {
+				append(&seen_l0, it)
+				toward := facing_eye(it.lo, it.hi)
+				if v.above {
+					faces := [4]u8{toward, 0 if v.bare else toward, 0, 0}
+					g.quads_drawn += emit_item_cmds(&idx_cmds, c, faces, 2)
+				} else if it.near_sq < LEAF_FAR_SQ {
+					g.quads_drawn += emit_part_cmds(&idx_cmds, c, 0, toward)
+					if c.leaf_count > 0 do append(&lacy, c)
+				} else {
+					faces := [4]u8{toward, toward, 0, 0}
+					g.quads_drawn += emit_item_cmds(&idx_cmds, c, faces, 2)
+				}
+			} else {
+				faces: [4]u8
+				same_side := (it.lo.x >= 0 || it.hi.x <= 0) && (it.lo.z >= 0 || it.hi.z <= 0)
+				if it.frustum == 2 && same_side {
+					toward := facing_eye(it.lo, it.hi)
+					for q in 0..<4 do if it.mask & (1 << uint(q)) != 0 do faces[q] = toward
+				} else {
+					for q in 0..<4 {
+						if it.mask & (1 << uint(q)) == 0 do continue
+						qlo, qhi := quarter_box(it.lo, it.hi, q)
+						if it.frustum == 2 || !outside(planes, qlo, qhi) do faces[q] = facing_eye(qlo, qhi)
+					}
+				}
+				g.quads_drawn += emit_item_cmds(&idx_cmds, c, faces, 4)
+			}
+		}
+		terrain_range = Cmd_Range{terrain_first, u32(len(idx_cmds)) - terrain_first}
+
+		if cut {
+			cap_level := i32(v.level)
+			for c in w.l0_list {
+				if len(c.blocks) == 0 || cap_level - 1 - c.y_base >= c.h do continue
+				x, z := f32(f64(c.key.x*CHUNK) - ex), f32(f64(c.key.z*CHUNK) - ez)
+				lo, hi := [3]f32{x, cut_x - 1, z}, [3]f32{x + CHUNK, cut_x, z + CHUNK}
+				lo.y -= (max(lo.x*lo.x, hi.x*hi.x) + max(lo.z*lo.z, hi.z*hi.z))*inv_2earth
+				if outside(planes, lo, hi) do continue
+				append(&scene_cap_chunks, add_cap_chunk(cap_tag, &need_caps, c))
+			}
+			if len(need_caps) > 0 {
+				stale_caps := make([dynamic]^Chunk, 0, len(need_caps), context.temp_allocator)
+				for c in need_caps {
+					if c.cap_level != cap_level || c.cap_bare != v.bare || c.cap_built != c.cap_ver {
+						append(&stale_caps, c)
+					}
+				}
+				if len(stale_caps) > 0 {
+					caps_build_stale(stale_caps[:], cap_level, v.bare)
+					g.cap_ver += 1
+				}
+				// Pack all active cap chunks into page-aligned slots and upload in 2 ops total.
+				cap_page_start := make([]u32, len(need_caps), context.temp_allocator)
+				total_pages := u32(0)
+				for c, ci in need_caps {
+					cap_page_start[ci] = total_pages
+					n := u32(len(c.cap_quads))
+					if n > 0 do total_pages += (n + QUAD_PAGE - 1) / QUAD_PAGE
+				}
+				if total_pages > 0 {
+					if int(total_pages) > g.cap_cap {
+						append(&g.old_dyn[g.dyn_slot], g.cap_buf, g.cap_origins)
+						for g.cap_cap < int(total_pages) do g.cap_cap *= 2
+						g.cap_buf = sdl.CreateGPUBuffer(g.dev, {usage = {.VERTEX, .GRAPHICS_STORAGE_READ}, size = u32(g.cap_cap)*QUAD_PAGE*size_of(Quad)})
+						g.cap_origins = sdl.CreateGPUBuffer(g.dev, {usage = {.GRAPHICS_STORAGE_READ}, size = u32(g.cap_cap)*size_of([4]i32)})
+					}
+					quad_bytes := total_pages*QUAD_PAGE*size_of(Quad)
+					q_off := upload_stage(&g.uploads, nil, quad_bytes)
+					q_dst := (cast([^]Quad)g.uploads.mapped[q_off:])[:total_pages*QUAD_PAGE]
+					org_bytes := total_pages*size_of([4]i32)
+					o_off := upload_stage(&g.uploads, nil, org_bytes)
+					o_dst := (cast([^][4]i32)g.uploads.mapped[o_off:])[:total_pages]
+					for c, ci in need_caps {
+						n := u32(len(c.cap_quads))
+						if n == 0 do continue
+						p0 := cap_page_start[ci]
+						pages := (n + QUAD_PAGE - 1) / QUAD_PAGE
+						copy(q_dst[p0*QUAD_PAGE:], c.cap_quads)
+						org := [4]i32{c.key.x*CHUNK, c.y_base, c.key.z*CHUNK, 1}
+						for p in p0..<p0 + pages do o_dst[p] = org
+					}
+					append(&g.uploads.ops,
+						Copy_Op{kind = .Upload_Buf_Cycle, src_off = q_off, dst_buf = g.cap_buf, dst_off = 0, size = quad_bytes},
+						Copy_Op{kind = .Upload_Buf_Cycle, src_off = o_off, dst_buf = g.cap_origins, dst_off = 0, size = org_bytes},
+					)
+					for si in 0..<2 {
+						if len(shadow_cap_chunks[si]) == 0 do continue
+						cfirst := u32(len(idx_cmds))
+						for ci in shadow_cap_chunks[si] {
+							n := u32(len(need_caps[ci].cap_quads))
+							if n == 0 do continue
+							emit_indexed_run(&idx_cmds, cap_page_start[ci]*QUAD_PAGE, n)
+							g.shadow_quads += int(n)
+						}
+						shadow_cap_ranges[si] = {cfirst, u32(len(idx_cmds)) - cfirst}
+					}
+					cfirst := u32(len(idx_cmds))
+					for ci in scene_cap_chunks {
+						n := u32(len(need_caps[ci].cap_quads))
+						if n == 0 do continue
+						emit_indexed_run(&idx_cmds, cap_page_start[ci]*QUAD_PAGE, n)
+						g.quads_drawn += int(n)
+					}
+					scene_cap_range = {cfirst, u32(len(idx_cmds)) - cfirst}
+				}
+			}
+		}
+
+		// Outer + inner leaves are stored contiguously (parts 1 and 2): 1 indirect command per lacy chunk.
+		leaf_first := u32(len(idx_cmds))
+		for c in lacy {
+			emit_indexed_run(&idx_cmds, c.leaf_first, c.leaf_count)
+			g.quads_drawn += int(c.leaf_count)
+		}
+		leaf_range = Cmd_Range{leaf_first, u32(len(idx_cmds)) - leaf_first}
+
+		plant_first := u32(len(idx_cmds))
+		PLANT_FAR_SQ := f32(256*256 if v.above else 190*190)
+		MAX_INDEXED_PLANTS :: MAX_INDEXED_QUADS/2
+		for &it in seen_l0 {
+			c := w.ready_list[it.idx]
+			if c.plant_count == 0 do continue
+			nx := clamp(focus.x, it.lo.x, it.hi.x) - focus.x
+			nz := clamp(focus.z, it.lo.z, it.hi.z) - focus.z
+			if nx*nx + nz*nz > PLANT_FAR_SQ do continue
+			pos, rem := c.plant_span.start*QUAD_PAGE, c.plant_count
+			for rem > 0 {
+				n := min(rem, MAX_INDEXED_PLANTS)
+				append(&idx_cmds, sdl.GPUIndexedIndirectDrawCommand{
+					num_indices = n*12, num_instances = 1, first_index = 0, vertex_offset = i32(pos*8), first_instance = 0,
+				})
+				pos += n
+				rem -= n
+			}
+			g.plants_drawn += int(c.plant_count)
+		}
+		plant_range = Cmd_Range{plant_first, u32(len(idx_cmds)) - plant_first}
+
+		// Visible islands for river ribbons and falls.
+		clear(&g.cmd_cache.vis_islands)
+		for &isl, ii in formed {
+			if isl.ribbon == nil && isl.falls_count == 0 do continue
+			half := isl.region.size*0.5
+			ox, oz := f64(isl.region.origin.x), f64(isl.region.origin.y)
+			lo := [3]f32{f32(ox - half - ex), f32(-100 - ey), f32(oz - half - ez)}
+			hi := [3]f32{f32(ox + half - ex), f32(2200 - ey), f32(oz + half - ez)}
+			lo.y -= (max(lo.x*lo.x, hi.x*hi.x) + max(lo.z*lo.z, hi.z*hi.z))*inv_2earth
+			if !outside(planes, lo, hi) {
+				append(&vis_islands, &isl)
+				append(&g.cmd_cache.vis_islands, ii)
+			}
+		}
+
+		pool_first := u32(len(cmds))
+		calm_quads := make([dynamic]Water_Quad, 0, 128, context.temp_allocator)
+		for &it in seen_l0 {
+			c := w.ready_list[it.idx]
+			if c.calm {
+				ox, oz := f32(c.key.x*CHUNK - eye_i.x), f32(c.key.z*CHUNK - eye_i.z)
+				append(&calm_quads, Water_Quad{
+					{{ox, SEA_SURFACE, oz}, {ox + CHUNK, SEA_SURFACE, oz}, {ox, SEA_SURFACE, oz + CHUNK}, {ox + CHUNK, SEA_SURFACE, oz + CHUNK}},
+					{CALM, CALM, CALM, CALM},
+				})
+				g.water_drawn += 1
+			} else if c.water_count > 0 {
+				append(&cmds, sdl.GPUIndirectDrawCommand{4, c.water_count, 0, c.water_span.start*WATER_PAGE})
+				g.water_drawn += int(c.water_count)
+			}
+		}
+		for isl in vis_islands do if isl.falls_count > 0 {
+			append(&cmds, sdl.GPUIndirectDrawCommand{4, isl.falls_count, 0, isl.falls_span.start*WATER_PAGE})
+		}
+		pool_range = Cmd_Range{pool_first, u32(len(cmds)) - pool_first}
+		calm_count = u32(len(calm_quads))
+
+		if len(idx_cmds) > 0 {
+			if len(idx_cmds) > g.idx_ind_cap {
+				append(&g.old_dyn[g.dyn_slot], g.idx_indirect)
+				for g.idx_ind_cap < len(idx_cmds) do g.idx_ind_cap *= 2
+				g.idx_indirect = sdl.CreateGPUBuffer(g.dev, {usage = {.INDIRECT}, size = u32(g.idx_ind_cap*size_of(sdl.GPUIndexedIndirectDrawCommand))})
+			}
+			upload_buf(&g.uploads, g.idx_indirect, 0, raw_data(idx_cmds), u32(len(idx_cmds)*size_of(sdl.GPUIndexedIndirectDrawCommand)), true)
+		}
+		if len(cmds) > 0 {
+			if len(cmds) > g.indirect_cap {
+				append(&g.old_dyn[g.dyn_slot], g.indirect)
+				for g.indirect_cap < len(cmds) do g.indirect_cap *= 2
+				g.indirect = sdl.CreateGPUBuffer(g.dev, {usage = {.INDIRECT}, size = u32(g.indirect_cap*size_of(sdl.GPUIndirectDrawCommand))})
+			}
+			upload_buf(&g.uploads, g.indirect, 0, raw_data(cmds), u32(len(cmds)*size_of(sdl.GPUIndirectDrawCommand)), true)
+		}
+		if len(calm_quads) > 0 {
+			if len(calm_quads) > g.calm_cap {
+				append(&g.old_dyn[g.dyn_slot], g.calm_buf, g.calm_origins)
+				for g.calm_cap < len(calm_quads) do g.calm_cap *= 2
+				g.calm_buf = sdl.CreateGPUBuffer(g.dev, {usage = {.VERTEX}, size = u32(g.calm_cap*size_of(Water_Quad))})
+				g.calm_origins = sdl.CreateGPUBuffer(g.dev, {usage = {.GRAPHICS_STORAGE_READ}, size = u32(((g.calm_cap + int(WATER_PAGE) - 1)/int(WATER_PAGE))*size_of([4]i32))})
+			}
+			upload_buf(&g.uploads, g.calm_buf, 0, raw_data(calm_quads), u32(len(calm_quads)*size_of(Water_Quad)), true)
+			pages := (len(calm_quads) + int(WATER_PAGE) - 1)/int(WATER_PAGE)
+			calm_orgs := make([][4]i32, pages, context.temp_allocator)
+			for &o in calm_orgs do o = {eye_i.x, 0, eye_i.z, 1}
+			upload_buf(&g.uploads, g.calm_origins, 0, raw_data(calm_orgs), u32(pages*size_of([4]i32)), true)
+		}
+
+		g.cmd_cache.valid = true
+		g.cmd_cache.key = cmd_key
+		g.cmd_cache.terrain_range = terrain_range
+		g.cmd_cache.scene_cap_range = scene_cap_range
+		g.cmd_cache.leaf_range = leaf_range
+		g.cmd_cache.plant_range = plant_range
+		g.cmd_cache.pool_range = pool_range
+		g.cmd_cache.calm_count = calm_count
+		g.cmd_cache.quads_drawn = g.quads_drawn
+		g.cmd_cache.plants_drawn = g.plants_drawn
+		g.cmd_cache.water_drawn = g.water_drawn
 	}
 
 	// Execute all world, water, plant, island, cap, box, calm and indirect uploads in ONE copy pass.
@@ -1297,7 +1497,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	// Sun shadows.
 	idx_bind := sdl.GPUBufferBinding{buffer = g.quad_indices}
 	t_sbufs := [2]^sdl.GPUBuffer{g.terrain_arena.buf, g.terrain_arena.origins}
-	c_sbufs := [2]^sdl.GPUBuffer{g.cap_arena.buf, g.cap_arena.origins}
+	c_sbufs := [2]^sdl.GPUBuffer{g.cap_buf, g.cap_origins}
 	if redraw != {} {
 		for i in 0..<4 {
 			if !redraw[i] do continue
@@ -1327,13 +1527,24 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	lifted := sdl.GPUTextureSamplerBinding{near.lifted, g.linear}
 	seen := sdl.GPUTextureSamplerBinding{g.clouds, g.linear}
 	if !v.above {
-		sdl.PushGPUFragmentUniformData(cmd, 0, &f, size_of(f))
-		to_clouds := sdl.GPUColorTargetInfo{texture = g.clouds, load_op = .DONT_CARE, store_op = .STORE}
-		pass := sdl.BeginGPURenderPass(cmd, &to_clouds, 1, nil)
-		sdl.BindGPUGraphicsPipeline(pass, g.cloud_pipe)
-		sdl.BindGPUFragmentSamplers(pass, 0, &lifted, 1)
-		sdl.DrawGPUPrimitives(pass, 3, 1, 0, 0)
-		sdl.EndGPURenderPass(pass)
+		ckey := Cloud_Cache_Key{
+			cam_y = f.cam.y, cam_r = f.cam_r, cam_u = f.cam_u, cam_f = f.cam_f,
+			cloud = f.cloud, weather = f.weather,
+			sky_zenith = f.sky_zenith, sky_horizon = f.sky_horizon, sky_misc = f.sky_misc,
+			sun = f.sun.xyz, sunlight = f.sunlight.xyz, skylight = f.skylight.xyz,
+			w = g.w, h = g.h, lifted = near.lifted,
+		}
+		if !g.cloud_valid || g.cloud_key != ckey {
+			sdl.PushGPUFragmentUniformData(cmd, 0, &f, size_of(f))
+			to_clouds := sdl.GPUColorTargetInfo{texture = g.clouds, load_op = .DONT_CARE, store_op = .STORE}
+			pass := sdl.BeginGPURenderPass(cmd, &to_clouds, 1, nil)
+			sdl.BindGPUGraphicsPipeline(pass, g.cloud_pipe)
+			sdl.BindGPUFragmentSamplers(pass, 0, &lifted, 1)
+			sdl.DrawGPUPrimitives(pass, 3, 1, 0, 0)
+			sdl.EndGPURenderPass(pass)
+			g.cloud_key = ckey
+			g.cloud_valid = true
+		}
 	}
 
 	// The scene.
@@ -1349,29 +1560,32 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	sdl.PushGPUFragmentUniformData(cmd, 0, &f, size_of(f))
 
 	terrain_bindings := [4]sdl.GPUTextureSamplerBinding{{g.shadow, g.shadow_sampler}, {g.blocks, g.block_sampler}, lifted, seen}
-	if terrain_range.count > 0 || scene_cap_range.count > 0 {
-		// Depth-only prepass: fills reversed-Z depth at full raster speed with zero fragment work.
-		sdl.BindGPUGraphicsPipeline(pass, g.depth_pre)
+	idx_bound := false
+	if terrain_range.count > 0 || scene_cap_range.count > 0 || leaf_range.count > 0 {
 		sdl.BindGPUIndexBuffer(pass, idx_bind, ._32BIT)
-		if terrain_range.count > 0 {
+		idx_bound = true
+		// Opaque-core leaf prepass: writes depth for fully opaque leaf interior pixels (cut >= 0.99),
+		// rejecting hidden back leaf layers and terrain hidden under near tree crowns.
+		if leaf_range.count > 0 {
+			sdl.BindGPUGraphicsPipeline(pass, g.leaf_pre)
+			block_binding := sdl.GPUTextureSamplerBinding{g.blocks, g.block_sampler}
+			sdl.BindGPUFragmentSamplers(pass, 0, &block_binding, 1)
 			sdl.BindGPUVertexStorageBuffers(pass, 0, &t_sbufs[0], 2)
-			sdl.DrawGPUIndexedPrimitivesIndirect(pass, g.idx_indirect, terrain_range.first*size_of(sdl.GPUIndexedIndirectDrawCommand), terrain_range.count)
-		}
-		if scene_cap_range.count > 0 {
-			sdl.BindGPUVertexStorageBuffers(pass, 0, &c_sbufs[0], 2)
-			sdl.DrawGPUIndexedPrimitivesIndirect(pass, g.idx_indirect, scene_cap_range.first*size_of(sdl.GPUIndexedIndirectDrawCommand), scene_cap_range.count)
+			sdl.DrawGPUIndexedPrimitivesIndirect(pass, g.idx_indirect, leaf_range.first*size_of(sdl.GPUIndexedIndirectDrawCommand), leaf_range.count)
 		}
 
-		// Opaque colour pass: exact 1.0x overdraw via EQUAL depth test.
-		sdl.BindGPUGraphicsPipeline(pass, g.terrain)
-		sdl.BindGPUFragmentSamplers(pass, 0, &terrain_bindings[0], 4)
-		if terrain_range.count > 0 {
-			sdl.BindGPUVertexStorageBuffers(pass, 0, &t_sbufs[0], 2)
-			sdl.DrawGPUIndexedPrimitivesIndirect(pass, g.idx_indirect, terrain_range.first*size_of(sdl.GPUIndexedIndirectDrawCommand), terrain_range.count)
-		}
-		if scene_cap_range.count > 0 {
-			sdl.BindGPUVertexStorageBuffers(pass, 0, &c_sbufs[0], 2)
-			sdl.DrawGPUIndexedPrimitivesIndirect(pass, g.idx_indirect, scene_cap_range.first*size_of(sdl.GPUIndexedIndirectDrawCommand), scene_cap_range.count)
+		// Opaque terrain drawn front-to-back in 32 distance bins for hardware Early-Z in a single pass.
+		if terrain_range.count > 0 || scene_cap_range.count > 0 {
+			sdl.BindGPUGraphicsPipeline(pass, g.terrain)
+			sdl.BindGPUFragmentSamplers(pass, 0, &terrain_bindings[0], 4)
+			if terrain_range.count > 0 {
+				sdl.BindGPUVertexStorageBuffers(pass, 0, &t_sbufs[0], 2)
+				sdl.DrawGPUIndexedPrimitivesIndirect(pass, g.idx_indirect, terrain_range.first*size_of(sdl.GPUIndexedIndirectDrawCommand), terrain_range.count)
+			}
+			if scene_cap_range.count > 0 {
+				sdl.BindGPUVertexStorageBuffers(pass, 0, &c_sbufs[0], 2)
+				sdl.DrawGPUIndexedPrimitivesIndirect(pass, g.idx_indirect, scene_cap_range.first*size_of(sdl.GPUIndexedIndirectDrawCommand), scene_cap_range.count)
+			}
 		}
 	}
 
@@ -1379,7 +1593,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	if leaf_range.count > 0 {
 		sdl.BindGPUGraphicsPipeline(pass, g.leaf)
 		sdl.BindGPUFragmentSamplers(pass, 0, &terrain_bindings[0], 4)
-		sdl.BindGPUIndexBuffer(pass, idx_bind, ._32BIT)
+		if !idx_bound { sdl.BindGPUIndexBuffer(pass, idx_bind, ._32BIT); idx_bound = true }
 		sdl.BindGPUVertexStorageBuffers(pass, 0, &t_sbufs[0], 2)
 		sdl.DrawGPUIndexedPrimitivesIndirect(pass, g.idx_indirect, leaf_range.first*size_of(sdl.GPUIndexedIndirectDrawCommand), leaf_range.count)
 	}
@@ -1389,7 +1603,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 		sdl.BindGPUGraphicsPipeline(pass, g.plant)
 		plant_bindings := [4]sdl.GPUTextureSamplerBinding{{g.shadow, g.shadow_sampler}, {g.plant_pics, g.plant_sampler}, lifted, seen}
 		sdl.BindGPUFragmentSamplers(pass, 0, &plant_bindings[0], 4)
-		sdl.BindGPUIndexBuffer(pass, idx_bind, ._32BIT)
+		if !idx_bound { sdl.BindGPUIndexBuffer(pass, idx_bind, ._32BIT); idx_bound = true }
 		p_sbufs := [2]^sdl.GPUBuffer{g.plant_arena.buf, g.plant_arena.origins}
 		sdl.BindGPUVertexStorageBuffers(pass, 0, &p_sbufs[0], 2)
 		sdl.DrawGPUIndexedPrimitivesIndirect(pass, g.idx_indirect, plant_range.first*size_of(sdl.GPUIndexedIndirectDrawCommand), plant_range.count)
@@ -1412,7 +1626,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	// Beyond that the rivers and the sea are drawn whole, giving way wherever the mask says
 	// a chunk has simulated water.
 	water_bindings := [4]sdl.GPUTextureSamplerBinding{{w.water.mask, g.linear}, lifted, seen, {g.shadow, g.shadow_sampler}}
-	if pool_range.count > 0 || len(calm_quads) > 0 {
+	if pool_range.count > 0 || calm_count > 0 {
 		sdl.BindGPUGraphicsPipeline(pass, g.pool)
 		sdl.BindGPUFragmentSamplers(pass, 0, &water_bindings[0], 4)
 		if pool_range.count > 0 {
@@ -1422,12 +1636,12 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 			sdl.BindGPUVertexStorageBuffers(pass, 0, &w_org, 1)
 			sdl.DrawGPUPrimitivesIndirect(pass, g.indirect, pool_range.first*size_of(sdl.GPUIndirectDrawCommand), pool_range.count)
 		}
-		if len(calm_quads) > 0 {
+		if calm_count > 0 {
 			cb := sdl.GPUBufferBinding{buffer = g.calm_buf}
 			co := g.calm_origins
 			sdl.BindGPUVertexBuffers(pass, 0, &cb, 1)
 			sdl.BindGPUVertexStorageBuffers(pass, 0, &co, 1)
-			sdl.DrawGPUPrimitives(pass, 4, u32(len(calm_quads)), 0, 0)
+			sdl.DrawGPUPrimitives(pass, 4, calm_count, 0, 0)
 		}
 	}
 

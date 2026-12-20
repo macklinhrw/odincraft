@@ -233,13 +233,52 @@ water_at :: proc(wt: ^Water, x, z: f64) -> (floor, depth: f32, ok: bool) {
 	return wt.floor[i], wt.depth[i], wt.floor[i] < WALL/2
 }
 
+Creature_Pose_Cache :: struct {
+	valid:        bool,
+	eye:          [3]f64,
+	clock:        f64,
+	hour, day:    f32,
+	water_ver:    int,
+	formed_count: int,
+	boxes:        [dynamic]Box,
+}
+creature_pose_cache: Creature_Pose_Cache
+
 // The boxes of every animal near enough to see, posed for the clock, from the eye: those of each
 // formed island whose region lies within a bird's reach.
 creatures_pose :: proc(eye: [3]f64, clock: f64, dt, hour, day: f32, wt: ^Water) -> []Box {
+	fc := 0
+	for &f in formed do if is_formed(&f) do fc += 1
+	if creature_pose_cache.valid &&
+	   creature_pose_cache.eye == eye &&
+	   creature_pose_cache.clock == clock &&
+	   creature_pose_cache.hour == hour &&
+	   creature_pose_cache.day == day &&
+	   creature_pose_cache.water_ver == wt.ver &&
+	   creature_pose_cache.formed_count == fc {
+		out := make([]Box, len(creature_pose_cache.boxes), context.temp_allocator)
+		copy(out, creature_pose_cache.boxes[:])
+		return out
+	}
 	out := make([dynamic]Box, 0, 512, context.temp_allocator)
+	any_fled := false
 	for &f in formed do if is_formed(&f) && off_island(&f, eye.x, eye.z) < BIRD_FAR {
 		bound(&f)
 		island_pose(&out, eye, clock, dt, hour, day, wt)
+		if len(fauna.fled) > 0 do any_fled = true
+	}
+	if !any_fled {
+		clear(&creature_pose_cache.boxes)
+		append(&creature_pose_cache.boxes, ..out[:])
+		creature_pose_cache.valid = true
+		creature_pose_cache.eye = eye
+		creature_pose_cache.clock = clock
+		creature_pose_cache.hour = hour
+		creature_pose_cache.day = day
+		creature_pose_cache.water_ver = wt.ver
+		creature_pose_cache.formed_count = fc
+	} else {
+		creature_pose_cache.valid = false
 	}
 	return out[:]
 }
@@ -254,7 +293,8 @@ island_pose :: proc(out: ^[dynamic]Box, eye: [3]f64, clock: f64, dt, hour, day: 
 	wind := math.to_radians(f32(region.shape.swell))
 	for h, i in fauna.haunts {
 		row := CREATURES[h.row]
-		if math.hypot(h.at.x - e.x, h.at.y - e.z) > BIRD_FAR do continue
+		dx, dz := h.at.x - e.x, h.at.y - e.z
+		if dx*dx + dz*dz > BIRD_FAR*BIRD_FAR do continue
 		along := [2]f64{-h.out.y, h.out.x}
 		if row.home == .Stack {   // the nest: a heap of sticks with a rim
 			at := rel(h.at, h.nest, e)
@@ -318,12 +358,14 @@ island_pose :: proc(out: ^[dynamic]Box, eye: [3]f64, clock: f64, dt, hour, day: 
 			}
 		}
 	}
-	c0, n := land_cell(e.x, e.z), land.n
-	for dy in -3..=3 do for dx in -3..=3 do if c := c0 + dy*n + dx; c >= 0 && c < n*n && land.lake[c] > 0 && linalg.length(middle_of(land.grid, c) - e.xz) < FISH_FAR + 12 {
-		bits := fauna.lakes[int(land.lake[c]) - 1] or_else 0
-		for k in 0..<len(CREATURES) do if bits >> uint(k) & 1 != 0 do for j in 0..<int(LAND_CELL*LAND_CELL*CREATURES[k].number[0]) {
-			r := draws(i32(c), i32(j) + 1000*i32(k))
-			fish(out, k, u64(c) << 24 | u64(j) << 4 | u64(k) | 1 << 63, middle_of(land.grid, c) + {f64(r[0] - 0.5), f64(r[1] - 0.5)}*LAND_CELL, {}, e, o, clock, dt, day, wt)
+	if len(fauna.lakes) > 0 {
+		c0, n := land_cell(e.x, e.z), land.n
+		for dy in -3..=3 do for dx in -3..=3 do if c := c0 + dy*n + dx; c >= 0 && c < n*n && land.lake[c] > 0 && linalg.length(middle_of(land.grid, c) - e.xz) < FISH_FAR + 12 {
+			bits := fauna.lakes[int(land.lake[c]) - 1] or_else 0
+			for k in 0..<len(CREATURES) do if bits >> uint(k) & 1 != 0 do for j in 0..<int(LAND_CELL*LAND_CELL*CREATURES[k].number[0]) {
+				r := draws(i32(c), i32(j) + 1000*i32(k))
+				fish(out, k, u64(c) << 24 | u64(j) << 4 | u64(k) | 1 << 63, middle_of(land.grid, c) + {f64(r[0] - 0.5), f64(r[1] - 0.5)}*LAND_CELL, {}, e, o, clock, dt, day, wt)
+			}
 		}
 	}
 	spray(out, e, clock)
@@ -383,30 +425,47 @@ fish :: proc(out: ^[dynamic]Box, k: int, key: u64, at, flow: [2]f64, e: [3]f64, 
 // `sweep`, its tail turned, its size against full grown, and whether it stands.
 Pose :: struct { at: [3]f32, bearing, pitch, bank, flap, bend, sweep, tail, scale, wet: f32, stand: bool }
 body :: proc(out: ^[dynamic]Box, row: Creature, q: Pose) {
-	f, r, u := [3]f32{math.sin(q.bearing), 0, -math.cos(q.bearing)}, [3]f32{math.cos(q.bearing), 0, math.sin(q.bearing)}, [3]f32{0, 1, 0}
-	f, u = f*math.cos(q.pitch) + u*math.sin(q.pitch), u*math.cos(q.pitch) - f*math.sin(q.pitch)
-	r, u = r*math.cos(q.bank) - u*math.sin(q.bank), u*math.cos(q.bank) + r*math.sin(q.bank)
+	sb, cb := math.sin(q.bearing), math.cos(q.bearing)
+	f, r, u := [3]f32{sb, 0, -cb}, [3]f32{cb, 0, sb}, [3]f32{0, 1, 0}
+	if q.pitch != 0 {
+		sp, cp := math.sin(q.pitch), math.cos(q.pitch)
+		f, u = f*cp + u*sp, u*cp - f*sp
+	}
+	if q.bank != 0 {
+		sk, ck := math.sin(q.bank), math.cos(q.bank)
+		r, u = r*ck - u*sk, u*ck + r*sk
+	}
 	r, u, f = r*q.scale, u*q.scale, f*q.scale
 	R := matrix[3, 3]f32{r.x, u.x, f.x, r.y, u.y, f.y, r.z, u.z, f.z}
-	turn :: proc(c: [3]f32, m: matrix[3, 3]f32, pivot: [3]f32, axis: int, a: f32) -> ([3]f32, matrix[3, 3]f32) {
-		axes := [3][3]f32{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}
-		t := linalg.matrix3_rotate_f32(a, axes[axis])
+	rot_x :: #force_inline proc(a: f32) -> matrix[3, 3]f32 {
+		s, c := math.sin(a), math.cos(a)
+		return {1, 0, 0, 0, c, -s, 0, s, c}
+	}
+	rot_y :: #force_inline proc(a: f32) -> matrix[3, 3]f32 {
+		s, c := math.sin(a), math.cos(a)
+		return {c, 0, s, 0, 1, 0, -s, 0, c}
+	}
+	rot_z :: #force_inline proc(a: f32) -> matrix[3, 3]f32 {
+		s, c := math.sin(a), math.cos(a)
+		return {c, -s, 0, s, c, 0, 0, 0, 1}
+	}
+	turn :: #force_inline proc(c: [3]f32, m: matrix[3, 3]f32, pivot: [3]f32, t: matrix[3, 3]f32) -> ([3]f32, matrix[3, 3]f32) {
 		return pivot + t*(c - pivot), t*m
 	}
 	shoulder: f32
-	for p in row.parts do if p.hinge == .Wing do shoulder = p.at.x - p.half.x
+	for p in row.parts do if p.hinge == .Wing { shoulder = p.at.x - p.half.x; break }
 	for p in row.parts {
 		if p.hinge == .Leg && !q.stand || p.hinge == .Tip && q.stand do continue
 		for side in ([2]f32{1, -1}) {
 			if side < 0 && p.hinge < .Pair do break
 			c, m := p.at*{side, 1, 1}, linalg.MATRIX3F32_IDENTITY
 			#partial switch p.hinge {
-			case .Tail: c, m = turn(c, m, {0, 0, p.at.z + p.half.z}, 0, q.tail)
-			case .Fin:  c, m = turn(c, m, {0, 0, p.at.z + p.half.z}, 1, q.tail)
+			case .Tail: if q.tail != 0 do c, m = turn(c, m, {0, 0, p.at.z + p.half.z}, rot_x(q.tail))
+			case .Fin:  if q.tail != 0 do c, m = turn(c, m, {0, 0, p.at.z + p.half.z}, rot_y(q.tail))
 			case .Tip, .Wing:
-				if p.hinge == .Tip do c, m = turn(c, m, {side*(p.at.x - p.half.x), 0, 0}, 2, side*q.bend)
-				c, m = turn(c, m, {side*shoulder, 0, 0}, 1, side*q.sweep)
-				c, m = turn(c, m, {side*shoulder, 0, 0}, 2, side*q.flap)
+				if p.hinge == .Tip && q.bend != 0 do c, m = turn(c, m, {side*(p.at.x - p.half.x), 0, 0}, rot_z(side*q.bend))
+				if q.sweep != 0 do c, m = turn(c, m, {side*shoulder, 0, 0}, rot_y(side*q.sweep))
+				if q.flap != 0 do c, m = turn(c, m, {side*shoulder, 0, 0}, rot_z(side*q.flap))
 			}
 			a := R*m
 			append(out, Box{q.at + R*c, f32(p.upper), a*[3]f32{p.half.x, 0, 0}, f32(p.under), a*[3]f32{0, p.half.y, 0}, q.wet, a*[3]f32{0, 0, p.half.z}, 0})

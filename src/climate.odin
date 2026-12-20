@@ -132,44 +132,71 @@ land_rain :: proc() {
 	delete(land.rain)
 	land.rain = make([]f32, n*n)
 	steps := int(3*RAIN_FALL/64) + 1
-	Sweep :: struct { n: int, all: f32, weights, wx, wy: []f32 }
+	// Precompute positive heights and constant integer upwind offsets (fx = x+0.5 has exact integer x).
+	z_pos := make([]f32, n*n, context.temp_allocator)
+	z_raw := raw_data(land.z[2])
+	#no_bounds_check for i in 0..<n*n do z_pos[i] = max(z_raw[i], 0)
+
+	Sweep :: struct {
+		n:       int,
+		all:     f32,
+		weights: []f32,
+		di, dj:  []int,
+		z_pos:   []f32,
+	}
 	bearing := math.to_radians(f32(region.shape.swell))
 	wind := [2]f32{math.sin(bearing), -math.cos(bearing)}   // toward where the wind comes from
 	s := Sweep{
 		n       = n,
 		weights = make([]f32, steps, context.temp_allocator),
-		wx      = make([]f32, steps, context.temp_allocator),
-		wy      = make([]f32, steps, context.temp_allocator),
+		di      = make([]int, steps, context.temp_allocator),
+		dj      = make([]int, steps, context.temp_allocator),
+		z_pos   = z_pos,
 	}
 	for k in 0..<steps {
 		w := math.exp(-f32(k)*64/RAIN_FALL)
 		s.weights[k] = w
-		s.wx[k] = wind.x*f32(k)
-		s.wy[k] = wind.y*f32(k)
+		s.di[k] = int(math.floor(0.5 + wind.x*f32(k)))
+		s.dj[k] = int(math.floor(0.5 + wind.y*f32(k)))
 		s.all += w
 	}
 	shared(n, max(n/16, 4), &s, proc(s: ^Sweep, lo, hi: int) {
 		n := s.n
-		z := raw_data(land.z[2])
+		zp := raw_data(s.z_pos)
 		rain := raw_data(land.rain)
 		weights := s.weights
-		wx, wy := raw_data(s.wx), raw_data(s.wy)
+		di, dj := raw_data(s.di), raw_data(s.dj)
 		all := s.all
 		base_rain := region.climate.rain
+		row_up := make([]f32, n, context.temp_allocator)
 		#no_bounds_check for y in lo..<hi {
+			for x in 0..<n do row_up[x] = 0
+			// Accumulate step-by-step across the row in contiguous SIMD lanes while preserving exact k order.
+			for w, k in weights {
+				j := y + dj[k]
+				if j < 0 || j >= n do break
+				dx := di[k]
+				x0 := max(0, -dx)
+				x1 := min(n, n - dx)
+				if x0 >= x1 do break
+				base_src := j*n + dx
+				dst := raw_data(row_up)
+				wv := #simd[4]f32{w, w, w, w}
+				x := x0
+				for ; x + 4 <= x1; x += 4 {
+					u := (cast(^#simd[4]f32)&dst[x])^
+					zv := (cast(^#simd[4]f32)&zp[base_src + x])^
+					(cast(^#simd[4]f32)&dst[x])^ = u + wv*zv
+				}
+				for ; x < x1; x += 1 {
+					dst[x] += w*zp[base_src + x]
+				}
+			}
 			row := y*n
-			fy := f32(y) + 0.5
 			for x in 0..<n {
 				c := row + x
-				fx := f32(x) + 0.5
-				up: f32
-				for w, k in weights {
-					i, j := int(math.floor(fx + wx[k])), int(math.floor(fy + wy[k]))
-					if i < 0 || j < 0 || i >= n || j >= n do break   // monotonic ray past the region's rim stays in open sea
-					if zv := z[j*n + i]; zv > 0 do up += w*zv
-				}
-				h := max(z[c], 0)
-				rain[c] = base_rain*max(RAIN_LEAST, 1 + RAIN_RISE*min(h, RAIN_TOP)/1000 + RAIN_LEE*(h - up/all)/1000)
+				h := zp[c]
+				rain[c] = base_rain*max(RAIN_LEAST, 1 + RAIN_RISE*min(h, RAIN_TOP)/1000 + RAIN_LEE*(h - row_up[x]/all)/1000)
 			}
 		}
 	})

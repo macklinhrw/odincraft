@@ -3,6 +3,7 @@ package main
 import "core:fmt"
 import fnv "core:hash"
 import "core:math"
+import "core:simd"
 
 // The fields every catalogue's rows are written in (docs/foundations/kinds-and-places.md, D2
 // and D3). A field has a value everywhere, in its own unit, read at a point at a cell size.
@@ -106,13 +107,33 @@ point_fan :: #force_inline proc(p: ^Point) -> (^Feature, f32) {
 	return p.fan_feat, p.fan_near
 }
 
+MONTHS_0 :: F4{0.966, 0.707, 0.259, -0.259}
+MONTHS_1 :: F4{-0.707, -0.966, -0.966, -0.707}
+MONTHS_2 :: F4{-0.259, 0.259, 0.707, 0.966}
+
+warmth_from_z :: #force_inline proc(z: f32) -> f32 {
+	m4 := F4(region.climate.mean - LAPSE*max(z, 0))
+	s4 := F4(region.climate.swing)
+	five, zero := F4(5), F4(0)
+	v0 := simd.to_array(simd.max((m4 + s4*MONTHS_0) - five, zero))
+	v1 := simd.to_array(simd.max((m4 + s4*MONTHS_1) - five, zero))
+	v2 := simd.to_array(simd.max((m4 + s4*MONTHS_2) - five, zero))
+	return (((((((((((v0[0] + v0[1]) + v0[2]) + v0[3]) + v1[0]) + v1[1]) + v1[2]) + v1[3]) + v2[0]) + v2[1]) + v2[2]) + v2[3])
+}
+
+dryness_bio_from_z :: #force_inline proc(z: f32) -> f32 {
+	m4 := F4(region.climate.mean - LAPSE*max(z, 0))
+	s4 := F4(region.climate.swing)
+	zero, thirty, twelve := F4(0), F4(30), F4(12)
+	v0 := simd.to_array(simd.clamp(m4 + s4*MONTHS_0, zero, thirty)/twelve)
+	v1 := simd.to_array(simd.clamp(m4 + s4*MONTHS_1, zero, thirty)/twelve)
+	v2 := simd.to_array(simd.clamp(m4 + s4*MONTHS_2, zero, thirty)/twelve)
+	return (((((((((((v0[0] + v0[1]) + v0[2]) + v0[3]) + v1[0]) + v1[1]) + v1[2]) + v1[3]) + v2[0]) + v2[1]) + v2[2]) + v2[3])
+}
+
 point_warmth :: #force_inline proc(p: ^Point) -> f32 {
 	if .Warmth not_in p.cached {
-		mean := region.climate.mean - LAPSE*max(point_land_z(p), 0)
-		swing := region.climate.swing
-		w: f32
-		#unroll for c in MONTHS do w += max(mean + swing*c - 5, 0)
-		p.warmth_val = w
+		p.warmth_val = warmth_from_z(point_land_z(p))
 		p.cached += {.Warmth}
 	}
 	return p.warmth_val
@@ -120,11 +141,7 @@ point_warmth :: #force_inline proc(p: ^Point) -> f32 {
 
 point_dryness :: #force_inline proc(p: ^Point) -> f32 {
 	if .Dryness not_in p.cached {
-		mean := region.climate.mean - LAPSE*max(point_land_z(p), 0)
-		swing := region.climate.swing
-		bio: f32
-		#unroll for c in MONTHS do bio += clamp(mean + swing*c, 0, 30)/12
-		p.dryness_val = 58.93*bio/max(point_rain(p), 1)
+		p.dryness_val = 58.93*dryness_bio_from_z(point_land_z(p))/max(point_rain(p), 1)
 		p.cached += {.Dryness}
 	}
 	return p.dryness_val
@@ -380,6 +397,103 @@ race_cached :: proc(p: ^Point, nc: ^[Community_Kind][2]Noise_Cache) -> (first, s
 		}
 		if key > best[0] do first, second, best = k, first, {key, best[0]}
 		else if key > best[1] do second, best[1] = k, key
+	}
+	return
+}
+
+// Fast exact winner-only race for plants_init (p.cell == LAND_CELL, p.land_c already cached).
+// Reads grid fields directly and skips slide & wetland communities when impossible.
+race_first :: proc(p: ^Point, nc: ^[Community_Kind][2]Noise_Cache) -> (first: Community_Kind) {
+	eval_key :: #force_inline proc(p: ^Point, nc: ^[Community_Kind][2]Noise_Cache, k: Community_Kind, s: f32) -> f32 {
+		if s <= 0 do return 0
+		row := COMMUNITIES[k]
+		n := fbm2_cached(&nc[k], p.x, p.z, f64(row.patch), LAND_CELL, seed + community_hash[k])
+		u := clamp(0.5 + n, 0.001, 1)
+		ws := row.weight*s
+		return u if ws == 1 else math.pow(u, 1/ws)
+	}
+	c := p.land_c
+	slope := land.slope[c]
+	above := land.above[c]
+	hump := land.hump[c]
+	wet := land.wet[c]
+	soil := land.soil[c]
+	exposed := land.exposed[c]
+	inland := land.inland[c]
+	hd := land.hydro[c]
+
+	best := f32(-1)
+	// .Valley: ({Cold <= 3 e=3, Slope <= 0.2 e=0.1} | {Humped <= -8 e=4, Wetness >= 0.35 e=0.1})
+	{
+		s := f32(0)
+		if above < 6 && slope < 0.3 {
+			s0 := score({.Cold, -ANY, 3, 3}, above)
+			if s0 > 0 do s = s0*score({.Slope, -ANY, 0.2, 0.1}, slope)
+		}
+		if s < 1 && hump < -4 && wet > 0.25 {
+			s1 := score({.Humped, -ANY, -8, 4}, hump)
+			if s1 > 0 {
+				v := s1*score({.Wetness, 0.35, ANY, 0.1}, wet)
+				if v > s do s = v
+			}
+		}
+		key := eval_key(p, nc, .Valley, s)
+		if key > best do first, best = .Valley, key
+	}
+	// .Slope: holds everywhere with s = 1, weight = 1
+	{
+		key := eval_key(p, nc, .Slope, 1)
+		if key > best do first, best = .Slope, key
+	}
+	// .Ridge: ({Humped >= 4 e=3, Wetness <= 0.25 e=0.1, Dryness >= 0.35 e=0.12} | {Soil_Depth <= 0.5 e=0.25, Dryness >= 0.35 e=0.12})
+	{
+		s := f32(0)
+		if hump > 1 && wet < 0.35 {
+			s0 := score({.Humped, 4, ANY, 3}, hump)
+			if s0 > 0 {
+				s0 *= score({.Wetness, -ANY, 0.25, 0.1}, wet)
+				if s0 > 0 do s = s0*score({.Dryness, 0.35, ANY, 0.12}, point_dryness(p))
+			}
+		}
+		if s < 1 && soil < 0.75 {
+			s1 := score({.Soil_Depth, -ANY, 0.5, 0.25}, soil)
+			if s1 > 0 {
+				v := s1*score({.Dryness, 0.35, ANY, 0.12}, point_dryness(p))
+				if v > s do s = v
+			}
+		}
+		if key := eval_key(p, nc, .Ridge, s); key > best do first, best = .Ridge, key
+	}
+	// .Windy: Exposure >= 0.8 e=0.08
+	if exposed > 0.72 {
+		s := score({.Exposure, 0.8, ANY, 0.08}, exposed)
+		if key := eval_key(p, nc, .Windy, s); key > best do first, best = .Windy, key
+	}
+	// .Coast: Inland <= 50 e=40, Cold <= 12 e=8
+	if inland < 90 && above < 20 {
+		s := score({.Inland, -ANY, 50, 40}, inland)
+		if s > 0 do s *= score({.Cold, -ANY, 12, 8}, above)
+		if key := eval_key(p, nc, .Coast, s); key > best do first, best = .Coast, key
+	}
+	// .Fresh, .Alder, .Young: all require Disturbed <= 900 (only inside slide where |slid| > 0.5)
+	if in_slide(p.x, p.z) && abs(land.slid[c]) > 0.5 {
+		dist := region.features[landslide.feature].age
+		if dist < 60 {
+			if key := eval_key(p, nc, .Fresh, score({.Disturbed, -ANY, 30, 30}, dist)); key > best do first, best = .Fresh, key
+		}
+		if dist < 300 {
+			if key := eval_key(p, nc, .Alder, score({.Disturbed, -ANY, 120, 180}, dist)); key > best do first, best = .Alder, key
+		}
+		if dist < 900 {
+			if key := eval_key(p, nc, .Young, score({.Disturbed, -ANY, 400, 500}, dist)); key > best do first, best = .Young, key
+		}
+	}
+	// Wetlands: .Marsh, .Swamp, .Fen, .Bog, .Tidal
+	if hd.saturation > 0.13 || hd.flood > 0.01 || hd.seep > 0.18 || hd.peat > 0.4 || hd.salt > 0.08 {
+		for k in ([5]Community_Kind{.Marsh, .Swamp, .Fen, .Bog, .Tidal}) {
+			s := host(COMMUNITIES[k].hosts[0], p)
+			if key := eval_key(p, nc, k, s); key > best do first, best = k, key
+		}
 	}
 	return
 }

@@ -78,11 +78,16 @@ land_figures :: proc(g: ^Grid) #no_bounds_check {
 	z_raw := raw_data(g.z)
 	coast_raw := raw_data(coast)
 	eight :: #force_inline proc(s: [^]bool, c: int) -> u64 #no_bounds_check { return intrinsics.unaligned_load((^u64)(&s[c])) }
-	for y in 8..<n - 8 {
+	fy0, fy1, fx0, fx1 := 8, n - 9, 8, n - 9
+	if g.spans_valid && g.ly0 <= g.ly1 {
+		fy0, fy1 = max(g.ly0 - 1, 8), min(g.ly1 + 1, n - 9)
+		fx0, fx1 = max(g.lx0 - 1, 8), min(g.lx1 + 1, n - 9)
+	}
+	for y in fy0..=fy1 {
 		row := y*n
-		for x := 8; x < n - 8; {
+		for x := fx0; x <= fx1; {
 			c := row + x
-			if x + 8 <= n - 8 {
+			if x + 8 <= fx1 + 1 {
 				cur := eight(sea_raw, c)
 				if cur == 0 || cur == 0x0101010101010101 {
 					or_all := eight(sea_raw, c - n - 1) | eight(sea_raw, c - n) | eight(sea_raw, c - n + 1) |
@@ -179,16 +184,22 @@ land_figures :: proc(g: ^Grid) #no_bounds_check {
 	// less than 50 m apart is one landing.
 	live, landing := make([]bool, n*n, context.temp_allocator), make([]bool, n*n, context.temp_allocator)
 	livable: int
-	for c in 0..<n*n do live[c], livable = land.live[c] > 0, livable + int(land.live[c] > 0)
+	for ci in g.order {
+		if land.live[ci] > 0 {
+			live[ci] = true
+			livable += 1
+		}
+	}
 	_, patch := patches(n, live, 1)
-	open := sea_table(g)
+	lt: Land_Table
+	land_table_build(g, &lt, context.temp_allocator)
 	r_500 := int(500/g.d)
 	for ci in g.order {
 		c := int(ci)
 		if z_raw[c] >= 5 || !beside_sea(g.sea, c, n) do continue
 		x, y := fast_divmod(c, dm)
 		if x < 16 || y < 16 || x >= n - 16 || y >= n - 16 do continue
-		if share(open, n, x, y, r_500) >= 1.0/3 do continue
+		if share_lt(&lt, n, x, y, r_500) >= 1.0/3 do continue
 		behind := false
 		search: for dy in -6..=6 {
 			dy2 := dy*dy
@@ -284,13 +295,49 @@ land_map :: proc(path, overlay: string) {
 	}
 	defer delete(heights)
 
-	Map_Ctx :: struct {
-		pixels:  []u8,
-		heights: []f32,
-		paint:   ^Field_Info,
-		field:   Field,
+	// Find tight grid-cell bbox of any non-zero surf, mouth fan, or landslide so open-sea and
+	// non-slide pixels skip unnecessary spline interpolations completely.
+	surf_x0, surf_y0, surf_x1, surf_y1 := land.n, land.n, -1, -1
+	slid_x0, slid_y0, slid_x1, slid_y1 := land.n, land.n, -1, -1
+	if paint == nil {
+		gn := land.n
+		surf_raw := raw_data(land.surf)
+		mouth_raw := raw_data(land.mouth)
+		slid_raw := raw_data(land.slid)
+		has_mouth := len(land.mouth) == gn*gn
+		has_slid := len(land.slid) == gn*gn
+		#no_bounds_check for gy in 0..<gn {
+			row := gy*gn
+			for gx in 0..<gn {
+				c := row + gx
+				if surf_raw[c] > 0 || (has_mouth && mouth_raw[c] > 0) {
+					if gx < surf_x0 do surf_x0 = gx
+					if gx > surf_x1 do surf_x1 = gx
+					if gy < surf_y0 do surf_y0 = gy
+					if gy > surf_y1 do surf_y1 = gy
+				}
+				if has_slid && slid_raw[c] != 0 {
+					if gx < slid_x0 do slid_x0 = gx
+					if gx > slid_x1 do slid_x1 = gx
+					if gy < slid_y0 do slid_y0 = gy
+					if gy > slid_y1 do slid_y1 = gy
+				}
+			}
+		}
 	}
-	mctx := Map_Ctx{pixels = pixels, heights = heights, paint = paint, field = field}
+	Map_Ctx :: struct {
+		pixels:                             []u8,
+		heights:                            []f32,
+		paint:                              ^Field_Info,
+		field:                              Field,
+		surf_x0, surf_y0, surf_x1, surf_y1: int,
+		slid_x0, slid_y0, slid_x1, slid_y1: int,
+	}
+	mctx := Map_Ctx{
+		pixels = pixels, heights = heights, paint = paint, field = field,
+		surf_x0 = surf_x0, surf_y0 = surf_y0, surf_x1 = surf_x1, surf_y1 = surf_y1,
+		slid_x0 = slid_x0, slid_y0 = slid_y0, slid_x1 = slid_x1, slid_y1 = slid_y1,
+	}
 	shared(SIZE, 32, &mctx, proc(mc: ^Map_Ctx, lo, hi: int) {
 		pixels := raw_data(mc.pixels)
 		heights := mc.heights
@@ -299,16 +346,53 @@ land_map :: proc(path, overlay: string) {
 		n := land.n
 		size, half := region.size, region.size/2
 		step_m := size/SIZE
+		sx0, sy0, sx1, sy1 := mc.surf_x0 - 2, mc.surf_y0 - 2, mc.surf_x1 + 2, mc.surf_y1 + 2
+		lx0, ly0, lx1, ly1 := mc.slid_x0 - 2, mc.slid_y0 - 2, mc.slid_x1 + 2, mc.slid_y1 + 2
+		has_slid_box := mc.slid_x0 <= mc.slid_x1
+		inv_d := f64(n)/size
+		z0_ptr := raw_data(land.z[0])
+		deep_col := math.lerp([3]f32{0.35, 0.62, 0.80}, [3]f32{0.08, 0.22, 0.42}, f32(1))
+		deep_r := u8(clamp(deep_col.r, 0, 1)*255)
+		deep_g := u8(clamp(deep_col.g, 0, 1)*255)
+		deep_b := u8(clamp(deep_col.b, 0, 1)*255)
 		#no_bounds_check for py in lo..<hi {
 			z := (f64(py) + 0.5)*step_m - half
 			hrow := (py + 1)*(SIZE + 2)
+			gy_in := int((z + half)*inv_d)
+			in_surf_y := gy_in >= sy0 && gy_in <= sy1
+			in_slid_y := has_slid_box && gy_in >= ly0 && gy_in <= ly1
+			fw_f := (z + half)*inv_d - 0.5
+			iw := int(math.floor(fw_f))
+			iw_ok := iw >= 0 && iw <= n - 2
+			iw_row := iw*n
 			for px in 0..<SIZE {
 				x := (f64(px) + 0.5)*step_m - half
+				if paint == nil && !in_surf_y && iw_ok && len(heights) == 0 {
+					iu := int(math.floor((x + half)*inv_d - 0.5))
+					if iu >= 0 && iu <= n - 2 {
+						k := iw_row + iu
+						v0 := z0_ptr[k]
+						if v0 <= -30 && z0_ptr[k + 1] == v0 && z0_ptr[k + n] == v0 && z0_ptr[k + n + 1] == v0 {
+							off := (py*SIZE + px)*4
+							pixels[off]     = deep_r
+							pixels[off + 1] = deep_g
+							pixels[off + 2] = deep_b
+							continue
+						}
+					}
+				}
 				h := heights[hrow + px + 1] if len(heights) > 0 else land_at(land.z[0], n, x, z)
 				shade: f32
 				has_shade := false
 				col: [3]f32
 				if h <= 0 {
+					if h <= -30 && !in_surf_y && paint == nil {
+						off := (py*SIZE + px)*4
+						pixels[off]     = deep_r
+						pixels[off + 1] = deep_g
+						pixels[off + 2] = deep_b
+						continue
+					}
 					col = math.lerp([3]f32{0.35, 0.62, 0.80}, [3]f32{0.08, 0.22, 0.42}, clamp(-h/30, 0, 1))
 				} else {
 					gx, gz: f32
@@ -348,7 +432,12 @@ land_map :: proc(path, overlay: string) {
 							col = math.lerp(col, map_colour(bed)*shade, 0.8*bare)
 						}
 						// A slide's debris is tinted ochre and its scar pale.
-						if s := land_at_nonzero(land.slid, n, x, z); abs(s) > 0.5 do col = math.lerp(col, ([3]f32{0.80, 0.50, 0.20} if s > 0 else {0.90, 0.88, 0.84})*shade, f32(0.5))
+						if in_slid_y {
+							gx_s := int((x + half)*inv_d)
+							if gx_s >= lx0 && gx_s <= lx1 {
+								if s := land_at_nonzero(land.slid, n, x, z); abs(s) > 0.5 do col = math.lerp(col, ([3]f32{0.80, 0.50, 0.20} if s > 0 else {0.90, 0.88, 0.84})*shade, f32(0.5))
+							}
+						}
 						// Colour the wet ground by the community that took it.
 						if k := land.community[land_cell(x, z)]; k != 255 && Community_Kind(k) in WETLANDS do col = math.lerp(col, COMMUNITIES[Community_Kind(k)].colour*shade, f32(0.6))
 					}
@@ -360,9 +449,11 @@ land_map :: proc(path, overlay: string) {
 				}
 				// The shore as the ground has it (waters_edge, gen.odin): sand, stones and the rock
 				// platform in their own colours where they stand over the sea, and the stacks.
-				if paint == nil {
-					_, fan := fan_at(x, z)
-					if fan > 0 || land_at_nonzero(land.surf, n, x, z) > 0.01 {
+				if paint == nil && in_surf_y {
+					gx_in := int((x + half)*inv_d)
+					if gx_in >= sx0 && gx_in <= sx1 {
+						_, fan := fan_at(x, z)
+						if fan > 0 || land_at_nonzero(land.surf, n, x, z) > 0.01 {
 						p := point_at(x, z, 8)
 						row := surface_row(&p)
 						if w := SURFACES[row].host; p.h > 0 && len(w) > 0 && (w[0].field == .Beach || w[0].field == .Surf || w[0].field == .Fan) || p.steep == 3 {
@@ -391,6 +482,7 @@ land_map :: proc(path, overlay: string) {
 							if m == .Gravel && len(land.pebble) > 0 do if k := land.pebble[land_cell(x, z)]; k != .Air do m = FORMS[k].gravel
 							col = map_colour(m)*shade
 						}
+					}
 					}
 				}
 				off := (py*SIZE + px)*4

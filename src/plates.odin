@@ -200,9 +200,12 @@ PLATE_SETTINGS := [?]Plate_Setting{
 	{"ocean basin", .Height, -1e6, 1e6, -1},
 }
 
+SPREAD_SHIFT :: 19
+SPREAD_FROM_MASK :: u32((1 << SPREAD_SHIFT) - 1)   // 524,287 >= GLOBE_CELLS (393,216)
+
 Spread_Val :: struct {
 	dist: f32,
-	from: i32,
+	tag:  u32,   // (stamp << SPREAD_SHIFT) | u32(from)
 }
 
 Globe :: struct {
@@ -212,10 +215,14 @@ Globe :: struct {
 	n_cells:      int,
 	centre:       [][3]f32,
 	cx, cy, cz:   []f32,          // SoA unit-sphere coordinates for 4-wide SIMD advection
+	cell_xyza:    []simd.f32x4,   // aligned {x, y, z, area} per cell for fast SIMD spread & measure
 	area:         []f32,          // km²
 	nbr:          [][8]i32,       // east, west, north, south in the face's frame, then the diagonals
 	block:        []i32,
 	near:         [][9]i32,       // the blocks around each block
+	block_cx:     []simd.f32x4,   // precomputed 4-corner unit vectors per planet block
+	block_cy:     []simd.f32x4,
+	block_cz:     []simd.f32x4,
 	// SoA crust storage (hot passes touch only the arrays they need):
 	plate:        []u8,
 	cont:         []bool,
@@ -246,8 +253,10 @@ Globe :: struct {
 	bound:        []u8,           // 0, or the boundary a cell lies on: 1 converging, 2 spreading, 3 sliding
 	collide:      []bool,
 	df:           [Globe_Field][]Spread_Val,
-	exp_stamp:    [Globe_Field][]u16,
 	exp_gen:      [Globe_Field]u16,
+	slab_blk:     []u8,           // 1 byte per 64 cells: 1 if any cell in block has active .Slab
+	spot_blk:     []u8,           // 1 byte per 64 cells: 1 if any cell in block has active .Spot
+	sea_bits:     []u64,          // 1 bit per cell: 1 if cell receives coastal cliff deposit
 	active_stamp: []u32,
 	active_gen:   u32,
 	fresh:        []u8,           // the pass in which a gap cell was filled, 0 for none
@@ -262,7 +271,9 @@ Globe :: struct {
 	plates:       [MAX_PLATES]Plate,
 	turn_mat:     [MAX_PLATES]matrix[3, 3]f32,
 	back_mat:     [MAX_PLATES]matrix[3, 3]f32,
+	back_splat:   [MAX_PLATES][9]simd.f32x4,
 	plate_quat:   [MAX_PLATES]quaternion128,
+	measure_dirty: u32,           // non-zero if plate_merge or crust maturation ran since last measure_reduce
 	alive_plates: [MAX_PLATES]u8,
 	plate_slot:   [MAX_PLATES]u8,
 	n_alive:      int,
@@ -322,29 +333,22 @@ crust_sync :: proc(g: ^Globe) {
 
 @(private="file")
 Plate_Fix :: struct { c: i32, new_plate: u8 }
-@(private="file")
-Wear_Cliff :: struct { c: i32, w: f32 }
 
 // A crew of threads for the passes over every cell: always CREW logical partitions (so reductions
 // are added in exact 0..<CREW order and the history is bit-for-bit identical on any machine),
 // scheduled dynamically onto min(cores, CREW) physical threads without heavy OS barriers.
 CREW :: 10
+DYN_PARTS :: 32
+SEA_PARTS :: 16
 SEA_BINS :: 1200
+OCEAN_CACHE_N :: 2048
 Account :: struct {
 	area, cont, slab, slab_age, old_margin: [MAX_PLATES]f32,
 	centre, cont_centre, torque:            [MAX_PLATES][3]f32,
 	drag:                                   [MAX_PLATES][6]f32,   // symmetric 3x3: d00, d01, d02, d11, d12, d22
 	tally, contact, border, quiet:          [dynamic]f32,         // dense [n_alive * n_alive] pair accumulators
 	seeds:                                  [Globe_Field][dynamic]i32,
-	gaps:                                   [dynamic]i32,
-	sank_cells:                             [dynamic]i32,
 	fixes:                                  [dynamic]Plate_Fix,   // rare accreted or smoothed plate-change cells for q_id update
-	vents:                                  [dynamic]i32,
-	live_arc_cells:                         [dynamic]i32,
-	cliffs:                                 [dynamic]Wear_Cliff,
-	sea_bins:                               [SEA_BINS]f64,
-	best_score:                             f32,
-	best_cell:                              int,
 }
 @(thread_local) crew_worker_id: int
 
@@ -365,6 +369,20 @@ crew: struct {
 	worker_masks:      [CREW][][2]u64,
 	worker_mask_dirty: [CREW]bool,
 	spread_buckets:    [CREW][64][dynamic]i32,
+	spread_visited:    [CREW][dynamic]i32,
+	spread_vents:      [CREW][dynamic]i32,
+	// Dynamic-partition scratch buffers (DYN_PARTS > CREW eliminates the 10-on-8 tail on non-f32-reduction passes).
+	dyn_gaps:          [DYN_PARTS][dynamic]i32,
+	dyn_sank:          [DYN_PARTS][dynamic]i32,
+	dyn_fixes:         [DYN_PARTS][dynamic]Plate_Fix,
+	dyn_vents:         [DYN_PARTS][dynamic]i32,
+	dyn_live_arc:      [DYN_PARTS][dynamic]i32,
+	dyn_cliffs:        [DYN_PARTS][dynamic]i32,
+	dyn_best_score:    [DYN_PARTS]f32,
+	dyn_best_cell:     [DYN_PARTS]int,
+	sea_bins:          [SEA_PARTS][SEA_BINS]f64,
+	ocean_cache_key:   [CREW][OCEAN_CACHE_N]u32,
+	ocean_cache_val:   [CREW][OCEAN_CACHE_N]f32,
 }
 
 @(private="file")
@@ -393,7 +411,7 @@ crew_worker_proc :: proc(wid: int) {
 			e = sync.atomic_load_explicit(&crew.epoch, .Acquire)
 			if e != seen && (e & 1) == 0 do break
 			if sync.atomic_load_explicit(&crew.quit, .Acquire) do return
-			if spins < 400 {
+			if spins < 300 {
 				sync.cpu_relax()
 				spins += 1
 			} else {
@@ -432,15 +450,21 @@ crew_init :: proc() {
 	for w in 0..<crew.workers {
 		crew.worker_masks[w] = make([][2]u64, 6*GLOBE_BN*GLOBE_BN, heap)
 		for &b in crew.spread_buckets[w] do b.allocator = heap
+		crew.spread_visited[w].allocator = heap
+		crew.spread_vents[w].allocator = heap
+		slice.fill(crew.ocean_cache_key[w][:], 0xFFFFFFFF)
+	}
+	for p in 0..<DYN_PARTS {
+		crew.dyn_gaps[p].allocator = heap
+		crew.dyn_sank[p].allocator = heap
+		crew.dyn_fixes[p].allocator = heap
+		crew.dyn_vents[p].allocator = heap
+		crew.dyn_live_arc[p].allocator = heap
+		crew.dyn_cliffs[p].allocator = heap
 	}
 	for &a in crew.accounts {
 		for f in Globe_Field do a.seeds[f].allocator = heap
-		a.gaps.allocator = heap
-		a.sank_cells.allocator = heap
 		a.fixes.allocator = heap
-		a.vents.allocator = heap
-		a.live_arc_cells.allocator = heap
-		a.cliffs.allocator = heap
 		a.tally.allocator = heap
 		a.contact.allocator = heap
 		a.border.allocator = heap
@@ -467,20 +491,25 @@ crew_end :: proc() {
 		delete(crew.worker_masks[w], heap)
 		crew.worker_masks[w] = nil
 		for &b in crew.spread_buckets[w] { delete(b); b = nil }
+		delete(crew.spread_visited[w]); crew.spread_visited[w] = nil
+		delete(crew.spread_vents[w]); crew.spread_vents[w] = nil
 	}
 	for &a in crew.accounts {
 		for f in Globe_Field do delete(a.seeds[f])
-		delete(a.gaps)
-		delete(a.sank_cells)
 		delete(a.fixes)
-		delete(a.vents)
-		delete(a.live_arc_cells)
-		delete(a.cliffs)
 		delete(a.tally)
 		delete(a.contact)
 		delete(a.border)
 		delete(a.quiet)
 		a = {}
+	}
+	for p in 0..<DYN_PARTS {
+		delete(crew.dyn_gaps[p]); crew.dyn_gaps[p] = nil
+		delete(crew.dyn_sank[p]); crew.dyn_sank[p] = nil
+		delete(crew.dyn_fixes[p]); crew.dyn_fixes[p] = nil
+		delete(crew.dyn_vents[p]); crew.dyn_vents[p] = nil
+		delete(crew.dyn_live_arc[p]); crew.dyn_live_arc[p] = nil
+		delete(crew.dyn_cliffs[p]); crew.dyn_cliffs[p] = nil
 	}
 	delete(spread_tasks); spread_tasks = nil
 	crew.workers = 0
@@ -508,7 +537,7 @@ crew_run_parts :: proc(parts, n: int, job: proc(id, lo, hi: int)) {
 	crew_work_epoch(next_e, job, n, parts)
 	spins := 0
 	for sync.atomic_load_explicit(&crew.done_count, .Acquire) < parts {
-		if spins < 200 {
+		if spins < 400 {
 			sync.cpu_relax()
 			spins += 1
 		} else {
@@ -520,6 +549,10 @@ crew_run_parts :: proc(parts, n: int, job: proc(id, lo, hi: int)) {
 
 crew_run :: proc(n: int, job: proc(id, lo, hi: int)) {
 	crew_run_parts(CREW, n, job)
+}
+
+crew_run_dyn :: proc(n: int, job: proc(id, lo, hi: int)) {
+	crew_run_parts(DYN_PARTS, n, job)
 }
 
 IDENTITY :: matrix[3, 3]f32{1, 0, 0, 0, 1, 0, 0, 0, 1}
@@ -587,11 +620,22 @@ simd_abs4 :: #force_inline proc(x: simd.f32x4) -> simd.f32x4 {
 	return transmute(simd.f32x4)(transmute(simd.u32x4)x & simd.u32x4(0x7FFFFFFF))
 }
 
+@(private="file")
+cube_cell_4_slow :: #force_no_inline proc(px, py, pz: simd.f32x4) -> simd.i32x4 {
+	pxa, pya, pza := simd.to_array(px), simd.to_array(py), simd.to_array(pz)
+	return simd.i32x4{
+		i32(cube_cell({pxa[0], pya[0], pza[0]})),
+		i32(cube_cell({pxa[1], pya[1], pza[1]})),
+		i32(cube_cell({pxa[2], pya[2], pza[2]})),
+		i32(cube_cell({pxa[3], pya[3], pza[3]})),
+	}
+}
+
 // 4-wide SIMD rotation + cube_cell using pre-splatted rotation matrix columns (100% bit-identical to cube_cell(m * centre[c])).
 cube_cell_4_splat :: #force_inline proc(
 	m00, m01, m02, m10, m11, m12, m20, m21, m22: simd.f32x4,
 	vx, vy, vz: simd.f32x4,
-) -> [4]int {
+) -> simd.i32x4 {
 	ALL4  :: bit_set[0..=3]{0, 1, 2, 3}
 	NONE4 :: bit_set[0..=3]{}
 	px := (m00*vx + m01*vy) + m02*vz
@@ -600,19 +644,23 @@ cube_cell_4_splat :: #force_inline proc(
 	ax, ay, az := simd_abs4(px), simd_abs4(py), simd_abs4(pz)
 	x_dom := simd.extract_msbs(simd.lanes_ge(ax, ay) & simd.lanes_ge(ax, az))
 	y_dom := simd.extract_msbs(simd.lanes_ge(ay, az))
-	u, v: simd.f32x4
+	nu, nv, den: simd.f32x4
 	f := -1
 	if x_dom == ALL4 {
 		pos := simd.extract_msbs(simd.lanes_gt(px, simd.f32x4(0)))
-		if pos == ALL4 { f = 0; u, v = py/ax, pz/ax } else if pos == NONE4 { f = 1; u, v = py/ax, pz/ax }
+		if pos == ALL4 { f = 0 } else if pos == NONE4 { f = 1 }
+		nu, nv, den = py, pz, ax
 	} else if x_dom == NONE4 && y_dom == ALL4 {
 		pos := simd.extract_msbs(simd.lanes_gt(py, simd.f32x4(0)))
-		if pos == ALL4 { f = 2; u, v = pz/ay, px/ay } else if pos == NONE4 { f = 3; u, v = pz/ay, px/ay }
+		if pos == ALL4 { f = 2 } else if pos == NONE4 { f = 3 }
+		nu, nv, den = pz, px, ay
 	} else if x_dom == NONE4 && y_dom == NONE4 {
 		pos := simd.extract_msbs(simd.lanes_gt(pz, simd.f32x4(0)))
-		if pos == ALL4 { f = 4; u, v = px/az, py/az } else if pos == NONE4 { f = 5; u, v = px/az, py/az }
+		if pos == ALL4 { f = 4 } else if pos == NONE4 { f = 5 }
+		nu, nv, den = px, py, az
 	}
 	if f >= 0 {
+		u, v := nu/den, nv/den
 		one := simd.f32x4(1)
 		w_c := simd.f32x4(WARP)
 		half_n := simd.f32x4(0.5*GLOBE_N)
@@ -624,16 +672,9 @@ cube_cell_4_splat :: #force_inline proc(
 		max_i := simd.i32x4(GLOBE_N - 1)
 		ii := simd.clamp(simd.i32x4(gi), zero_i, max_i)
 		jj := simd.clamp(simd.i32x4(gj), zero_i, max_i)
-		res := simd.to_array(simd.i32x4(f*GLOBE_N*GLOBE_N) + simd.shl(jj, simd.u32x4(8)) + ii)
-		return {int(res[0]), int(res[1]), int(res[2]), int(res[3])}
+		return simd.i32x4(f*GLOBE_N*GLOBE_N) + simd.shl(jj, simd.u32x4(8)) + ii
 	}
-	pxa, pya, pza := simd.to_array(px), simd.to_array(py), simd.to_array(pz)
-	return {
-		cube_cell({pxa[0], pya[0], pza[0]}),
-		cube_cell({pxa[1], pya[1], pza[1]}),
-		cube_cell({pxa[2], pya[2], pza[2]}),
-		cube_cell({pxa[3], pya[3], pza[3]}),
-	}
+	return cube_cell_4_slow(px, py, pz)
 }
 
 // 4-wide SIMD rotation + cube_block for 4 points on planet (100% bit-identical to cube_block(m * p)).
@@ -646,19 +687,23 @@ cube_block_4 :: #force_inline proc(m: matrix[3, 3]f32, vx, vy, vz: simd.f32x4) -
 	ax, ay, az := simd_abs4(px), simd_abs4(py), simd_abs4(pz)
 	x_dom := simd.extract_msbs(simd.lanes_ge(ax, ay) & simd.lanes_ge(ax, az))
 	y_dom := simd.extract_msbs(simd.lanes_ge(ay, az))
-	u, v: simd.f32x4
+	nu, nv, den: simd.f32x4
 	f := -1
 	if x_dom == ALL4 {
 		pos := simd.extract_msbs(simd.lanes_gt(px, simd.f32x4(0)))
-		if pos == ALL4 { f = 0; u, v = py/ax, pz/ax } else if pos == NONE4 { f = 1; u, v = py/ax, pz/ax }
+		if pos == ALL4 { f = 0 } else if pos == NONE4 { f = 1 }
+		nu, nv, den = py, pz, ax
 	} else if x_dom == NONE4 && y_dom == ALL4 {
 		pos := simd.extract_msbs(simd.lanes_gt(py, simd.f32x4(0)))
-		if pos == ALL4 { f = 2; u, v = pz/ay, px/ay } else if pos == NONE4 { f = 3; u, v = pz/ay, px/ay }
+		if pos == ALL4 { f = 2 } else if pos == NONE4 { f = 3 }
+		nu, nv, den = pz, px, ay
 	} else if x_dom == NONE4 && y_dom == NONE4 {
 		pos := simd.extract_msbs(simd.lanes_gt(pz, simd.f32x4(0)))
-		if pos == ALL4 { f = 4; u, v = px/az, py/az } else if pos == NONE4 { f = 5; u, v = px/az, py/az }
+		if pos == ALL4 { f = 4 } else if pos == NONE4 { f = 5 }
+		nu, nv, den = px, py, az
 	}
 	if f >= 0 {
+		u, v := nu/den, nv/den
 		one := simd.f32x4(1)
 		w_c := simd.f32x4(WARP)
 		half_n := simd.f32x4(0.5*GLOBE_N)
@@ -683,7 +728,7 @@ cube_block_4 :: #force_inline proc(m: matrix[3, 3]f32, vx, vy, vz: simd.f32x4) -
 }
 
 @(private="file")
-advect_collide_two :: #force_no_inline proc(g: ^Globe, acc: ^Account, c, ka: int, up0: u8, kb: int, up1: u8, rec: bool) {
+advect_collide_two :: #force_no_inline proc(g: ^Globe, sank_cells: ^[dynamic]i32, fixes: ^[dynamic]Plate_Fix, c, ka: int, up0: u8, kb: int, up1: u8, rec: bool) {
 	#no_bounds_check {
 	conts := raw_data(g.cont)
 	thicks := raw_data(g.thick)
@@ -716,26 +761,26 @@ advect_collide_two :: #force_no_inline proc(g: ^Globe, acc: ^Account, c, ka: int
 		if accretes(won, cr) { won.plate = cr.plate; accreted = true }
 		if floats(cr) do won.thick = min(won.thick + stack*cr.thick, 75)
 	}
-	if sank_p != 255 { g.sank[c] = sank_p; append(&acc.sank_cells, i32(c)) }
+	if sank_p != 255 { g.sank[c] = sank_p; append(sank_cells, i32(c)) }
 	if rec do g.src[c] = from
 	g.next_plate[c] = won.plate
 	g.next_cont[c] = won.cont
 	g.next_thick[c] = won.thick
 	g.next_born[c] = won.born
 	g.next_q_id[c] = won_qid
-	if accreted do append(&acc.fixes, Plate_Fix{i32(c), won.plate})
+	if accreted do append(fixes, Plate_Fix{i32(c), won.plate})
 	}
 }
 
 @(private="file")
-advect_single_span :: #force_no_inline proc(g: ^Globe, acc: ^Account, p, c_start, end: int) {
+advect_single_span :: #force_no_inline proc(g: ^Globe, gaps: ^[dynamic]i32, p, c_start, end: int) {
 	#no_bounds_check {
 	up := u8(p)
 	up4 := u32(up)*0x01010101
-	back := g.back_mat[p]
-	m00, m01, m02 := simd.f32x4(back[0, 0]), simd.f32x4(back[0, 1]), simd.f32x4(back[0, 2])
-	m10, m11, m12 := simd.f32x4(back[1, 0]), simd.f32x4(back[1, 1]), simd.f32x4(back[1, 2])
-	m20, m21, m22 := simd.f32x4(back[2, 0]), simd.f32x4(back[2, 1]), simd.f32x4(back[2, 2])
+	bs := &g.back_splat[p]
+	cx_arr := raw_data(g.cx)
+	cy_arr := raw_data(g.cy)
+	cz_arr := raw_data(g.cz)
 	plates := raw_data(g.plate)
 	conts := raw_data(g.cont)
 	thicks := raw_data(g.thick)
@@ -746,83 +791,103 @@ advect_single_span :: #force_no_inline proc(g: ^Globe, acc: ^Account, p, c_start
 	nthicks := raw_data(g.next_thick)
 	nborns := raw_data(g.next_born)
 	nq_ids := raw_data(g.next_q_id)
-	cx_arr := raw_data(g.cx)
-	cy_arr := raw_data(g.cy)
-	cz_arr := raw_data(g.cz)
 	rec := recording
+	ks: [32]i32
 	c := c_start
-	for ; c + 4 <= end; c += 4 {
-		ks := cube_cell_4_splat(m00, m01, m02, m10, m11, m12, m20, m21, m22, (^simd.f32x4)(&cx_arr[c])^, (^simd.f32x4)(&cy_arr[c])^, (^simd.f32x4)(&cz_arr[c])^)
-		k0, k1, k2, k3 := ks[0], ks[1], ks[2], ks[3]
-		if plates[k0] == up && plates[k1] == up && plates[k2] == up && plates[k3] == up {
-			(^u32)(&nplates[c])^ = up4
-			nconts[c], nconts[c + 1], nconts[c + 2], nconts[c + 3] = conts[k0], conts[k1], conts[k2], conts[k3]
-			nthicks[c], nthicks[c + 1], nthicks[c + 2], nthicks[c + 3] = thicks[k0], thicks[k1], thicks[k2], thicks[k3]
-			nborns[c], nborns[c + 1], nborns[c + 2], nborns[c + 3] = borns[k0], borns[k1], borns[k2], borns[k3]
-			nq_ids[c], nq_ids[c + 1], nq_ids[c + 2], nq_ids[c + 3] = q_ids[k0], q_ids[k1], q_ids[k2], q_ids[k3]
-			if rec {
-				srcs := raw_data(g.src)
-				srcs[c], srcs[c + 1], srcs[c + 2], srcs[c + 3] = i32(k0), i32(k1), i32(k2), i32(k3)
-			}
-		} else {
-			for m in 0..<4 {
-				cm := c + m
-				km_i := ks[m]
-				if plates[km_i] == up {
-					nplates[cm] = up
-					nconts[cm] = conts[km_i]
-					nthicks[cm] = thicks[km_i]
-					nborns[cm] = borns[km_i]
-					nq_ids[cm] = q_ids[km_i]
-					if rec do g.src[cm] = i32(km_i)
+	for c + 4 <= end {
+		n := min(32, (end - c) &~ 3)
+		project_tile_32(bs, cx_arr, cy_arr, cz_arr, c, n, &ks)
+		for m := 0; m < n; m += 4 {
+			cm := c + m
+			k0, k1, k2, k3 := int(ks[m]), int(ks[m + 1]), int(ks[m + 2]), int(ks[m + 3])
+			if plates[k0] == up && plates[k1] == up && plates[k2] == up && plates[k3] == up {
+				(^u32)(&nplates[cm])^ = up4
+				if k1 == k0 + 1 && k2 == k0 + 2 && k3 == k0 + 3 {
+					(^u32)(&nconts[cm])^ = (^u32)(&conts[k0])^
+					(^simd.f32x4)(&nthicks[cm])^ = (^simd.f32x4)(&thicks[k0])^
+					(^simd.f32x4)(&nborns[cm])^ = (^simd.f32x4)(&borns[k0])^
+					(^u64)(&nq_ids[cm])^ = (^u64)(&q_ids[k0])^
 				} else {
-					nplates[cm] = 255
-					nconts[cm] = false
-					nthicks[cm] = 0
-					nborns[cm] = 0
-					nq_ids[cm] = 0
-					if rec do g.src[cm] = -1
-					g.fresh[cm] = 255
-					append(&acc.gaps, i32(cm))
+					nconts[cm], nconts[cm + 1], nconts[cm + 2], nconts[cm + 3] = conts[k0], conts[k1], conts[k2], conts[k3]
+					nthicks[cm], nthicks[cm + 1], nthicks[cm + 2], nthicks[cm + 3] = thicks[k0], thicks[k1], thicks[k2], thicks[k3]
+					nborns[cm], nborns[cm + 1], nborns[cm + 2], nborns[cm + 3] = borns[k0], borns[k1], borns[k2], borns[k3]
+					nq_ids[cm], nq_ids[cm + 1], nq_ids[cm + 2], nq_ids[cm + 3] = q_ids[k0], q_ids[k1], q_ids[k2], q_ids[k3]
+				}
+				if rec {
+					srcs := raw_data(g.src)
+					srcs[cm], srcs[cm + 1], srcs[cm + 2], srcs[cm + 3] = i32(k0), i32(k1), i32(k2), i32(k3)
+				}
+			} else {
+				for q in 0..<4 {
+					cq := cm + q
+					kq := int(ks[m + q])
+					if plates[kq] == up {
+						nplates[cq] = up
+						nconts[cq] = conts[kq]
+						nthicks[cq] = thicks[kq]
+						nborns[cq] = borns[kq]
+						nq_ids[cq] = q_ids[kq]
+						if rec do g.src[cq] = i32(kq)
+					} else {
+						nplates[cq] = 255
+						nconts[cq] = false
+						nthicks[cq] = 0
+						nborns[cq] = 0
+						nq_ids[cq] = 0
+						if rec do g.src[cq] = -1
+						g.fresh[cq] = 255
+						append(gaps, i32(cq))
+					}
 				}
 			}
 		}
+		c += n
 	}
-	for ; c < end; c += 1 {
-		k := cube_cell(back*g.centre[c])
-		if plates[k] == up {
-			nplates[c] = up
-			nconts[c] = conts[k]
-			nthicks[c] = thicks[k]
-			nborns[c] = borns[k]
-			nq_ids[c] = q_ids[k]
-			if rec do g.src[c] = i32(k)
-		} else {
-			nplates[c] = 255
-			nconts[c] = false
-			nthicks[c] = 0
-			nborns[c] = 0
-			nq_ids[c] = 0
-			if rec do g.src[c] = -1
-			g.fresh[c] = 255
-			append(&acc.gaps, i32(c))
+	if c < end {
+		back := g.back_mat[p]
+		for ; c < end; c += 1 {
+			k := cube_cell(back*g.centre[c])
+			if plates[k] == up {
+				nplates[c] = up
+				nconts[c] = conts[k]
+				nthicks[c] = thicks[k]
+				nborns[c] = borns[k]
+				nq_ids[c] = q_ids[k]
+				if rec do g.src[c] = i32(k)
+			} else {
+				nplates[c] = 255
+				nconts[c] = false
+				nthicks[c] = 0
+				nborns[c] = 0
+				nq_ids[c] = 0
+				if rec do g.src[c] = -1
+				g.fresh[c] = 255
+				append(gaps, i32(c))
+			}
 		}
 	}
 	}
 }
 
 @(private="file")
-advect_pair_span :: #force_no_inline proc(g: ^Globe, acc: ^Account, p0, p1, c_start, end: int) {
+project_tile_32 :: #force_no_inline proc(bs: ^[9]simd.f32x4, cx_arr, cy_arr, cz_arr: [^]f32, c, n: int, out: ^[32]i32) {
+	#no_bounds_check {
+	m00, m01, m02 := bs[0], bs[1], bs[2]
+	m10, m11, m12 := bs[3], bs[4], bs[5]
+	m20, m21, m22 := bs[6], bs[7], bs[8]
+	for m := 0; m < n; m += 4 {
+		cm := c + m
+		(^simd.i32x4)(&out[m])^ = cube_cell_4_splat(m00, m01, m02, m10, m11, m12, m20, m21, m22, (^simd.f32x4)(&cx_arr[cm])^, (^simd.f32x4)(&cy_arr[cm])^, (^simd.f32x4)(&cz_arr[cm])^)
+	}
+	}
+}
+
+@(private="file")
+advect_pair_span :: #force_no_inline proc(g: ^Globe, gaps, sank_cells: ^[dynamic]i32, fixes: ^[dynamic]Plate_Fix, p0, p1, c_start, end: int) {
 	#no_bounds_check {
 	up0, up1 := u8(p0), u8(p1)
 	up0_4, up1_4 := u32(up0)*0x01010101, u32(up1)*0x01010101
-	b0, b1 := g.back_mat[p0], g.back_mat[p1]
-	a00, a01, a02 := simd.f32x4(b0[0, 0]), simd.f32x4(b0[0, 1]), simd.f32x4(b0[0, 2])
-	a10, a11, a12 := simd.f32x4(b0[1, 0]), simd.f32x4(b0[1, 1]), simd.f32x4(b0[1, 2])
-	a20, a21, a22 := simd.f32x4(b0[2, 0]), simd.f32x4(b0[2, 1]), simd.f32x4(b0[2, 2])
-	c00, c01, c02 := simd.f32x4(b1[0, 0]), simd.f32x4(b1[0, 1]), simd.f32x4(b1[0, 2])
-	c10, c11, c12 := simd.f32x4(b1[1, 0]), simd.f32x4(b1[1, 1]), simd.f32x4(b1[1, 2])
-	c20, c21, c22 := simd.f32x4(b1[2, 0]), simd.f32x4(b1[2, 1]), simd.f32x4(b1[2, 2])
+	bs0, bs1 := &g.back_splat[p0], &g.back_splat[p1]
 	plates := raw_data(g.plate)
 	conts := raw_data(g.cont)
 	thicks := raw_data(g.thick)
@@ -837,117 +902,320 @@ advect_pair_span :: #force_no_inline proc(g: ^Globe, acc: ^Account, p0, p1, c_st
 	cy_arr := raw_data(g.cy)
 	cz_arr := raw_data(g.cz)
 	rec := recording
+	ka_buf, kb_buf: [32]i32
 	c := c_start
-	for ; c + 4 <= end; c += 4 {
-		vx := (^simd.f32x4)(&cx_arr[c])^
-		vy := (^simd.f32x4)(&cy_arr[c])^
-		vz := (^simd.f32x4)(&cz_arr[c])^
-		ka := cube_cell_4_splat(a00, a01, a02, a10, a11, a12, a20, a21, a22, vx, vy, vz)
-		kb := cube_cell_4_splat(c00, c01, c02, c10, c11, c12, c20, c21, c22, vx, vy, vz)
-		a0, a1, a2, a3 := ka[0], ka[1], ka[2], ka[3]
-		k0, k1, k2, k3 := kb[0], kb[1], kb[2], kb[3]
-		ma := int(plates[a0] == up0) | (int(plates[a1] == up0) << 1) | (int(plates[a2] == up0) << 2) | (int(plates[a3] == up0) << 3)
-		mb := int(plates[k0] == up1) | (int(plates[k1] == up1) << 1) | (int(plates[k2] == up1) << 2) | (int(plates[k3] == up1) << 3)
-		if ma == 15 && mb == 0 {
-			(^u32)(&nplates[c])^ = up0_4
-			nconts[c], nconts[c + 1], nconts[c + 2], nconts[c + 3] = conts[a0], conts[a1], conts[a2], conts[a3]
-			nthicks[c], nthicks[c + 1], nthicks[c + 2], nthicks[c + 3] = thicks[a0], thicks[a1], thicks[a2], thicks[a3]
-			nborns[c], nborns[c + 1], nborns[c + 2], nborns[c + 3] = borns[a0], borns[a1], borns[a2], borns[a3]
-			nq_ids[c], nq_ids[c + 1], nq_ids[c + 2], nq_ids[c + 3] = q_ids[a0], q_ids[a1], q_ids[a2], q_ids[a3]
-			if rec { srcs := raw_data(g.src); srcs[c], srcs[c + 1], srcs[c + 2], srcs[c + 3] = i32(a0), i32(a1), i32(a2), i32(a3) }
-		} else if mb == 15 && ma == 0 {
-			(^u32)(&nplates[c])^ = up1_4
-			nconts[c], nconts[c + 1], nconts[c + 2], nconts[c + 3] = conts[k0], conts[k1], conts[k2], conts[k3]
-			nthicks[c], nthicks[c + 1], nthicks[c + 2], nthicks[c + 3] = thicks[k0], thicks[k1], thicks[k2], thicks[k3]
-			nborns[c], nborns[c + 1], nborns[c + 2], nborns[c + 3] = borns[k0], borns[k1], borns[k2], borns[k3]
-			nq_ids[c], nq_ids[c + 1], nq_ids[c + 2], nq_ids[c + 3] = q_ids[k0], q_ids[k1], q_ids[k2], q_ids[k3]
-			if rec { srcs := raw_data(g.src); srcs[c], srcs[c + 1], srcs[c + 2], srcs[c + 3] = i32(k0), i32(k1), i32(k2), i32(k3) }
-		} else {
-			for m in 0..<4 {
-				cm := c + m
-				ha := (ma & (1 << uint(m))) != 0
-				hb := (mb & (1 << uint(m))) != 0
-				if ha && !hb {
-					k := ka[m]
-					nplates[cm] = up0; nconts[cm] = conts[k]; nthicks[cm] = thicks[k]; nborns[cm] = borns[k]; nq_ids[cm] = q_ids[k]
-					if rec do g.src[cm] = i32(k)
-				} else if !ha && hb {
-					k := kb[m]
-					nplates[cm] = up1; nconts[cm] = conts[k]; nthicks[cm] = thicks[k]; nborns[cm] = borns[k]; nq_ids[cm] = q_ids[k]
-					if rec do g.src[cm] = i32(k)
-				} else if ha && hb {
-					advect_collide_two(g, acc, cm, ka[m], up0, kb[m], up1, rec)
+	for c + 4 <= end {
+		n := min(32, (end - c) &~ 3)
+		project_tile_32(bs0, cx_arr, cy_arr, cz_arr, c, n, &ka_buf)
+		project_tile_32(bs1, cx_arr, cy_arr, cz_arr, c, n, &kb_buf)
+		for m := 0; m < n; m += 4 {
+			cm := c + m
+			a0, a1, a2, a3 := int(ka_buf[m]), int(ka_buf[m + 1]), int(ka_buf[m + 2]), int(ka_buf[m + 3])
+			k0, k1, k2, k3 := int(kb_buf[m]), int(kb_buf[m + 1]), int(kb_buf[m + 2]), int(kb_buf[m + 3])
+			ma := int(plates[a0] == up0) | (int(plates[a1] == up0) << 1) | (int(plates[a2] == up0) << 2) | (int(plates[a3] == up0) << 3)
+			mb := int(plates[k0] == up1) | (int(plates[k1] == up1) << 1) | (int(plates[k2] == up1) << 2) | (int(plates[k3] == up1) << 3)
+			if ma == 15 && mb == 0 {
+				(^u32)(&nplates[cm])^ = up0_4
+				if a1 == a0 + 1 && a2 == a0 + 2 && a3 == a0 + 3 {
+					(^u32)(&nconts[cm])^ = (^u32)(&conts[a0])^
+					(^simd.f32x4)(&nthicks[cm])^ = (^simd.f32x4)(&thicks[a0])^
+					(^simd.f32x4)(&nborns[cm])^ = (^simd.f32x4)(&borns[a0])^
+					(^u64)(&nq_ids[cm])^ = (^u64)(&q_ids[a0])^
 				} else {
-					nplates[cm] = 255; nconts[cm] = false; nthicks[cm] = 0; nborns[cm] = 0; nq_ids[cm] = 0
-					if rec do g.src[cm] = -1
-					g.fresh[cm] = 255
-					append(&acc.gaps, i32(cm))
+					nconts[cm], nconts[cm + 1], nconts[cm + 2], nconts[cm + 3] = conts[a0], conts[a1], conts[a2], conts[a3]
+					nthicks[cm], nthicks[cm + 1], nthicks[cm + 2], nthicks[cm + 3] = thicks[a0], thicks[a1], thicks[a2], thicks[a3]
+					nborns[cm], nborns[cm + 1], nborns[cm + 2], nborns[cm + 3] = borns[a0], borns[a1], borns[a2], borns[a3]
+					nq_ids[cm], nq_ids[cm + 1], nq_ids[cm + 2], nq_ids[cm + 3] = q_ids[a0], q_ids[a1], q_ids[a2], q_ids[a3]
+				}
+				if rec { srcs := raw_data(g.src); srcs[cm], srcs[cm + 1], srcs[cm + 2], srcs[cm + 3] = i32(a0), i32(a1), i32(a2), i32(a3) }
+			} else if mb == 15 && ma == 0 {
+				(^u32)(&nplates[cm])^ = up1_4
+				if k1 == k0 + 1 && k2 == k0 + 2 && k3 == k0 + 3 {
+					(^u32)(&nconts[cm])^ = (^u32)(&conts[k0])^
+					(^simd.f32x4)(&nthicks[cm])^ = (^simd.f32x4)(&thicks[k0])^
+					(^simd.f32x4)(&nborns[cm])^ = (^simd.f32x4)(&borns[k0])^
+					(^u64)(&nq_ids[cm])^ = (^u64)(&q_ids[k0])^
+				} else {
+					nconts[cm], nconts[cm + 1], nconts[cm + 2], nconts[cm + 3] = conts[k0], conts[k1], conts[k2], conts[k3]
+					nthicks[cm], nthicks[cm + 1], nthicks[cm + 2], nthicks[cm + 3] = thicks[k0], thicks[k1], thicks[k2], thicks[k3]
+					nborns[cm], nborns[cm + 1], nborns[cm + 2], nborns[cm + 3] = borns[k0], borns[k1], borns[k2], borns[k3]
+					nq_ids[cm], nq_ids[cm + 1], nq_ids[cm + 2], nq_ids[cm + 3] = q_ids[k0], q_ids[k1], q_ids[k2], q_ids[k3]
+				}
+				if rec { srcs := raw_data(g.src); srcs[cm], srcs[cm + 1], srcs[cm + 2], srcs[cm + 3] = i32(k0), i32(k1), i32(k2), i32(k3) }
+			} else {
+				for q in 0..<4 {
+					cq := cm + q
+					ha := (ma & (1 << uint(q))) != 0
+					hb := (mb & (1 << uint(q))) != 0
+					if ha && !hb {
+						k := int(ka_buf[m + q])
+						nplates[cq] = up0; nconts[cq] = conts[k]; nthicks[cq] = thicks[k]; nborns[cq] = borns[k]; nq_ids[cq] = q_ids[k]
+						if rec do g.src[cq] = i32(k)
+					} else if !ha && hb {
+						k := int(kb_buf[m + q])
+						nplates[cq] = up1; nconts[cq] = conts[k]; nthicks[cq] = thicks[k]; nborns[cq] = borns[k]; nq_ids[cq] = q_ids[k]
+						if rec do g.src[cq] = i32(k)
+					} else if ha && hb {
+						advect_collide_two(g, sank_cells, fixes, cq, int(ka_buf[m + q]), up0, int(kb_buf[m + q]), up1, rec)
+					} else {
+						nplates[cq] = 255; nconts[cq] = false; nthicks[cq] = 0; nborns[cq] = 0; nq_ids[cq] = 0
+						if rec do g.src[cq] = -1
+						g.fresh[cq] = 255
+						append(gaps, i32(cq))
+					}
 				}
 			}
 		}
+		c += n
+	}
+	if c < end {
+		b0, b1 := g.back_mat[p0], g.back_mat[p1]
+		for ; c < end; c += 1 {
+			xc := g.centre[c]
+			ka := cube_cell(b0*xc)
+			kb := cube_cell(b1*xc)
+			ha := plates[ka] == up0
+			hb := plates[kb] == up1
+			if ha && !hb {
+				nplates[c] = up0; nconts[c] = conts[ka]; nthicks[c] = thicks[ka]; nborns[c] = borns[ka]; nq_ids[c] = q_ids[ka]
+				if rec do g.src[c] = i32(ka)
+			} else if !ha && hb {
+				nplates[c] = up1; nconts[c] = conts[kb]; nthicks[c] = thicks[kb]; nborns[c] = borns[kb]; nq_ids[c] = q_ids[kb]
+				if rec do g.src[c] = i32(kb)
+			} else if ha && hb {
+				advect_collide_two(g, sank_cells, fixes, c, ka, up0, kb, up1, rec)
+			} else {
+				nplates[c] = 255; nconts[c] = false; nthicks[c] = 0; nborns[c] = 0; nq_ids[c] = 0
+				if rec do g.src[c] = -1
+				g.fresh[c] = 255
+				append(gaps, i32(c))
+			}
+		}
+	}
+	}
+}
+
+@(private="file")
+advect_multi_span :: #force_no_inline proc(g: ^Globe, gaps, sank_cells: ^[dynamic]i32, fixes: ^[dynamic]Plate_Fix, reach: [2]u64, c_start, end: int) {
+	#no_bounds_check {
+	ps: [16]u8
+	cnt := 0
+	for half in 0..<2 do for bits := reach[half]; bits != 0; bits &= bits - 1 {
+		if cnt < 16 {
+			ps[cnt] = u8(half*64 + int(intrinsics.count_trailing_zeros(bits)))
+			cnt += 1
+		}
+	}
+	plates := raw_data(g.plate)
+	conts := raw_data(g.cont)
+	thicks := raw_data(g.thick)
+	borns := raw_data(g.born)
+	q_ids := raw_data(g.q_id)
+	nplates := raw_data(g.next_plate)
+	nconts := raw_data(g.next_cont)
+	nthicks := raw_data(g.next_thick)
+	nborns := raw_data(g.next_born)
+	nq_ids := raw_data(g.next_q_id)
+	cx_arr := raw_data(g.cx)
+	cy_arr := raw_data(g.cy)
+	cz_arr := raw_data(g.cz)
+	bounds := raw_data(g.bound)
+	nbrs := raw_data(g.nbr)
+	srcs := raw_data(g.src)
+	freshes := raw_data(g.fresh)
+	sanks := raw_data(g.sank)
+	rec := recording
+	k_buf: [32]i32
+	won_k: [32]i32
+	won_p: [32]u8
+	won_cnt: [32]u8
+	c := c_start
+	for c + 4 <= end {
+		n := min(32, (end - c) &~ 3)
+		for m in 0..<n do won_cnt[m] = 0
+		multi_mask := u32(0)
+		// First pass: SIMD-project each candidate plate, recording hits (90%+ of cells hit exactly 1 plate!).
+		for pi in 0..<cnt {
+			up := ps[pi]
+			project_tile_32(&g.back_splat[up], cx_arr, cy_arr, cz_arr, c, n, &k_buf)
+			for m in 0..<n {
+				k := k_buf[m]
+				if plates[k] == up {
+					if won_cnt[m] == 0 {
+						won_k[m] = k
+						won_p[m] = up
+					} else {
+						multi_mask |= u32(1) << u32(m)
+					}
+					won_cnt[m] += 1
+				}
+			}
+		}
+		for m in 0..<n {
+			cm := c + m
+			wc := won_cnt[m]
+			if wc == 1 {
+				k := won_k[m]
+				nplates[cm] = won_p[m]
+				nconts[cm] = conts[k]
+				nthicks[cm] = thicks[k]
+				nborns[cm] = borns[k]
+				nq_ids[cm] = q_ids[k]
+				if rec do srcs[cm] = k
+			} else if wc == 0 {
+				nplates[cm] = 255; nconts[cm] = false; nthicks[cm] = 0; nborns[cm] = 0; nq_ids[cm] = 0
+				if rec do srcs[cm] = -1
+				freshes[cm] = 255
+				append(gaps, i32(cm))
+			} else {
+				// Exact ascending-plate multi-plate collision resolution (bit-identical!).
+				xc := g.centre[cm]
+				won, has, from := Crust{}, false, i32(-1)
+				won_qid := u16(0)
+				accreted := false
+				sank_p := u8(255)
+				ci := cm & 255
+				cj := (cm >> 8) & 255
+				closing := bounds[cm] == 1
+				if ci > 0 && ci < 255 && cj > 0 && cj < 255 {
+					closing ||= bounds[cm + 1] == 1 || bounds[cm - 1] == 1 || bounds[cm + GLOBE_N] == 1 || bounds[cm - GLOBE_N] == 1
+				} else {
+					for nb_c in nbrs[cm][:4] do closing ||= bounds[nb_c] == 1
+				}
+				stack := STACK if closing else 0
+				for pi in 0..<cnt {
+					p := ps[pi]
+					k := cube_cell(g.back_mat[p]*xc)
+					if plates[k] != p do continue
+					cr := Crust{thick = thicks[k], born = borns[k], plate = p, cont = conts[k]}
+					cqid := q_ids[k]
+					if !has {
+						won, has, from, won_qid = cr, true, i32(k), cqid
+					} else if overrides(cr, won) {
+						if !floats(won) do sank_p = won.plate
+						if accretes(cr, won) { cr.plate = won.plate; accreted = true } else { accreted = false }
+						if floats(won) do cr.thick = min(cr.thick + stack*won.thick, 75)
+						won, from, won_qid = cr, i32(k), cqid
+					} else {
+						if !floats(cr) do sank_p = cr.plate
+						if accretes(won, cr) { won.plate = cr.plate; accreted = true }
+						if floats(cr) do won.thick = min(won.thick + stack*cr.thick, 75)
+					}
+				}
+				if sank_p != 255 { sanks[cm] = sank_p; append(sank_cells, i32(cm)) }
+				if rec do srcs[cm] = from
+				nplates[cm] = won.plate; nconts[cm] = won.cont; nthicks[cm] = won.thick; nborns[cm] = won.born; nq_ids[cm] = won_qid
+				if accreted do append(fixes, Plate_Fix{i32(cm), won.plate})
+			}
+		}
+		_ = multi_mask
+		c += n
 	}
 	for ; c < end; c += 1 {
 		xc := g.centre[c]
-		ka := cube_cell(b0*xc)
-		kb := cube_cell(b1*xc)
-		ha := plates[ka] == up0
-		hb := plates[kb] == up1
-		if ha && !hb {
-			nplates[c] = up0; nconts[c] = conts[ka]; nthicks[c] = thicks[ka]; nborns[c] = borns[ka]; nq_ids[c] = q_ids[ka]
-			if rec do g.src[c] = i32(ka)
-		} else if !ha && hb {
-			nplates[c] = up1; nconts[c] = conts[kb]; nthicks[c] = thicks[kb]; nborns[c] = borns[kb]; nq_ids[c] = q_ids[kb]
-			if rec do g.src[c] = i32(kb)
-		} else if ha && hb {
-			advect_collide_two(g, acc, c, ka, up0, kb, up1, rec)
+		won, has, from := Crust{}, false, i32(-1)
+		won_qid := u16(0)
+		accreted := false
+		sank_p := u8(255)
+		closing_done := false
+		stack: f32
+		for pi in 0..<cnt {
+			p := ps[pi]
+			k := cube_cell(g.back_mat[p]*xc)
+			if plates[k] != p do continue
+			cr := Crust{thick = thicks[k], born = borns[k], plate = p, cont = conts[k]}
+			cqid := q_ids[k]
+			if !has {
+				won, has, from, won_qid = cr, true, i32(k), cqid
+			} else {
+				if !closing_done {
+					ci := c & 255
+					cj := (c >> 8) & 255
+					closing := bounds[c] == 1
+					if ci > 0 && ci < 255 && cj > 0 && cj < 255 {
+						closing ||= bounds[c + 1] == 1 || bounds[c - 1] == 1 || bounds[c + GLOBE_N] == 1 || bounds[c - GLOBE_N] == 1
+					} else {
+						for nb_c in nbrs[c][:4] do closing ||= bounds[nb_c] == 1
+					}
+					stack = STACK if closing else 0
+					closing_done = true
+				}
+				if overrides(cr, won) {
+					if !floats(won) do sank_p = won.plate
+					if accretes(cr, won) { cr.plate = won.plate; accreted = true } else { accreted = false }
+					if floats(won) do cr.thick = min(cr.thick + stack*won.thick, 75)
+					won, from, won_qid = cr, i32(k), cqid
+				} else {
+					if !floats(cr) do sank_p = cr.plate
+					if accretes(won, cr) { won.plate = cr.plate; accreted = true }
+					if floats(cr) do won.thick = min(won.thick + stack*cr.thick, 75)
+				}
+			}
+		}
+		if sank_p != 255 { sanks[c] = sank_p; append(sank_cells, i32(c)) }
+		if rec do srcs[c] = from
+		if has {
+			nplates[c] = won.plate; nconts[c] = won.cont; nthicks[c] = won.thick; nborns[c] = won.born; nq_ids[c] = won_qid
+			if accreted do append(fixes, Plate_Fix{i32(c), won.plate})
 		} else {
 			nplates[c] = 255; nconts[c] = false; nthicks[c] = 0; nborns[c] = 0; nq_ids[c] = 0
-			if rec do g.src[c] = -1
-			g.fresh[c] = 255
-			append(&acc.gaps, i32(c))
+			freshes[c] = 255
+			append(gaps, i32(c))
 		}
 	}
 	}
 }
 km :: #force_inline proc(a, b: [3]f32) -> f32 { return linalg.length(a - b)*PLANET }
 
+fast_floor :: #force_inline proc(x: f32) -> (i: i32, f: f32) {
+	i = i32(x)
+	f = f32(i)
+	if x < f { i -= 1; f -= 1 }
+	return
+}
+
 // Smooth noise on the sphere, -1 to 1, over waves of `wave` km and shorter.
-// Vectorizes all 8 cube corners using 8-wide SIMD, accumulating trilinear weights in exact 0..7 order.
+// Uses native 4-wide SIMD (SSE2 & NEON) for the low/high z-planes, sharing vy hash and xy weights,
+// accumulating trilinear weights in exact 0..7 order (zero spills!).
 noise3 :: proc(p: [3]f32, wave: f32, octaves: int, s: u32) -> f32 {
 	sum, amp, total: f32 = 0, 1, 0
 	q := p*PLANET/wave
-	OFF_X :: simd.u32x8{0, 1, 0, 1, 7919, 7920, 7919, 7920}
-	OFF_Y :: simd.u32x8{0, 0, 1, 1, 0, 0, 1, 1}
-	MUL_X := simd.u32x8(0x9E3779B1)
-	MUL_Y := simd.u32x8(0x85EBCA77)
-	MUL_1 := simd.u32x8(0x2C1B3C6D)
-	MUL_2 := simd.u32x8(0x297A2D39)
-	SH_15 := simd.u32x8(15)
-	SH_12 := simd.u32x8(12)
-	SH_8  := simd.u32x8(8)
-	SCALE := simd.f32x8(1.0/16777216.0)
+	OFF_X0 :: simd.u32x4{0, 1, 0, 1}
+	OFF_X1 :: simd.u32x4{7919, 7920, 7919, 7920}
+	OFF_Y  :: simd.u32x4{0, 0, 1, 1}
+	MUL_X := simd.u32x4(0x9E3779B1)
+	MUL_Y := simd.u32x4(0x85EBCA77)
+	MUL_1 := simd.u32x4(0x2C1B3C6D)
+	MUL_2 := simd.u32x4(0x297A2D39)
+	SH_15 := simd.u32x4(15)
+	SH_12 := simd.u32x4(12)
+	SH_8  := simd.u32x4(8)
+	SCALE := simd.f32x4(1.0/16777216.0)
 	for o in 0..<octaves {
-		fx, fy, fz := math.floor(q.x), math.floor(q.y), math.floor(q.z)
+		ix, fx := fast_floor(q.x)
+		iy, fy := fast_floor(q.y)
+		iz, fz := fast_floor(q.z)
 		tx, ty, tz := q.x - fx, q.y - fy, q.z - fz
 		tx = tx*tx*(3 - 2*tx)
 		ty = ty*ty*(3 - 2*ty)
 		tz = tz*tz*(3 - 2*tz)
 		ox, oy, oz := 1 - tx, 1 - ty, 1 - tz
-		bx := u32(i32(fx) + 7919*i32(fz))
-		by := u32(i32(fy))
-		vx := simd.u32x8(bx) + OFF_X
-		vy := simd.u32x8(by) + OFF_Y
-		vs := simd.u32x8((s + u32(o))*0xC2B2AE3D)
-		h := (vx*MUL_X) ~ (vy*MUL_Y) ~ vs
-		h ~= simd.shr(h, SH_15); h *= MUL_1
-		h ~= simd.shr(h, SH_12); h *= MUL_2
-		h ~= simd.shr(h, SH_15)
-		hf := simd.f32x8(simd.shr(h, SH_8))*SCALE
-		wx := simd.f32x8{ox, tx, ox, tx, ox, tx, ox, tx}
-		wy := simd.f32x8{oy, oy, ty, ty, oy, oy, ty, ty}
-		wz := simd.f32x8{oz, oz, oz, oz, tz, tz, tz, tz}
-		prod := simd.to_array(((wx*wy)*wz)*hf)
-		v := prod[0] + prod[1] + prod[2] + prod[3] + prod[4] + prod[5] + prod[6] + prod[7]
+		bx := simd.u32x4(u32(ix + 7919*iz))
+		vys := ((simd.u32x4(u32(iy)) + OFF_Y)*MUL_Y) ~ simd.u32x4((s + u32(o))*0xC2B2AE3D)
+		h0 := ((bx + OFF_X0)*MUL_X) ~ vys
+		h0 ~= simd.shr(h0, SH_15); h0 *= MUL_1
+		h0 ~= simd.shr(h0, SH_12); h0 *= MUL_2
+		h0 ~= simd.shr(h0, SH_15)
+		hf0 := simd.f32x4(simd.shr(h0, SH_8))*SCALE
+		h1 := ((bx + OFF_X1)*MUL_X) ~ vys
+		h1 ~= simd.shr(h1, SH_15); h1 *= MUL_1
+		h1 ~= simd.shr(h1, SH_12); h1 *= MUL_2
+		h1 ~= simd.shr(h1, SH_15)
+		hf1 := simd.f32x4(simd.shr(h1, SH_8))*SCALE
+		wxy := simd.f32x4{ox, tx, ox, tx}*simd.f32x4{oy, oy, ty, ty}
+		p0 := simd.to_array((wxy*simd.f32x4(oz))*hf0)
+		p1 := simd.to_array((wxy*simd.f32x4(tz))*hf1)
+		v := ((((((p0[0] + p0[1]) + p0[2]) + p0[3]) + p1[0]) + p1[1]) + p1[2]) + p1[3]
 		sum += amp*(2*v - 1)
 		total += amp
 		amp *= 0.5
@@ -1040,6 +1308,28 @@ q_palette_compact :: proc(g: ^Globe) {
 
 // Re-home q_ids on planet for cells that changed plate (accretion or smoothing), preserving exact q.
 @(private="file")
+apply_q_fixes_list :: proc(g: ^Globe, q_ids: []u16, lists: [][dynamic]Plate_Fix) {
+	total := 0
+	for l in lists do total += len(l)
+	if total == 0 do return
+	if len(g.q_table) + total > 50000 do q_palette_compact(g)
+	remap := make(map[u32]u16, min(total*2, 1024), context.temp_allocator)
+	for l in lists do for fix in l {
+		old := q_ids[fix.c]
+		if g.q_owner[old] == fix.new_plate do continue
+		key := (u32(old) << 8) | u32(fix.new_plate)
+		if ni, ok := remap[key]; ok {
+			q_ids[fix.c] = ni
+		} else {
+			ni = u16(len(g.q_table))
+			append(&g.q_table, g.q_table[old])
+			append(&g.q_owner, fix.new_plate)
+			remap[key] = ni
+			q_ids[fix.c] = ni
+		}
+	}
+}
+@(private="file")
 apply_q_fixes :: proc(g: ^Globe, q_ids: []u16) {
 	total := 0
 	for &a in crew.accounts do total += len(a.fixes)
@@ -1131,6 +1421,7 @@ globe_init :: proc() {
 	g^ = {dt = DT, cell_km = CELL_KM, n_cells = GLOBE_CELLS}
 	g.centre, g.area, g.nbr, g.block = make([][3]f32, GLOBE_CELLS), make([]f32, GLOBE_CELLS), make([][8]i32, GLOBE_CELLS), make([]i32, GLOBE_CELLS)
 	g.cx, g.cy, g.cz = make([]f32, GLOBE_CELLS), make([]f32, GLOBE_CELLS), make([]f32, GLOBE_CELLS)
+	g.cell_xyza = make([]simd.f32x4, GLOBE_CELLS)
 	g.plate, g.cont, g.thick, g.born = make([]u8, GLOBE_CELLS), make([]bool, GLOBE_CELLS), make([]f32, GLOBE_CELLS), make([]f32, GLOBE_CELLS)
 	g.q_id, g.next_q_id = make([]u16, GLOBE_CELLS), make([]u16, GLOBE_CELLS)
 	g.next_plate, g.next_cont, g.next_thick, g.next_born = make([]u8, GLOBE_CELLS), make([]bool, GLOBE_CELLS), make([]f32, GLOBE_CELLS), make([]f32, GLOBE_CELLS)
@@ -1140,10 +1431,15 @@ globe_init :: proc() {
 	slice.fill(g.sank, 255)
 	for f in Globe_Field do if f != .Height {
 		g.df[f] = make([]Spread_Val, GLOBE_CELLS)
-		g.exp_stamp[f] = make([]u16, GLOBE_CELLS)
 		g.exp_gen[f] = 1
 	}
+	g.slab_blk = make([]u8, (GLOBE_CELLS + 63)/64)
+	g.spot_blk = make([]u8, (GLOBE_CELLS + 63)/64)
+	g.sea_bits = make([]u64, (GLOBE_CELLS + 63)/64)
 	g.near = make([][9]i32, 6*GLOBE_BN*GLOBE_BN)
+	g.block_cx = make([]simd.f32x4, 6*GLOBE_BN*GLOBE_BN)
+	g.block_cy = make([]simd.f32x4, 6*GLOBE_BN*GLOBE_BN)
+	g.block_cz = make([]simd.f32x4, 6*GLOBE_BN*GLOBE_BN)
 	g.masks = make([][2]u64, 6*GLOBE_BN*GLOBE_BN)
 	g.block_reach = make([][2]u64, 6*GLOBE_BN*GLOBE_BN)
 	g.setback, g.flow = make([]f32, GLOBE_CELLS), make([]f32, GLOBE_CELLS)
@@ -1158,7 +1454,7 @@ globe_init :: proc() {
 	init_ctx.shape = shape
 
 	// Pass 1 (parallel): centre, unscaled area, block, setback, continent shape.
-	crew_run(GLOBE_CELLS, proc(id, lo, hi: int) {
+	crew_run_dyn(GLOBE_CELLS, proc(id, lo, hi: int) {
 		g := globe
 		mid := init_ctx.mid
 		s := init_ctx.s
@@ -1203,7 +1499,7 @@ globe_init :: proc() {
 	init_ctx.seeds = seeds
 
 	// Pass 2 (parallel): scale area, build 8 neighbours (direct for face interior, projected on face edges), assign initial crust, init dist.
-	crew_run(GLOBE_CELLS, proc(id, lo, hi: int) {
+	crew_run_dyn(GLOBE_CELLS, proc(id, lo, hi: int) {
 		g := globe
 		scale := init_ctx.area_scale
 		edge := init_ctx.edge
@@ -1212,11 +1508,13 @@ globe_init :: proc() {
 		gt := g.t
 		steps := [8][2]f32{{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, 1}, {1, -1}, {-1, -1}}
 		for c in lo..<hi {
-			g.area[c] *= scale
+			ar := g.area[c]*scale
+			g.area[c] = ar
 			f := c >> 16
 			j := (c >> 8) & 255
 			i := c & 255
 			x := g.centre[c]
+			g.cell_xyza[c] = {x.x, x.y, x.z, ar}
 			if i > 0 && i < GLOBE_N - 1 && j > 0 && j < GLOBE_N - 1 {
 				ci := i32(c)
 				g.nbr[c] = {ci + 1, ci - 1, ci + GLOBE_N, ci - GLOBE_N, ci + GLOBE_N + 1, ci + GLOBE_N - 1, ci - GLOBE_N + 1, ci - GLOBE_N - 1}
@@ -1247,13 +1545,21 @@ globe_init :: proc() {
 		}
 	})
 
-	// Pass 3 (parallel): neighbouring blocks for each block.
-	crew_run(len(g.near), proc(id, lo, hi: int) {
+	// Pass 3 (parallel): neighbouring blocks and precomputed 4-corner unit vectors for each block.
+	crew_run_dyn(len(g.near), proc(id, lo, hi: int) {
 		g := globe
+		cx_arr := g.cx
+		cy_arr := g.cy
+		cz_arr := g.cz
 		for b in lo..<hi {
 			g.near[b] = -1
 			g.near[b][0] = i32(b)
 			f, bj, bi := b/(GLOBE_BN*GLOBE_BN), (b/GLOBE_BN)%GLOBE_BN, b%GLOBE_BN
+			base := (f*GLOBE_N + bj*4)*GLOBE_N + bi*4
+			i0, i1, i2, i3 := base, base + 3, base + 3*GLOBE_N, base + 3*GLOBE_N + 3
+			g.block_cx[b] = {cx_arr[i0], cx_arr[i1], cx_arr[i2], cx_arr[i3]}
+			g.block_cy[b] = {cy_arr[i0], cy_arr[i1], cy_arr[i2], cy_arr[i3]}
+			g.block_cz[b] = {cz_arr[i0], cz_arr[i1], cz_arr[i2], cz_arr[i3]}
 			cnt := 1
 			for j in bj*GLOBE_B..<(bj + 1)*GLOBE_B do for i in bi*GLOBE_B..<(bi + 1)*GLOBE_B {
 				if i != bi*GLOBE_B && j != bj*GLOBE_B && i != (bi + 1)*GLOBE_B - 1 && j != (bj + 1)*GLOBE_B - 1 do continue
@@ -1301,7 +1607,41 @@ measure_reduce :: proc(g: ^Globe) {
 			if p.alive && p.area == 0 do p.alive = false
 		}
 	}
+	g.measure_dirty = 0
 	rebuild_alive(g)
+}
+
+// Vertical-SIMD cell accumulator: exact left-to-right f32 order, zero simd.to_array spills, single 16B load per cell.
+@(private="file")
+measure_accum_cell :: #force_inline proc(
+	v: simd.f32x4,
+	is_cont: bool,
+	ar: ^f32,
+	acc_c: ^simd.f32x4,
+	kr: ^f32,
+	acc_kc: ^simd.f32x4,
+	acc_d1: ^simd.f32x4,
+	acc_d2: ^simd.f32x4,
+) {
+	C_1001 :: simd.f32x4{1.05, 0, 0, 1.05}
+	C_0100 :: simd.f32x4{0, 1.05, 0, 0}
+	s := simd.extract(v, 3)
+	s4 := simd.swizzle(v, 3, 3, 3, 3)
+	xs := v*s4
+	ar^ += s
+	acc_c^ += xs
+	w4 := s4
+	if is_cont {
+		kr^ += s
+		acc_kc^ += xs
+		w4 = s4*simd.f32x4(1 + KEEL)
+	}
+	v_xxxy := simd.swizzle(v, 0, 0, 0, 1)
+	v_xyzy := simd.swizzle(v, 0, 1, 2, 1)
+	acc_d1^ += w4*(C_1001 - v_xxxy*v_xyzy)
+	v_yz := simd.swizzle(v, 1, 2, 3, 3)
+	v_zz := simd.swizzle(v, 2, 2, 3, 3)
+	acc_d2^ += w4*(C_0100 - v_yz*v_zz)
 }
 
 // Each step's measure of the plates: their areas, continents, middles and the drag on them.
@@ -1332,119 +1672,25 @@ globe_measure :: proc() {
 			a.area, a.cont, a.centre, a.cont_centre, a.drag = {}, {}, {}, {}, {}
 			plates := raw_data(g.plate)
 			conts := raw_data(g.cont)
-			centres := raw_data(g.centre)
-			cx_arr := raw_data(g.cx)
-			cy_arr := raw_data(g.cy)
-			cz_arr := raw_data(g.cz)
-			areas := raw_data(g.area)
-			c105 := simd.f32x4(1.05)
-			c0 := simd.f32x4(0)
-			ck := simd.f32x4(1 + KEEL)
+			xyza := raw_data(g.cell_xyza)
 			c := lo
 			for c < hi {
-				if c + 8 <= hi {
-					pc := plates[c]
-					splat := u64(pc)*0x0101010101010101
-					if (^u64)(&plates[c])^ == splat {
-						ar := a.area[pc]
-						cr := a.centre[pc]
-						d0, d1, d2, d3, d4, d5 := a.drag[pc][0], a.drag[pc][1], a.drag[pc][2], a.drag[pc][3], a.drag[pc][4], a.drag[pc][5]
-						c_bits := (^u64)(&conts[c])^
-						if c_bits == 0 {
-							for half := 0; half < 8; half += 4 {
-								ck_i := c + half
-								x4 := (^simd.f32x4)(&cx_arr[ck_i])^
-								y4 := (^simd.f32x4)(&cy_arr[ck_i])^
-								z4 := (^simd.f32x4)(&cz_arr[ck_i])^
-								s4 := (^simd.f32x4)(&areas[ck_i])^
-								sa := simd.to_array(s4)
-								xs := simd.to_array(x4*s4)
-								ys := simd.to_array(y4*s4)
-								zs := simd.to_array(z4*s4)
-								v0 := simd.to_array(s4*(c105 - x4*x4))
-								v1 := simd.to_array(s4*(c0 - x4*y4))
-								v2 := simd.to_array(s4*(c0 - x4*z4))
-								v3 := simd.to_array(s4*(c105 - y4*y4))
-								v4 := simd.to_array(s4*(c0 - y4*z4))
-								v5 := simd.to_array(s4*(c105 - z4*z4))
-								#unroll for k in 0..<4 {
-									ar += sa[k]
-									cr.x += xs[k]; cr.y += ys[k]; cr.z += zs[k]
-									d0 += v0[k]; d1 += v1[k]; d2 += v2[k]; d3 += v3[k]; d4 += v4[k]; d5 += v5[k]
-								}
-							}
-						} else if c_bits == 0x0101010101010101 {
-							kr := a.cont[pc]
-							kcr := a.cont_centre[pc]
-							for half := 0; half < 8; half += 4 {
-								ck_i := c + half
-								x4 := (^simd.f32x4)(&cx_arr[ck_i])^
-								y4 := (^simd.f32x4)(&cy_arr[ck_i])^
-								z4 := (^simd.f32x4)(&cz_arr[ck_i])^
-								s4 := (^simd.f32x4)(&areas[ck_i])^
-								w4 := s4*ck
-								sa := simd.to_array(s4)
-								xs := simd.to_array(x4*s4)
-								ys := simd.to_array(y4*s4)
-								zs := simd.to_array(z4*s4)
-								v0 := simd.to_array(w4*(c105 - x4*x4))
-								v1 := simd.to_array(w4*(c0 - x4*y4))
-								v2 := simd.to_array(w4*(c0 - x4*z4))
-								v3 := simd.to_array(w4*(c105 - y4*y4))
-								v4 := simd.to_array(w4*(c0 - y4*z4))
-								v5 := simd.to_array(w4*(c105 - z4*z4))
-								#unroll for k in 0..<4 {
-									ar += sa[k]; kr += sa[k]
-									cr.x += xs[k]; cr.y += ys[k]; cr.z += zs[k]
-									kcr.x += xs[k]; kcr.y += ys[k]; kcr.z += zs[k]
-									d0 += v0[k]; d1 += v1[k]; d2 += v2[k]; d3 += v3[k]; d4 += v4[k]; d5 += v5[k]
-								}
-							}
-							a.cont[pc] = kr
-							a.cont_centre[pc] = kcr
-						} else {
-							kr := a.cont[pc]
-							kcr := a.cont_centre[pc]
-							for k in 0..<8 {
-								ck_i := c + k
-								is_cont := conts[ck_i]
-								x, s := centres[ck_i], areas[ck_i]
-								ar += s
-								cr += x*s
-								w := s
-								if is_cont { kr += s; kcr += x*s; w = s*(1 + KEEL) }
-								d0 += w*(1.05 - x.x*x.x)
-								d1 += w*(0 - x.x*x.y)
-								d2 += w*(0 - x.x*x.z)
-								d3 += w*(1.05 - x.y*x.y)
-								d4 += w*(0 - x.y*x.z)
-								d5 += w*(1.05 - x.z*x.z)
-							}
-							a.cont[pc] = kr
-							a.cont_centre[pc] = kcr
-						}
-						a.area[pc] = ar
-						a.centre[pc] = cr
-						a.drag[pc] = {d0, d1, d2, d3, d4, d5}
-						c += 8
-						continue
-					}
+				pc := plates[c]
+				ar, kr := a.area[pc], a.cont[pc]
+				cr, kcr := a.centre[pc], a.cont_centre[pc]
+				dp := a.drag[pc]
+				acc_c := simd.f32x4{cr.x, cr.y, cr.z, 0}
+				acc_kc := simd.f32x4{kcr.x, kcr.y, kcr.z, 0}
+				acc_d1 := simd.f32x4{dp[0], dp[1], dp[2], dp[3]}
+				acc_d2 := simd.f32x4{dp[4], dp[5], 0, 0}
+				for c < hi && plates[c] == pc {
+					measure_accum_cell(xyza[c], conts[c], &ar, &acc_c, &kr, &acc_kc, &acc_d1, &acc_d2)
+					c += 1
 				}
-				pl := plates[c]
-				is_cont := conts[c]
-				x, s := centres[c], areas[c]
-				a.area[pl] += s
-				a.centre[pl] += x*s
-				if is_cont { a.cont[pl] += s; a.cont_centre[pl] += x*s }
-				w := s*(1 + KEEL*f32(int(is_cont)))
-				d := &a.drag[pl]
-				d[0] += w*(1.05 - x.x*x.x)
-				d[1] += w*(0 - x.x*x.y)
-				d[2] += w*(0 - x.x*x.z)
-				d[3] += w*(1.05 - x.y*x.y)
-				d[4] += w*(0 - x.y*x.z)
-				d[5] += w*(1.05 - x.z*x.z)
-				c += 1
+				a.area[pc], a.cont[pc] = ar, kr
+				a.centre[pc] = {simd.extract(acc_c, 0), simd.extract(acc_c, 1), simd.extract(acc_c, 2)}
+				a.cont_centre[pc] = {simd.extract(acc_kc, 0), simd.extract(acc_kc, 1), simd.extract(acc_kc, 2)}
+				a.drag[pc] = {simd.extract(acc_d1, 0), simd.extract(acc_d1, 1), simd.extract(acc_d1, 2), simd.extract(acc_d1, 3), simd.extract(acc_d2, 0), simd.extract(acc_d2, 1)}
 			}
 			}
 		})
@@ -1480,8 +1726,99 @@ sea_level :: proc() -> f32 {
 	return sea_level_from_bins(&bins)
 }
 
+@(private="file")
+bound_planet_edge :: #force_no_inline proc(g: ^Globe, acc: ^Account, c: int, pa: u8, n0, n1, n2, n3: i32, t, edge: f32, fr: bool, stride: int) {
+	#no_bounds_check {
+	plates := raw_data(g.plate)
+	conts := raw_data(g.cont)
+	thicks := raw_data(g.thick)
+	borns := raw_data(g.born)
+	xyza := raw_data(g.cell_xyza)
+	bounds := raw_data(g.bound)
+	pslot := &g.plate_slot
+	pl_arr := &g.plates
+	nb4 := [4]i32{n0, n1, n2, n3}
+	acont := conts[c]
+	athick := thicks[c]
+	aborn := borns[c]
+	afloats := acont || athick > BUOYANT
+	xc4 := xyza[c]
+	x := [3]f32{simd.extract(xc4, 0), simd.extract(xc4, 1), simd.extract(xc4, 2)}
+	va := linalg.cross(pl_arr[pa].spin, x)*PLANET
+	sa := int(pslot[pa])*stride
+	for n in nb4 {
+		pb := plates[n]
+		if pb == pa do continue
+		xn4 := xyza[n]
+		dir := [3]f32{simd.extract(xn4, 0), simd.extract(xn4, 1), simd.extract(xn4, 2)} - x
+		dir = linalg.normalize(dir - linalg.dot(dir, x)*x)
+		rel := va - linalg.cross(pl_arr[pb].spin, x)*PLANET
+		speed := linalg.length(rel)
+		closing := linalg.dot(rel, dir)
+		kind: u8 = 0 if speed < 3 else 1 if closing > 0.5*speed else 2 if closing < -0.5*speed else 3
+		if kind != 0 && (bounds[c] == 0 || kind < bounds[c]) do bounds[c] = kind
+		pair_idx := sa + int(pslot[pb])
+		if pa < pb {
+			acc.border[pair_idx] += edge
+			if speed < 4 do acc.quiet[pair_idx] += edge
+		}
+		bcont := conts[n]
+		bthick := thicks[n]
+		bborn := borns[n]
+		bfloats := bcont || bthick > BUOYANT
+		if kind == 1 && afloats == bfloats && pa < pb {
+			acc.tally[pair_idx] += (1 if aborn > bborn else -1) if !afloats else (1 if athick >= bthick else -1)
+		}
+		force: [3]f32
+		switch kind {
+		case 1:
+			if afloats && bfloats {
+				force = -COLLIDE*edge*closing/50*dir
+				if fr do append(&acc.seeds[.Smash], i32(c))
+				if pa < pb do acc.contact[pair_idx] += edge
+			} else {
+				a_cr := Crust{thick = athick, born = aborn, plate = pa, cont = acont}
+				b_cr := Crust{thick = bthick, born = bborn, plate = pb, cont = bcont}
+				if overrides(b_cr, a_cr) {
+					force = SLAB*min(1, (t - aborn + 5)/50)*edge*dir
+					append(&acc.seeds[.Slab], i32(c))
+				} else {
+					append(&acc.seeds[.Front], i32(c))
+					force = SUCTION*edge*dir
+					acc.slab[pa] += edge
+					acc.slab_age[pa] = max(acc.slab_age[pa], t - bborn)
+				}
+			}
+		case 2:
+			force = RIDGE*edge*-dir
+			if fr do append(&acc.seeds[.Ridge], i32(c))
+		case 3:
+			if fr do append(&acc.seeds[.Slip], i32(c))
+		}
+		acc.torque[pa] += linalg.cross(x, force)
+	}
+	}
+}
+
+@(private="file")
+arc_ctx: struct {
+	accepted: []i32,
+	base:     int,
+	t:        f32,
+}
+
+@(private="file")
+gap_ctx: struct {
+	todo:      []i32,
+	fresh_qid: [MAX_PLATES]u16,
+	born_val:  f32,
+	upass:     u8,
+	rec:       bool,
+}
+
 // Module-level flags for specialized step passes.
 @(private="file") step_framed: bool
+@(private="file") step_vol_u_parts: int
 @(private="file")
 Spread_Task :: struct {
 	f:     Globe_Field,
@@ -1503,6 +1840,13 @@ globe_step :: proc() {
 		g.turn_mat[i] = p.turn
 		g.back_mat[i] = p.back
 		g.plate_quat[i] = p.quat
+		if !g.patch {
+			g.back_splat[i] = {
+				simd.f32x4(p.back[0, 0]), simd.f32x4(p.back[0, 1]), simd.f32x4(p.back[0, 2]),
+				simd.f32x4(p.back[1, 0]), simd.f32x4(p.back[1, 1]), simd.f32x4(p.back[1, 2]),
+				simd.f32x4(p.back[2, 0]), simd.f32x4(p.back[2, 1]), simd.f32x4(p.back[2, 2]),
+			}
+		}
 	}
 	// Advance planet's quaternion palette once per step (only ~500-2000 entries instead of 393,216 cells).
 	if !g.patch {
@@ -1515,7 +1859,7 @@ globe_step :: proc() {
 	// Volcanoes, hotspot tracks and the followed place ride the plate of the ground under them;
 	// those carried out of a regional history leave it.
 	if len(g.volcanoes) >= 2048 {
-		crew_run(len(g.volcanoes), proc(id, lo, hi: int) {
+		crew_run_dyn(len(g.volcanoes), proc(id, lo, hi: int) {
 			#no_bounds_check {
 			g := globe
 			plates := raw_data(g.plate)
@@ -1532,6 +1876,9 @@ globe_step :: proc() {
 				}
 			} else {
 				for idx in lo..<hi {
+					if idx + 8 < hi {
+						if pv := &vols[idx + 8]; !pv.gone do intrinsics.prefetch_read_data(&plates[pv.cell], 3)
+					}
 					v := &vols[idx]
 					if !v.gone {
 						v.at = g.turn_mat[plates[v.cell]]*v.at
@@ -1563,7 +1910,7 @@ globe_step :: proc() {
 	// and uniform 8x8 blocks on regional project 9 sample points (g.near[] provides a full block margin).
 	crew.worker_mask_dirty = {}
 	if g.patch {
-		crew_run(len(g.masks), proc(id, lo, hi: int) {
+		crew_run_dyn(len(g.masks), proc(id, lo, hi: int) {
 			#no_bounds_check {
 			g := globe
 			w := crew_worker_id
@@ -1613,17 +1960,22 @@ globe_step :: proc() {
 			}
 		})
 	} else {
-		crew_run(len(g.masks), proc(id, lo, hi: int) {
+		mem.zero_slice(g.masks)
+		crew_run_dyn(len(g.masks), proc(id, lo, hi: int) {
 			#no_bounds_check {
 			g := globe
-			w := crew_worker_id
-			crew.worker_mask_dirty[w] = true
-			wm := raw_data(crew.worker_masks[w])
+			masks := raw_data(g.masks)
 			plates := raw_data(g.plate)
-			centres := raw_data(g.centre)
-			cx_arr := raw_data(g.cx)
-			cy_arr := raw_data(g.cy)
-			cz_arr := raw_data(g.cz)
+			bcx := raw_data(g.block_cx)
+			bcy := raw_data(g.block_cy)
+			bcz := raw_data(g.block_cz)
+			set_mask :: #force_inline proc(masks: [^][2]u64, b: int, half: u8, bit: u64) {
+				#no_bounds_check {
+				if (sync.atomic_load_explicit(&masks[b][half], .Relaxed) & bit) == 0 {
+					sync.atomic_or_explicit(&masks[b][half], bit, .Relaxed)
+				}
+				}
+			}
 			for blk in lo..<hi {
 				f := blk >> 12
 				bj := (blk >> 6) & 63
@@ -1638,21 +1990,35 @@ globe_step :: proc() {
 					tm := g.turn_mat[p0]
 					half := p0 >> 6
 					bit := u64(1) << (p0 & 63)
-					i0, i1, i2, i3 := base, base + 3, base + 3*GLOBE_N, base + 3*GLOBE_N + 3
-					b0 := cube_block_4(tm,
-						simd.f32x4{cx_arr[i0], cx_arr[i1], cx_arr[i2], cx_arr[i3]},
-						simd.f32x4{cy_arr[i0], cy_arr[i1], cy_arr[i2], cy_arr[i3]},
-						simd.f32x4{cz_arr[i0], cz_arr[i1], cz_arr[i2], cz_arr[i3]})
-					wm[b0[0]][half] |= bit; wm[b0[1]][half] |= bit; wm[b0[2]][half] |= bit; wm[b0[3]][half] |= bit
+					b0 := cube_block_4(tm, bcx[blk], bcy[blk], bcz[blk])
+					set_mask(masks, b0[0], half, bit)
+					if b0[1] != b0[0] do set_mask(masks, b0[1], half, bit)
+					if b0[2] != b0[0] && b0[2] != b0[1] do set_mask(masks, b0[2], half, bit)
+					if b0[3] != b0[0] && b0[3] != b0[1] && b0[3] != b0[2] do set_mask(masks, b0[3], half, bit)
 				} else {
+					// Collect distinct plates in this 4x4 boundary block (typically 2) and project
+					// the block's 4 precomputed corners once per plate instead of 16 scalar projections!
+					seen: [16]u8
+					ns := 0
 					for dy in 0..<4 {
 						row := base + dy*GLOBE_N
 						for dx in 0..<4 {
-							c := row + dx
-							p := plates[c]
-							b := cube_block(g.turn_mat[p]*centres[c])
-							wm[b][p >> 6] |= u64(1) << (p & 63)
+							p := plates[row + dx]
+							found := false
+							for m in 0..<ns do if seen[m] == p { found = true; break }
+							if !found { seen[ns] = p; ns += 1 }
 						}
+					}
+					vx, vy, vz := bcx[blk], bcy[blk], bcz[blk]
+					for m in 0..<ns {
+						p := seen[m]
+						half := p >> 6
+						bit := u64(1) << (p & 63)
+						b0 := cube_block_4(g.turn_mat[p], vx, vy, vz)
+						set_mask(masks, b0[0], half, bit)
+						if b0[1] != b0[0] do set_mask(masks, b0[1], half, bit)
+						if b0[2] != b0[0] && b0[2] != b0[1] do set_mask(masks, b0[2], half, bit)
+						if b0[3] != b0[0] && b0[3] != b0[1] && b0[3] != b0[2] do set_mask(masks, b0[3], half, bit)
 					}
 				}
 			}
@@ -1684,35 +2050,32 @@ globe_step :: proc() {
 			}
 		}
 	} else {
-		crew_run(n_blocks, proc(id, lo, hi: int) {
-			#no_bounds_check {
-			g := globe
-			masks := raw_data(g.masks)
-			nw := crew.workers
-			for b in lo..<hi {
-				m: [2]u64
-				for w in 0..<nw do if crew.worker_mask_dirty[w] {
-					wm := raw_data(crew.worker_masks[w])
-					v := wm[b]
-					if (v[0] | v[1]) != 0 {
-						m |= v
-						wm[b] = {}
-					}
-				}
-				masks[b] = m
-			}
-			}
-		})
-		crew_run(n_blocks, proc(id, lo, hi: int) {
+		crew_run_dyn(n_blocks, proc(id, lo, hi: int) {
 			#no_bounds_check {
 			g := globe
 			masks := raw_data(g.masks)
 			near := raw_data(g.near)
 			breach := raw_data(g.block_reach)
-			for b in lo..<hi {
+			b := lo
+			for b < hi {
+				bi := b & 63
+				bj := (b >> 6) & 63
+				if bj > 0 && bj < 63 && bi > 0 && bi < 63 {
+					run_end := min(b | 63, hi)
+					vl := masks[b - 65] | masks[b - 1] | masks[b + 63]
+					vm := masks[b - 64] | masks[b]     | masks[b + 64]
+					for b < run_end {
+						vr := masks[b - 63] | masks[b + 1] | masks[b + 65]
+						breach[b] = vl | vm | vr
+						vl, vm = vm, vr
+						b += 1
+					}
+					continue
+				}
 				r: [2]u64
 				for nb in near[b] do if nb >= 0 do r |= masks[nb]
 				breach[b] = r
+				b += 1
 			}
 			}
 		})
@@ -1720,12 +2083,11 @@ globe_step :: proc() {
 
 	// Each cell takes the crust that moved onto it.
 	if g.patch {
-		crew_run(g.n_cells, proc(id, lo, hi: int) {
+		crew_run_dyn(g.n_cells, proc(id, lo, hi: int) {
 			#no_bounds_check {
 			g := globe
-			acc := &crew.accounts[id]
-			gaps := &acc.gaps
-			sank_cells := &acc.sank_cells
+			gaps := &crew.dyn_gaps[id]
+			sank_cells := &crew.dyn_sank[id]
 			clear(gaps)
 			clear(sank_cells)
 			plates := raw_data(g.plate)
@@ -1771,9 +2133,9 @@ globe_step :: proc() {
 						k := -1
 						if d > 0 {
 							q := pt/d - win
-							ii := int(math.floor((linalg.dot(q, east)*PLANET + half_side)/REGION_KM))
-							jj := int(math.floor((-linalg.dot(q, north)*PLANET + half_side)/REGION_KM))
-							if ii >= 0 && jj >= 0 && ii < REGION_N && jj < REGION_N do k = jj*REGION_N + ii
+							u := (linalg.dot(q, east)*PLANET + half_side)/REGION_KM
+							v := (-linalg.dot(q, north)*PLANET + half_side)/REGION_KM
+							if u >= 0 && v >= 0 && u < REGION_N && v < REGION_N do k = int(v)*REGION_N + int(u)
 						}
 						if k >= 0 && plates[k] == up {
 							nplates[c] = up
@@ -1866,13 +2228,12 @@ globe_step :: proc() {
 			}
 		})
 	} else {
-		crew_run(g.n_cells, proc(id, lo, hi: int) {
+		crew_run_dyn(g.n_cells, proc(id, lo, hi: int) {
 			#no_bounds_check {
 			g := globe
-			acc := &crew.accounts[id]
-			gaps := &acc.gaps
-			sank_cells := &acc.sank_cells
-			fixes := &acc.fixes
+			gaps := &crew.dyn_gaps[id]
+			sank_cells := &crew.dyn_sank[id]
+			fixes := &crew.dyn_fixes[id]
 			clear(gaps)
 			clear(sank_cells)
 			clear(fixes)
@@ -1914,7 +2275,7 @@ globe_step :: proc() {
 				cnt := int(intrinsics.count_ones(r0)) + int(intrinsics.count_ones(r1))
 				if cnt == 1 {
 					p := int(intrinsics.count_trailing_zeros(r0)) if r0 != 0 else 64 + int(intrinsics.count_trailing_zeros(r1))
-					advect_single_span(g, acc, p, c, end)
+					advect_single_span(g, gaps, p, c, end)
 					c = end
 					continue
 				} else if cnt == 2 {
@@ -1929,7 +2290,11 @@ globe_step :: proc() {
 						p0 = int(intrinsics.count_trailing_zeros(r0))
 						p1 = 64 + int(intrinsics.count_trailing_zeros(r1))
 					}
-					advect_pair_span(g, acc, p0, p1, c, end)
+					advect_pair_span(g, gaps, sank_cells, fixes, p0, p1, c, end)
+					c = end
+					continue
+				} else if cnt >= 3 && cnt <= 16 {
+					advect_multi_span(g, gaps, sank_cells, fixes, reach, c, end)
 					c = end
 					continue
 				}
@@ -1996,19 +2361,29 @@ globe_step :: proc() {
 			}
 			}
 		})
-		apply_q_fixes(g, g.next_q_id)
+		apply_q_fixes_list(g, g.next_q_id, crew.dyn_fixes[:])
 	}
 
 	// Collect gaps into active frontier list; ping-pong remaining unfilled cells across passes.
 	total_gaps := 0
-	for a in crew.accounts do total_gaps += len(a.gaps)
+	for gs in crew.dyn_gaps do total_gaps += len(gs)
 	gaps := make([dynamic]i32, 0, total_gaps, context.temp_allocator)
-	for a in crew.accounts do append(&gaps, ..a.gaps[:])
+	for gs in crew.dyn_gaps do append(&gaps, ..gs[:])
 	todo := make([dynamic]i32, 0, total_gaps, context.temp_allocator)
 	next_todo := make([dynamic]i32, 0, total_gaps/2, context.temp_allocator)
 	append(&todo, ..gaps[:])
 
 	fresh_qid: [MAX_PLATES]i32 = -1
+	if !g.patch && total_gaps > 0 {
+		for ii in 0..<g.n_alive {
+			pl := g.alive_plates[ii]
+			qid := i32(len(g.q_table))
+			append(&g.q_table, quaternion128(1))
+			append(&g.q_owner, pl)
+			fresh_qid[pl] = qid
+			gap_ctx.fresh_qid[pl] = u16(qid)
+		}
+	}
 	// Gaps fill with new ocean floor, from their edges inward, taking the plate most of their
 	// neighbours have; the last filled, in the middle, is the ridge, and youngest. A gap of one cell
 	// away from a spreading boundary is a hole the grid left, and takes its neighbour's crust.
@@ -2026,9 +2401,92 @@ globe_step :: proc() {
 		clear(&next_todo)
 		upass := u8(pass)
 		born_val := t - g.dt*max(0.1, 1 - 0.25*f32(pass - 1))
+		if !is_patch && len(todo) >= 512 {
+			gap_ctx.todo = todo[:]
+			gap_ctx.born_val = born_val
+			gap_ctx.upass = upass
+			gap_ctx.rec = rec
+			crew_run_parts(8, len(todo), proc(id, lo, hi: int) {
+				#no_bounds_check {
+				g := globe
+				td := raw_data(gap_ctx.todo)
+				upass := gap_ctx.upass
+				born_val := gap_ctx.born_val
+				rec := gap_ctx.rec
+				freshes := raw_data(g.fresh)
+				nplates := raw_data(g.next_plate)
+				nconts := raw_data(g.next_cont)
+				nthicks := raw_data(g.next_thick)
+				nborns := raw_data(g.next_born)
+				nq_ids := raw_data(g.next_q_id)
+				bounds := raw_data(g.bound)
+				nbrs := raw_data(g.nbr)
+				nt := &crew.dyn_vents[id]
+				fl := &crew.dyn_vents[8 + id]
+				clear(nt)
+				clear(fl)
+				for idx in lo..<hi {
+					c := td[idx]
+					votes: [4]u8
+					counts: [4]u8
+					n := 0
+					nb4: [4]i32
+					ci, cj := int(c) & 255, (int(c) >> 8) & 255
+					nb8_reg := ci > 0 && ci < 255 && cj > 0 && cj < 255
+					if nb8_reg {
+						nb4 = {c + 1, c - 1, c + GLOBE_N, c - GLOBE_N}
+					} else {
+						nb := nbrs[c]
+						nb4 = {nb[0], nb[1], nb[2], nb[3]}
+					}
+					for k in nb4 do if freshes[k] < upass {
+						p := nplates[k]
+						found := false
+						for i in 0..<n do if votes[i] == p { counts[i] += 1; found = true }
+						if !found { votes[n], counts[n] = p, 1; n += 1 }
+					}
+					if n == 0 { append(nt, c); continue }
+					best := 0
+					for i in 1..<n do if counts[i] > counts[best] || counts[i] == counts[best] && votes[i] < votes[best] do best = i
+					bp := votes[best]
+					nthicks[c] = 7
+					nborns[c] = born_val
+					nplates[c] = bp
+					nconts[c] = false
+					nq_ids[c] = gap_ctx.fresh_qid[bp]
+					append(fl, c)
+					spreading := upass > 1 || bounds[c] == 2
+					if !spreading {
+						if nb8_reg {
+							spreading = bounds[c + 1] == 2 || bounds[c - 1] == 2 || bounds[c + GLOBE_N] == 2 || bounds[c - GLOBE_N] == 2 ||
+							            bounds[c + GLOBE_N + 1] == 2 || bounds[c + GLOBE_N - 1] == 2 || bounds[c - GLOBE_N + 1] == 2 || bounds[c - GLOBE_N - 1] == 2
+						} else {
+							for nb in nbrs[c] do spreading ||= bounds[nb] == 2
+						}
+					}
+					if !spreading do for k in nb4 do if freshes[k] == 0 && nplates[k] == bp {
+						nthicks[c] = nthicks[k]
+						nborns[c] = nborns[k]
+						nplates[c] = nplates[k]
+						nconts[c] = nconts[k]
+						nq_ids[c] = nq_ids[k]
+						if rec do g.src[c] = g.src[k]
+						break
+					}
+				}
+				}
+			})
+			for id in 0..<8 {
+				for c in crew.dyn_vents[8 + id] do freshes[c] = upass
+				append(&next_todo, ..crew.dyn_vents[id][:])
+			}
+			if len(next_todo) == 0 do break
+			todo, next_todo = next_todo, todo
+			continue
+		}
 		for c in todo {
-			votes: [8]u8
-			counts: [8]int
+			votes: [4]u8
+			counts: [4]u8
 			n := 0
 			nb4: [4]i32
 			nb8_reg := false
@@ -2138,107 +2596,86 @@ globe_step :: proc() {
 			in_p := raw_data(g.next_plate)
 			out_p := raw_data(g.plate)
 			conts := raw_data(g.next_cont)
-			centres := raw_data(g.centre)
-			cx_arr := raw_data(g.cx)
-			cy_arr := raw_data(g.cy)
-			cz_arr := raw_data(g.cz)
-			areas := raw_data(g.area)
+			xyza := raw_data(g.cell_xyza)
 			nbrs := raw_data(g.nbr)
-			c105 := simd.f32x4(1.05)
-			c0 := simd.f32x4(0)
-			ck := simd.f32x4(1 + KEEL)
+			ALL16 :: bit_set[0..=15]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+			cur_p := u8(255)
+			ar, kr: f32
+			acc_c, acc_kc, acc_d1, acc_d2: simd.f32x4
+			switch_plate :: #force_inline proc(a: ^Account, new_p: u8, cur_p: ^u8, ar, kr: ^f32, acc_c, acc_kc, acc_d1, acc_d2: ^simd.f32x4) {
+				if new_p == cur_p^ do return
+				if old := cur_p^; old != 255 {
+					a.area[old], a.cont[old] = ar^, kr^
+					a.centre[old] = {simd.extract(acc_c^, 0), simd.extract(acc_c^, 1), simd.extract(acc_c^, 2)}
+					a.cont_centre[old] = {simd.extract(acc_kc^, 0), simd.extract(acc_kc^, 1), simd.extract(acc_kc^, 2)}
+					a.drag[old] = {simd.extract(acc_d1^, 0), simd.extract(acc_d1^, 1), simd.extract(acc_d1^, 2), simd.extract(acc_d1^, 3), simd.extract(acc_d2^, 0), simd.extract(acc_d2^, 1)}
+				}
+				cur_p^ = new_p
+				ar^, kr^ = a.area[new_p], a.cont[new_p]
+				cr, kcr := a.centre[new_p], a.cont_centre[new_p]
+				dp := a.drag[new_p]
+				acc_c^ = simd.f32x4{cr.x, cr.y, cr.z, 0}
+				acc_kc^ = simd.f32x4{kcr.x, kcr.y, kcr.z, 0}
+				acc_d1^ = simd.f32x4{dp[0], dp[1], dp[2], dp[3]}
+				acc_d2^ = simd.f32x4{dp[4], dp[5], 0, 0}
+			}
 			c := lo
 			for c < hi {
 				i := c & 255
 				j := (c >> 8) & 255
-				// Fast 8-cell interior uniform path with 4-wide SIMD drag/centre compute (exact left-to-right accumulation!).
+				if j > 0 && j < 255 && i >= 1 && i <= 239 && c + 16 <= hi {
+					pc := in_p[c]
+					p16 := simd.u8x16(pc)
+					eq := simd.lanes_eq((^simd.u8x16)(&in_p[c - 1])^, p16) &
+					      simd.lanes_eq((^simd.u8x16)(&in_p[c + 1])^, p16) &
+					      simd.lanes_eq((^simd.u8x16)(&in_p[c - GLOBE_N - 1])^, p16) &
+					      simd.lanes_eq((^simd.u8x16)(&in_p[c - GLOBE_N + 1])^, p16) &
+					      simd.lanes_eq((^simd.u8x16)(&in_p[c + GLOBE_N - 1])^, p16) &
+					      simd.lanes_eq((^simd.u8x16)(&in_p[c + GLOBE_N + 1])^, p16)
+					if simd.extract_msbs(eq) == ALL16 {
+						switch_plate(a, pc, &cur_p, &ar, &kr, &acc_c, &acc_kc, &acc_d1, &acc_d2)
+						(^simd.u8x16)(&out_p[c])^ = p16
+						c_lo := (^u64)(&conts[c])^
+						c_hi := (^u64)(&conts[c + 8])^
+						if (c_lo | c_hi) == 0 {
+							#unroll for k in 0..<16 {
+								measure_accum_cell(xyza[c + k], false, &ar, &acc_c, &kr, &acc_kc, &acc_d1, &acc_d2)
+							}
+						} else if (c_lo & c_hi) == 0x0101010101010101 {
+							#unroll for k in 0..<16 {
+								measure_accum_cell(xyza[c + k], true, &ar, &acc_c, &kr, &acc_kc, &acc_d1, &acc_d2)
+							}
+						} else {
+							for k in 0..<16 {
+								measure_accum_cell(xyza[c + k], conts[c + k], &ar, &acc_c, &kr, &acc_kc, &acc_d1, &acc_d2)
+							}
+						}
+						c += 16
+						continue
+					}
+				}
 				if j > 0 && j < 255 && i >= 1 && i <= 247 && c + 8 <= hi {
 					pc := in_p[c]
 					splat := u64(pc)*0x0101010101010101
 					if (^u64)(&in_p[c - 1])^ == splat && (^u64)(&in_p[c + 1])^ == splat &&
 					   (^u64)(&in_p[c - GLOBE_N - 1])^ == splat && (^u64)(&in_p[c - GLOBE_N + 1])^ == splat &&
 					   (^u64)(&in_p[c + GLOBE_N - 1])^ == splat && (^u64)(&in_p[c + GLOBE_N + 1])^ == splat {
+						switch_plate(a, pc, &cur_p, &ar, &kr, &acc_c, &acc_kc, &acc_d1, &acc_d2)
 						(^u64)(&out_p[c])^ = splat
-						ar := a.area[pc]
-						cr := a.centre[pc]
-						d0, d1, d2, d3, d4, d5 := a.drag[pc][0], a.drag[pc][1], a.drag[pc][2], a.drag[pc][3], a.drag[pc][4], a.drag[pc][5]
 						c_bits := (^u64)(&conts[c])^
 						if c_bits == 0 {
-							for half := 0; half < 8; half += 4 {
-								ck_i := c + half
-								x4 := (^simd.f32x4)(&cx_arr[ck_i])^
-								y4 := (^simd.f32x4)(&cy_arr[ck_i])^
-								z4 := (^simd.f32x4)(&cz_arr[ck_i])^
-								s4 := (^simd.f32x4)(&areas[ck_i])^
-								sa := simd.to_array(s4)
-								xs := simd.to_array(x4*s4)
-								ys := simd.to_array(y4*s4)
-								zs := simd.to_array(z4*s4)
-								v0 := simd.to_array(s4*(c105 - x4*x4))
-								v1 := simd.to_array(s4*(c0 - x4*y4))
-								v2 := simd.to_array(s4*(c0 - x4*z4))
-								v3 := simd.to_array(s4*(c105 - y4*y4))
-								v4 := simd.to_array(s4*(c0 - y4*z4))
-								v5 := simd.to_array(s4*(c105 - z4*z4))
-								#unroll for k in 0..<4 {
-									ar += sa[k]
-									cr.x += xs[k]; cr.y += ys[k]; cr.z += zs[k]
-									d0 += v0[k]; d1 += v1[k]; d2 += v2[k]; d3 += v3[k]; d4 += v4[k]; d5 += v5[k]
-								}
+							#unroll for k in 0..<8 {
+								measure_accum_cell(xyza[c + k], false, &ar, &acc_c, &kr, &acc_kc, &acc_d1, &acc_d2)
 							}
 						} else if c_bits == 0x0101010101010101 {
-							kr := a.cont[pc]
-							kcr := a.cont_centre[pc]
-							for half := 0; half < 8; half += 4 {
-								ck_i := c + half
-								x4 := (^simd.f32x4)(&cx_arr[ck_i])^
-								y4 := (^simd.f32x4)(&cy_arr[ck_i])^
-								z4 := (^simd.f32x4)(&cz_arr[ck_i])^
-								s4 := (^simd.f32x4)(&areas[ck_i])^
-								w4 := s4*ck
-								sa := simd.to_array(s4)
-								xs := simd.to_array(x4*s4)
-								ys := simd.to_array(y4*s4)
-								zs := simd.to_array(z4*s4)
-								v0 := simd.to_array(w4*(c105 - x4*x4))
-								v1 := simd.to_array(w4*(c0 - x4*y4))
-								v2 := simd.to_array(w4*(c0 - x4*z4))
-								v3 := simd.to_array(w4*(c105 - y4*y4))
-								v4 := simd.to_array(w4*(c0 - y4*z4))
-								v5 := simd.to_array(w4*(c105 - z4*z4))
-								#unroll for k in 0..<4 {
-									ar += sa[k]; kr += sa[k]
-									cr.x += xs[k]; cr.y += ys[k]; cr.z += zs[k]
-									kcr.x += xs[k]; kcr.y += ys[k]; kcr.z += zs[k]
-									d0 += v0[k]; d1 += v1[k]; d2 += v2[k]; d3 += v3[k]; d4 += v4[k]; d5 += v5[k]
-								}
+							#unroll for k in 0..<8 {
+								measure_accum_cell(xyza[c + k], true, &ar, &acc_c, &kr, &acc_kc, &acc_d1, &acc_d2)
 							}
-							a.cont[pc] = kr
-							a.cont_centre[pc] = kcr
 						} else {
-							kr := a.cont[pc]
-							kcr := a.cont_centre[pc]
 							for k in 0..<8 {
-								ck_i := c + k
-								is_cont := conts[ck_i]
-								x, s := centres[ck_i], areas[ck_i]
-								ar += s
-								cr += x*s
-								w := s
-								if is_cont { kr += s; kcr += x*s; w = s*(1 + KEEL) }
-								d0 += w*(1.05 - x.x*x.x)
-								d1 += w*(0 - x.x*x.y)
-								d2 += w*(0 - x.x*x.z)
-								d3 += w*(1.05 - x.y*x.y)
-								d4 += w*(0 - x.y*x.z)
-								d5 += w*(1.05 - x.z*x.z)
+								measure_accum_cell(xyza[c + k], conts[c + k], &ar, &acc_c, &kr, &acc_kc, &acc_d1, &acc_d2)
 							}
-							a.cont[pc] = kr
-							a.cont_centre[pc] = kcr
 						}
-						a.area[pc] = ar
-						a.centre[pc] = cr
-						a.drag[pc] = {d0, d1, d2, d3, d4, d5}
 						c += 8
 						continue
 					}
@@ -2273,20 +2710,15 @@ globe_step :: proc() {
 				}
 				out_p[c] = pl
 				if pl != pc do append(&a.fixes, Plate_Fix{i32(c), pl})
-				is_cont := conts[c]
-				x, s := centres[c], areas[c]
-				a.area[pl] += s
-				a.centre[pl] += x*s
-				if is_cont { a.cont[pl] += s; a.cont_centre[pl] += x*s }
-				w := s*(1 + KEEL*f32(int(is_cont)))
-				dp := &a.drag[pl]
-				dp[0] += w*(1.05 - x.x*x.x)
-				dp[1] += w*(0 - x.x*x.y)
-				dp[2] += w*(0 - x.x*x.z)
-				dp[3] += w*(1.05 - x.y*x.y)
-				dp[4] += w*(0 - x.y*x.z)
-				dp[5] += w*(1.05 - x.z*x.z)
+				switch_plate(a, pl, &cur_p, &ar, &kr, &acc_c, &acc_kc, &acc_d1, &acc_d2)
+				measure_accum_cell(xyza[c], conts[c], &ar, &acc_c, &kr, &acc_kc, &acc_d1, &acc_d2)
 				c += 1
+			}
+			if cur_p != 255 {
+				a.area[cur_p], a.cont[cur_p] = ar, kr
+				a.centre[cur_p] = {simd.extract(acc_c, 0), simd.extract(acc_c, 1), simd.extract(acc_c, 2)}
+				a.cont_centre[cur_p] = {simd.extract(acc_kc, 0), simd.extract(acc_kc, 1), simd.extract(acc_kc, 2)}
+				a.drag[cur_p] = {simd.extract(acc_d1, 0), simd.extract(acc_d1, 1), simd.extract(acc_d1, 2), simd.extract(acc_d1, 3), simd.extract(acc_d2, 0), simd.extract(acc_d2, 1)}
 			}
 			}
 		})
@@ -2311,46 +2743,61 @@ globe_step :: proc() {
 		append(&trace_steps, nil)
 		if c := trace_path[len(trace_steps)]; c >= 0 do followed = g.centre[c]
 	}
-	// Update volcanoes using cached v.cell (parallel when large), also collecting live arc cells for p_arc,
-	// then reset only dirtied g.sank cells.
-	if len(g.volcanoes) >= 2048 {
-		crew_run(len(g.volcanoes), proc(id, lo, hi: int) {
-			#no_bounds_check {
-			g := globe
-			sanks := raw_data(g.sank)
-			plates := raw_data(g.plate)
-			vols := raw_data(g.volcanoes)
-			live := &crew.accounts[id].live_arc_cells
-			clear(live)
-			gt := g.t
-			dt2 := 2*g.dt
-			for idx in lo..<hi {
-				v := &vols[idx]
-				if !v.gone {
-					c := v.cell
-					if sanks[c] == v.plate {
-						v.gone = true
-					} else {
-						v.plate = plates[c]
-						if v.arc && gt - v.last < dt2 do append(live, c)
+	measure_reduce(g)
+	has_sliver := false
+	if !g.patch {
+		min_area := 30*g.area[0]
+		for &p in g.plates do if p.alive && p.area < min_area { has_sliver = true; break }
+	}
+	// When no sliver plate needs plates_tidy() and we have >= 2048 volcanoes on planet,
+	// fuse vol_u into bound's idle Wave-2 threads (10 bound parts + 6 vol_u parts = 16 parts) for 0 ms wall cost!
+	fuse_vol_u := !g.patch && !has_sliver && len(g.volcanoes) >= 2048
+	step_vol_u_parts = 0
+	if !fuse_vol_u {
+		if len(g.volcanoes) >= 2048 {
+			step_vol_u_parts = DYN_PARTS
+			crew_run_dyn(len(g.volcanoes), proc(id, lo, hi: int) {
+				#no_bounds_check {
+				g := globe
+				sanks := raw_data(g.sank)
+				plates := raw_data(g.plate)
+				vols := raw_data(g.volcanoes)
+				live := &crew.dyn_live_arc[id]
+				clear(live)
+				gt := g.t
+				dt2 := 2*g.dt
+				for idx in lo..<hi {
+					if idx + 8 < hi {
+						if pv := &vols[idx + 8]; !pv.gone {
+							intrinsics.prefetch_read_data(&sanks[pv.cell], 3)
+							intrinsics.prefetch_read_data(&plates[pv.cell], 3)
+						}
+					}
+					v := &vols[idx]
+					if !v.gone {
+						c := v.cell
+						if sanks[c] == v.plate {
+							v.gone = true
+						} else {
+							v.plate = plates[c]
+							if v.arc && gt - v.last < dt2 do append(live, c)
+						}
 					}
 				}
+				}
+			})
+		} else {
+			for &v in g.volcanoes do if !v.gone {
+				c := v.cell
+				if g.sank[c] == v.plate { v.gone = true } else { v.plate = g.plate[c] }
 			}
-			}
-		})
-	} else {
-		for &v in g.volcanoes do if !v.gone {
-			c := v.cell
-			if g.sank[c] == v.plate { v.gone = true } else { v.plate = g.plate[c] }
 		}
+		for scs in crew.dyn_sank do for c in scs do g.sank[c] = 255
+		if has_sliver do plates_tidy()
 	}
-	for &acc in crew.accounts do for c in acc.sank_cells do g.sank[c] = 255
 
-	measure_reduce(g)
-	if !g.patch do plates_tidy()
-
-	// The fields every step needs, and at a frame the rest, which only name settings.
-	framed := t > -g.dt/2 if g.patch else int(math.round(-t))%FRAME_EVERY == 0 || tracing
+	// The fields every step needs, and at the final step (or while tracing) the rest, which only name settings.
+	framed := t > -g.dt/2 || tracing
 	step_framed = framed
 
 	// Boundaries, by how the plates move across them, and the forces on each plate's edges.
@@ -2458,8 +2905,48 @@ globe_step :: proc() {
 			}
 		})
 	} else {
-		crew_run(g.n_cells, proc(id, lo, hi: int) {
+		VOL_U_FUSED :: 6
+		total_parts := CREW + (VOL_U_FUSED if fuse_vol_u else 0)
+		if fuse_vol_u do step_vol_u_parts = VOL_U_FUSED
+		crew_run_parts(total_parts, total_parts, proc(id, _, _: int) {
 			g := globe
+			if id >= CREW {
+				// Fused vol_u running on idle Wave-2 threads while bound chunks 8..9 finish!
+				#no_bounds_check {
+				vid := id - CREW
+				nv := len(g.volcanoes)
+				vlo := nv*vid/VOL_U_FUSED
+				vhi := nv*(vid + 1)/VOL_U_FUSED
+				sanks := raw_data(g.sank)
+				plates := raw_data(g.plate)
+				vols := raw_data(g.volcanoes)
+				live := &crew.dyn_live_arc[vid]
+				clear(live)
+				gt := g.t
+				dt2 := 2*g.dt
+				for idx in vlo..<vhi {
+					if idx + 8 < vhi {
+						if pv := &vols[idx + 8]; !pv.gone {
+							intrinsics.prefetch_read_data(&sanks[pv.cell], 3)
+							intrinsics.prefetch_read_data(&plates[pv.cell], 3)
+						}
+					}
+					v := &vols[idx]
+					if !v.gone {
+						c := v.cell
+						if sanks[c] == v.plate {
+							v.gone = true
+						} else {
+							v.plate = plates[c]
+							if v.arc && gt - v.last < dt2 do append(live, c)
+						}
+					}
+				}
+				}
+				return
+			}
+			lo := g.n_cells*id/CREW
+			hi := g.n_cells*(id + 1)/CREW
 			t := g.t
 			fr := step_framed
 			acc := &crew.accounts[id]
@@ -2478,30 +2965,63 @@ globe_step :: proc() {
 			edge := g.cell_km
 			plates := raw_data(g.plate)
 			conts := raw_data(g.cont)
-			thicks := raw_data(g.thick)
 			borns := raw_data(g.born)
-			centres := raw_data(g.centre)
 			nbrs := raw_data(g.nbr)
 			bounds := raw_data(g.bound)
-			pslot := g.plate_slot
+			ALL16 :: bit_set[0..=15]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+			ones16 := simd.u8x16(1)
 			#no_bounds_check {
 			c := lo
 			for c < hi {
 				ci, cj := c & 255, (c >> 8) & 255
-				// Fast 8-cell interior skip: ~85% of planet cells have uniform plate and uniform ocean/continent 4-neighborhood!
-				if cj > 0 && cj < 255 && ci >= 1 && ci <= 247 && c + 8 <= hi {
+				// Fast 16-cell interior skip: separate plate uniformity from continent coast check!
+				if cj > 0 && cj < 255 && ci >= 1 && ci <= 239 && c + 16 <= hi {
 					pa := plates[c]
-					splat := u64(pa)*0x0101010101010101
-					if (^u64)(&plates[c - 1])^ == splat && (^u64)(&plates[c + 1])^ == splat &&
-					   (^u64)(&plates[c - GLOBE_N])^ == splat && (^u64)(&plates[c + GLOBE_N])^ == splat {
-						cb := (^u64)(&conts[c])^
-						if cb == 0 || (cb == 0x0101010101010101 &&
-						   (^u64)(&conts[c - 1])^ == 0x0101010101010101 && (^u64)(&conts[c + 1])^ == 0x0101010101010101 &&
-						   (^u64)(&conts[c - GLOBE_N])^ == 0x0101010101010101 && (^u64)(&conts[c + GLOBE_N])^ == 0x0101010101010101) {
-							if (^u64)(&bounds[c])^ != 0 do (^u64)(&bounds[c])^ = 0
-							c += 8
+					p16 := simd.u8x16(pa)
+					eq_p := simd.lanes_eq((^simd.u8x16)(&plates[c - 1])^, p16) &
+					        simd.lanes_eq((^simd.u8x16)(&plates[c + 1])^, p16) &
+					        simd.lanes_eq((^simd.u8x16)(&plates[c - GLOBE_N])^, p16) &
+					        simd.lanes_eq((^simd.u8x16)(&plates[c + GLOBE_N])^, p16)
+					if simd.extract_msbs(eq_p) == ALL16 {
+						if ((^u64)(&bounds[c])^ | (^u64)(&bounds[c + 8])^) != 0 {
+							(^u64)(&bounds[c])^ = 0
+							(^u64)(&bounds[c + 8])^ = 0
+						}
+						c_lo := (^u64)(&conts[c])^
+						c_hi := (^u64)(&conts[c + 8])^
+						if (c_lo | c_hi) == 0 {
+							c += 16
 							continue
 						}
+						if (c_lo & c_hi) == 0x0101010101010101 {
+							all_c := (^simd.u8x16)(&conts[c - 1])^ & (^simd.u8x16)(&conts[c + 1])^ &
+							         (^simd.u8x16)(&conts[c - GLOBE_N])^ & (^simd.u8x16)(&conts[c + GLOBE_N])^
+							if simd.extract_msbs(simd.lanes_eq(all_c, ones16)) == ALL16 {
+								c += 16
+								continue
+							}
+						}
+						// Interior plate coast: only check margin on continental cells (plates already proven == pa!).
+						for m in 0..<16 {
+							cm := c + m
+							if conts[cm] {
+								if !conts[cm + 1] {
+									if fr do append(&acc.seeds[.Margin], i32(cm))
+									acc.old_margin[pa] = max(acc.old_margin[pa], t - borns[cm + 1])
+								} else if !conts[cm - 1] {
+									if fr do append(&acc.seeds[.Margin], i32(cm))
+									acc.old_margin[pa] = max(acc.old_margin[pa], t - borns[cm - 1])
+								} else if !conts[cm + GLOBE_N] {
+									if fr do append(&acc.seeds[.Margin], i32(cm))
+									acc.old_margin[pa] = max(acc.old_margin[pa], t - borns[cm + GLOBE_N])
+								} else if !conts[cm - GLOBE_N] {
+									if fr do append(&acc.seeds[.Margin], i32(cm))
+									acc.old_margin[pa] = max(acc.old_margin[pa], t - borns[cm - GLOBE_N])
+								}
+							}
+						}
+						c += 16
+						continue
 					}
 				}
 				pa := plates[c]
@@ -2515,64 +3035,7 @@ globe_step :: proc() {
 					n0, n1, n2, n3 = nb[0], nb[1], nb[2], nb[3]
 				}
 				if plates[n0] != pa || plates[n1] != pa || plates[n2] != pa || plates[n3] != pa {
-					nb4 := [4]i32{n0, n1, n2, n3}
-					acont := conts[c]
-					athick := thicks[c]
-					aborn := borns[c]
-					afloats := acont || athick > BUOYANT
-					x := centres[c]
-					va := velocity(int(pa), x)
-					sa := int(pslot[pa])*stride
-					for n in nb4 {
-						pb := plates[n]
-						if pb == pa do continue
-						dir := centres[n] - x
-						dir = linalg.normalize(dir - linalg.dot(dir, x)*x)
-						rel := va - velocity(int(pb), x)
-						speed := linalg.length(rel)
-						closing := linalg.dot(rel, dir)
-						kind: u8 = 0 if speed < 3 else 1 if closing > 0.5*speed else 2 if closing < -0.5*speed else 3
-						if kind != 0 && (bounds[c] == 0 || kind < bounds[c]) do bounds[c] = kind
-						pair_idx := sa + int(pslot[pb])
-						if pa < pb {
-							acc.border[pair_idx] += edge
-							if speed < 4 do acc.quiet[pair_idx] += edge
-						}
-						bcont := conts[n]
-						bthick := thicks[n]
-						bborn := borns[n]
-						bfloats := bcont || bthick > BUOYANT
-						if kind == 1 && afloats == bfloats && pa < pb {
-							acc.tally[pair_idx] += (1 if aborn > bborn else -1) if !afloats else (1 if athick >= bthick else -1)
-						}
-						force: [3]f32
-						switch kind {
-						case 1:
-							if afloats && bfloats {
-								force = -COLLIDE*edge*closing/50*dir
-								if fr do append(&acc.seeds[.Smash], i32(c))
-								if pa < pb do acc.contact[pair_idx] += edge
-							} else {
-								a_cr := Crust{thick = athick, born = aborn, plate = pa, cont = acont}
-								b_cr := Crust{thick = bthick, born = bborn, plate = pb, cont = bcont}
-								if overrides(b_cr, a_cr) {
-									force = SLAB*min(1, (t - aborn + 5)/50)*edge*dir
-									append(&acc.seeds[.Slab], i32(c))
-								} else {
-									append(&acc.seeds[.Front], i32(c))
-									force = SUCTION*edge*dir
-									acc.slab[pa] += edge
-									acc.slab_age[pa] = max(acc.slab_age[pa], t - bborn)
-								}
-							}
-						case 2:
-							force = RIDGE*edge*-dir
-							if fr do append(&acc.seeds[.Ridge], i32(c))
-						case 3:
-							if fr do append(&acc.seeds[.Slip], i32(c))
-						}
-						acc.torque[pa] += linalg.cross(x, force)
-					}
+					bound_planet_edge(g, acc, c, pa, n0, n1, n2, n3, t, edge, fr, stride)
 				}
 				if conts[c] {
 					if plates[n0] == pa && !conts[n0] {
@@ -2593,6 +3056,9 @@ globe_step :: proc() {
 			}
 			}
 		})
+		if fuse_vol_u {
+			for scs in crew.dyn_sank do for c in scs do g.sank[c] = 255
+		}
 	}
 	seeds: [Globe_Field][dynamic]i32
 	for f in Globe_Field do if f != .Height && (framed || f == .Slab || f == .Front || f == .Spot) do seeds[f] = make([dynamic]i32, context.temp_allocator)
@@ -2682,16 +3148,21 @@ globe_step :: proc() {
 	reach := [Globe_Field]f32{.Slab = 150, .Front = 700 if framed else ARC_FRONT[1] + ARC_HALF + 20, .Ridge = 250, .Smash = 400, .Slip = 100, .Spot = 400, .Margin = 300, .Height = 0}
 	for h in g.hotspots do if t >= h.from && t < h.until do if c := cell_of(h.at); c >= 0 do append(&seeds[.Spot], i32(c))
 	clear(&spread_tasks)
+	if !g.patch {
+		mem.zero_slice(g.slab_blk)
+		mem.zero_slice(g.spot_blk)
+	}
+	for w in 0..<crew.workers do clear(&crew.spread_vents[w])
 	all_fields := [7]Globe_Field{.Front, .Spot, .Slab, .Smash, .Margin, .Ridge, .Slip}
 	active_fields := all_fields[:7 if framed else 3]
 	plates_arr := g.plate
 	for f in active_fields {
-		if g.exp_gen[f] >= 32000 {
-			mem.zero_slice(g.exp_stamp[f])
+		if g.exp_gen[f] >= 2000 {
+			mem.zero_slice(g.df[f])
 			g.exp_gen[f] = 0
 		}
 		g.exp_gen[f] += 1
-		vis := g.exp_gen[f]*2
+		vis := g.exp_gen[f]*4
 		fseeds := seeds[f][:]
 		if len(fseeds) == 0 do continue
 		// Count seeds per plate to partition into disjoint per-plate slices in exact order.
@@ -2729,59 +3200,8 @@ globe_step :: proc() {
 		}
 		spread_tasks[j + 1] = key
 	}
-	if len(spread_tasks) > 0 {
-		crew_run_parts(len(spread_tasks), len(spread_tasks), proc(id, lo, hi: int) {
-			task := spread_tasks[id]
-			spread_plate(task.f, task.seeds, task.reach, task.vis)
-		})
-	}
-
-	// Arcs: the plate over a sinking slab thickens along its volcanic front, which lies a distance
-	// from the trench drawn for each stretch of it, and vents open along the front.
-	crew_run(g.n_cells, proc(id, lo, hi: int) {
-		#no_bounds_check {
-		g := globe
-		vents := &crew.accounts[id].vents
-		clear(vents)
-		fstamp := raw_data(g.exp_stamp[.Front])
-		fvis := g.exp_gen[.Front]*2
-		fdf := raw_data(g.df[.Front])
-		thicks := raw_data(g.thick)
-		conts := raw_data(g.cont)
-		setbacks := raw_data(g.setback)
-		grow := ARC_GROWS*g.dt
-		vent_band := 0.6*g.cell_km
-		fvis8 := simd.u16x8(fvis)
-		NONE8 :: bit_set[0..=7]{}
-		c := lo
-		for c + 8 <= hi {
-			if simd.extract_msbs(simd.lanes_ge((^simd.u16x8)(&fstamp[c])^, fvis8)) == NONE8 {
-				c += 8
-				continue
-			}
-			for m in 0..<8 {
-				cm := c + m
-				if fstamp[cm] < fvis do continue
-				sv := fdf[cm]
-				off := sv.dist - setbacks[sv.from]
-				fdf[cm].dist = off   // the Front field is km past the volcanic front, toward the back-arc
-				aoff := abs(off)
-				if aoff < ARC_HALF do thicks[cm] = min(thicks[cm] + grow, 45 if conts[cm] else 32)
-				if aoff < vent_band do append(vents, i32(cm))
-			}
-			c += 8
-		}
-		for ; c < hi; c += 1 {
-			if fstamp[c] < fvis do continue
-			sv := fdf[c]
-			off := sv.dist - setbacks[sv.from]
-			fdf[c].dist = off
-			aoff := abs(off)
-			if aoff < ARC_HALF do thicks[c] = min(thicks[c] + grow, 45 if conts[c] else 32)
-			if aoff < vent_band do append(vents, i32(c))
-		}
-		}
-	})
+	// Pre-stamp existing live arc volcanoes into active_stamp BEFORE spread_plate so .Front spread
+	// can filter out ~98% of already-covered vent cells in parallel!
 	g.active_gen += 1
 	agen := g.active_gen
 	astamp := g.active_stamp
@@ -2792,17 +3212,31 @@ globe_step :: proc() {
 			astamp[v.cell] = agen
 			append(&live, v.at)
 		}
-	} else if len(g.volcanoes) >= 2048 {
-		for &acc in crew.accounts do for vc in acc.live_arc_cells do astamp[vc] = agen
+	} else if step_vol_u_parts > 0 {
+		for idx in 0..<step_vol_u_parts do for vc in crew.dyn_live_arc[idx] do astamp[vc] = agen
 	} else {
 		for v in g.volcanoes do if v.arc && !v.gone && t - v.last < 2*g.dt {
 			astamp[v.cell] = agen
 		}
 	}
-	for &acc in crew.accounts do for ci in acc.vents {
-		c := int(ci)
-		near := astamp[c] == agen
-		if g.patch {
+	if len(spread_tasks) > 0 {
+		crew_run_parts(len(spread_tasks), len(spread_tasks), proc(id, lo, hi: int) {
+			task := spread_tasks[id]
+			spread_plate(task.f, task.seeds, task.reach, task.vis, task.f == .Front)
+		})
+	}
+
+	// Arcs: Front offset, thickening, and live-vent pre-filtering were fused into .Front spread_plate!
+	// Only candidate vent cells remain; sort them to preserve exact ascending cell order.
+	total_vents := 0
+	for w in 0..<crew.workers do total_vents += len(crew.spread_vents[w])
+	all_vents := make([dynamic]i32, 0, total_vents, context.temp_allocator)
+	for w in 0..<crew.workers do append(&all_vents, ..crew.spread_vents[w][:])
+	bucket_sort_i32(all_vents[:])
+	if g.patch {
+		for ci in all_vents {
+			c := int(ci)
+			near := astamp[c] == agen
 			apart := math.lerp(VENT_APART[0], VENT_APART[1], hash01(ci, 4, world_seed + 78))
 			apart_r := apart/PLANET
 			apart2 := apart_r*apart_r*1.00001
@@ -2814,71 +3248,78 @@ globe_step :: proc() {
 					break
 				}
 			}
-		} else if !near {
-			i, j := c & 255, (c >> 8) & 255
-			if i > 0 && i < 255 && j > 0 && j < 255 {
-				near = astamp[c + 1] == agen || astamp[c - 1] == agen || astamp[c + GLOBE_N] == agen || astamp[c - GLOBE_N] == agen ||
-				       astamp[c + GLOBE_N + 1] == agen || astamp[c + GLOBE_N - 1] == agen || astamp[c - GLOBE_N + 1] == agen || astamp[c - GLOBE_N - 1] == agen
-			} else {
-				for n in g.nbr[c] do near ||= astamp[n] == agen
+			if !near {
+				jitter := linalg.normalize(g.centre[c] + (g.cell_km/PLANET)*0.4*[3]f32{hash01(ci, 1, world_seed) - 0.5, hash01(ci, 2, world_seed) - 0.5, hash01(ci, 3, world_seed) - 0.5})
+				vc := cell_of(jitter)
+				append(&g.volcanoes, Volcano{at = jitter, plate = g.plate[c], arc = true, spot = -1, born = t, last = t, most = math.lerp(ARC_TOP[0], ARC_TOP[1], hash01(ci, i32(t), world_seed + 41)), cell = i32(vc)})
+				astamp[c] = agen
+				append(&live, jitter)
 			}
 		}
-		if !near {
-			jitter := linalg.normalize(g.centre[c] + (g.cell_km/PLANET)*0.4*[3]f32{hash01(ci, 1, world_seed) - 0.5, hash01(ci, 2, world_seed) - 0.5, hash01(ci, 3, world_seed) - 0.5})
-			vc := cell_of(jitter)
-			append(&g.volcanoes, Volcano{at = jitter, plate = g.plate[c], arc = true, spot = -1, born = t, last = t, most = math.lerp(ARC_TOP[0], ARC_TOP[1], hash01(ci, i32(t), world_seed + 41)), cell = i32(vc)})
-			astamp[c] = agen
-			if g.patch do append(&live, jitter)
-		}
-	}
-	if len(g.volcanoes) >= 2048 {
-		crew_run(len(g.volcanoes), proc(id, lo, hi: int) {
-			#no_bounds_check {
-			g := globe
-			t := g.t
-			band := ARC_HALF + 0.5*g.cell_km
-			fdf := raw_data(g.df[.Front])
-			fstamp := raw_data(g.exp_stamp[.Front])
-			fvis := g.exp_gen[.Front]*2
-			plates := raw_data(g.plate)
-			vols := raw_data(g.volcanoes)
-			if g.patch {
-				for idx in lo..<hi {
-					v := &vols[idx]
-					if v.arc && !v.gone {
-						if t - v.born > math.lerp(VENT_LIFE[0], VENT_LIFE[1], (v.most - ARC_TOP[0])/(ARC_TOP[1] - ARC_TOP[0])) do continue
-						c := v.cell
-						if fstamp[c] >= fvis && abs(fdf[c].dist) < band && plates[c] == v.plate {
-							v.last = t
-							v.built = min(v.built + (v.most/REGION_DT)*g.dt, v.most)
-						}
-					}
-				}
-			} else {
-				add := ARC_BUILD*g.dt
-				for idx in lo..<hi {
-					v := &vols[idx]
-					if v.arc && !v.gone {
-						c := v.cell
-						if fstamp[c] >= fvis && abs(fdf[c].dist) < band && plates[c] == v.plate {
-							v.last = t
-							v.built = min(v.built + add, v.most)
-						}
-					}
-				}
-			}
-			}
-		})
 	} else {
-		band := ARC_HALF + 0.5*g.cell_km
-		fstamp := g.exp_stamp[.Front]
-		fvis := g.exp_gen[.Front]*2
-		for &v in g.volcanoes do if v.arc && !v.gone {
-			c := v.cell
-			if g.patch && t - v.born > math.lerp(VENT_LIFE[0], VENT_LIFE[1], (v.most - ARC_TOP[0])/(ARC_TOP[1] - ARC_TOP[0])) do continue
-			if fstamp[c] >= fvis && abs(g.df[.Front][c].dist) < band && g.plate[c] == v.plate {
-				v.last = t
-				v.built = min(v.built + (v.most/REGION_DT if g.patch else ARC_BUILD)*g.dt, v.most)
+		accepted := make([dynamic]i32, 0, len(all_vents), context.temp_allocator)
+		#no_bounds_check {
+		ast := raw_data(astamp)
+		nbrs := raw_data(g.nbr)
+		for ci in all_vents {
+			c := int(ci)
+			if ast[c] == agen do continue
+			i, j := c & 255, (c >> 8) & 255
+			near: bool
+			if i > 0 && i < 255 && j > 0 && j < 255 {
+				near = ast[c + 1] == agen || ast[c - 1] == agen || ast[c + GLOBE_N] == agen || ast[c - GLOBE_N] == agen ||
+				       ast[c + GLOBE_N + 1] == agen || ast[c + GLOBE_N - 1] == agen || ast[c - GLOBE_N + 1] == agen || ast[c - GLOBE_N - 1] == agen
+			} else {
+				for n in nbrs[c] do near ||= ast[n] == agen
+			}
+			if !near {
+				ast[c] = agen
+				append(&accepted, ci)
+			}
+		}
+		}
+		if len(accepted) > 0 {
+			base := len(g.volcanoes)
+			resize_dynamic_array(&g.volcanoes, base + len(accepted))
+			if len(accepted) >= 128 {
+				arc_ctx = {accepted = accepted[:], base = base, t = t}
+				parts := min(crew.workers, len(accepted)/32)
+				crew_run_parts(parts, len(accepted), proc(id, lo, hi: int) {
+					#no_bounds_check {
+					g := globe
+					acc := raw_data(arc_ctx.accepted)
+					base := arc_ctx.base
+					t := arc_ctx.t
+					vols := raw_data(g.volcanoes)
+					centres := raw_data(g.centre)
+					plates := raw_data(g.plate)
+					scale := (g.cell_km/PLANET)*0.4
+					ws := world_seed
+					it := i32(t)
+					for idx in lo..<hi {
+						ci := acc[idx]
+						c := int(ci)
+						jitter := linalg.normalize(centres[c] + scale*[3]f32{hash01(ci, 1, ws) - 0.5, hash01(ci, 2, ws) - 0.5, hash01(ci, 3, ws) - 0.5})
+						vc := cube_cell(jitter)
+						vols[base + idx] = Volcano{at = jitter, plate = plates[c], arc = true, spot = -1, born = t, last = t, most = math.lerp(ARC_TOP[0], ARC_TOP[1], hash01(ci, it, ws + 41)), cell = i32(vc)}
+					}
+					}
+				})
+			} else {
+				#no_bounds_check {
+				vols := raw_data(g.volcanoes)
+				centres := raw_data(g.centre)
+				plates := raw_data(g.plate)
+				scale := (g.cell_km/PLANET)*0.4
+				ws := world_seed
+				it := i32(t)
+				for ci, idx in accepted {
+					c := int(ci)
+					jitter := linalg.normalize(centres[c] + scale*[3]f32{hash01(ci, 1, ws) - 0.5, hash01(ci, 2, ws) - 0.5, hash01(ci, 3, ws) - 0.5})
+					vc := cube_cell(jitter)
+					vols[base + idx] = Volcano{at = jitter, plate = plates[c], arc = true, spot = -1, born = t, last = t, most = math.lerp(ARC_TOP[0], ARC_TOP[1], hash01(ci, it, ws + 41)), cell = i32(vc)}
+				}
+				}
 			}
 		}
 	}
@@ -2906,7 +3347,7 @@ globe_step :: proc() {
 	// The ground: crust floating, a trench pressed down before each overriding plate, a swell over
 	// each hotspot; also folds sea_level() f64 histogram binning into the same parallel pass on planet!
 	if g.patch {
-		crew_run(g.n_cells, proc(id, lo, hi: int) {
+		crew_run_dyn(g.n_cells, proc(id, lo, hi: int) {
 			#no_bounds_check {
 			g := globe
 			gt := g.t
@@ -2915,10 +3356,8 @@ globe_step :: proc() {
 			borns := raw_data(g.born)
 			sdf := raw_data(g.df[.Slab])
 			pdf := raw_data(g.df[.Spot])
-			sstamp := raw_data(g.exp_stamp[.Slab])
-			pstamp := raw_data(g.exp_stamp[.Spot])
-			svis := g.exp_gen[.Slab]*2
-			pvis := g.exp_gen[.Spot]*2
+			svis_sh := u32(g.exp_gen[.Slab]*4) << SPREAD_SHIFT
+			pvis_sh := u32(g.exp_gen[.Spot]*4) << SPREAD_SHIFT
 			hs := raw_data(g.h)
 			CACHE_N :: 1024
 			cache_key: [CACHE_N]u32 = 0xFFFFFFFF
@@ -2948,14 +3387,14 @@ globe_step :: proc() {
 					}
 					h = -depth + (th - 7)*217
 				}
-				if sstamp[c] >= svis { if d := sdf[c].dist; d < 150 do h -= 2500*(1 - d/150) }
-				if pstamp[c] >= pvis { if d := pdf[c].dist; d < 400 do h += 900*(1 - d/400) }
+				if sv := sdf[c]; sv.tag >= svis_sh && sv.dist < 150 do h -= 2500*(1 - sv.dist/150)
+				if pv := pdf[c]; pv.tag >= pvis_sh && pv.dist < 400 do h += 900*(1 - pv.dist/400)
 				hs[c] = outer_lift(c, h)
 			}
 			}
 		})
 	} else {
-		crew_run(g.n_cells, proc(id, lo, hi: int) {
+		crew_run_parts(SEA_PARTS, g.n_cells, proc(id, lo, hi: int) {
 			#no_bounds_check {
 			g := globe
 			gt := g.t
@@ -2964,53 +3403,210 @@ globe_step :: proc() {
 			borns := raw_data(g.born)
 			sdf := raw_data(g.df[.Slab])
 			pdf := raw_data(g.df[.Spot])
-			sstamp := raw_data(g.exp_stamp[.Slab])
-			pstamp := raw_data(g.exp_stamp[.Spot])
-			svis := g.exp_gen[.Slab]*2
-			pvis := g.exp_gen[.Spot]*2
+			sblk := raw_data(g.slab_blk)
+			pblk := raw_data(g.spot_blk)
+			svis_sh := u32(g.exp_gen[.Slab]*4) << SPREAD_SHIFT
+			pvis_sh := u32(g.exp_gen[.Spot]*4) << SPREAD_SHIFT
 			hs := raw_data(g.h)
 			areas := raw_data(g.area)
-			bins := &crew.accounts[id].sea_bins
-			bins^ = {}
+			crew.sea_bins[id] = {}
+			bins := raw_data(crew.sea_bins[id][:])
+			wid := crew_worker_id
+			cache_key := raw_data(crew.ocean_cache_key[wid][:])
+			cache_val := raw_data(crew.ocean_cache_val[wid][:])
 			BIN :: 20
 			LO :: -12000
-			CACHE_N :: 1024
-			cache_key: [CACHE_N]u32 = 0xFFFFFFFF
-			cache_val: [CACHE_N]f32
-			for c in lo..<hi {
-				th := thicks[c]
-				cn := conts[c]
-				if !cn && th > MATURE { cn = true; conts[c] = true }
-				h: f32
-				if cn {
-					h = (th - FLOATS)*(152 if th > FLOATS else 217)
-				} else {
-					a := max(gt - borns[c], 0)
-					depth: f32
-					if a < 20 {
-						depth = 2600 + 365*math.sqrt(a)
-					} else {
-						bits := transmute(u32)a
-						slot := (bits*0x9E3779B1) >> 22
-						if cache_key[slot] == bits {
-							depth = cache_val[slot]
-						} else {
-							depth = 5651 - 2473*math.exp(-0.0278*a)
-							cache_key[slot] = bits
-							cache_val[slot] = depth
+			gt4 := simd.f32x4(gt)
+			zero4 := simd.f32x4(0)
+			floats4 := simd.f32x4(FLOATS)
+			c152_4 := simd.f32x4(152)
+			c217_4 := simd.f32x4(217)
+			c7_4 := simd.f32x4(7)
+			mature4 := simd.f32x4(MATURE)
+			c20_4 := simd.f32x4(20)
+			lo4 := simd.f32x4(LO)
+			bin4 := simd.f32x4(BIN)
+			inv20_4 := simd.f32x4(0.05)
+			zero_i4 := simd.i32x4(0)
+			max_b4 := simd.i32x4(SEA_BINS - 1)
+			NONE4 :: bit_set[0..=3]{}
+			ALL4 :: bit_set[0..=3]{0, 1, 2, 3}
+			// Exact f32 truncation int((h - LO) / 20.0) without divps: since f32(0.05) > 1/20,
+			// q = trunc(x * 0.05) is either exact or 1 too high (when f32(q)*20 > x).
+			div20_bin4 :: #force_inline proc(h4, lo4, inv20_4, bin4: simd.f32x4, zero_i4, max_b4: simd.i32x4) -> [4]i32 {
+				x4 := h4 - lo4
+				q4 := simd.i32x4(x4*inv20_4)
+				q4 += transmute(simd.i32x4)simd.lanes_gt(simd.f32x4(q4)*bin4, x4)
+				return simd.to_array(simd.clamp(q4, zero_i4, max_b4))
+			}
+			c := lo
+			for c < hi {
+				blk_end := min((c | 63) + 1, hi)
+				bi := c >> 6
+				has_slab := sblk[bi] != 0
+				has_spot := pblk[bi] != 0
+				for c < blk_end {
+					if c + 4 <= blk_end {
+						cb4 := (^u32)(&conts[c])^
+						if cb4 == 0x01010101 {
+							th4 := (^simd.f32x4)(&thicks[c])^
+							h4 := (th4 - floats4)*simd.select(simd.lanes_gt(th4, floats4), c152_4, c217_4)
+							if has_slab || has_spot {
+								ha := simd.to_array(h4)
+								if has_slab {
+									#unroll for m in 0..<4 do if sv := sdf[c + m]; sv.tag >= svis_sh && sv.dist < 150 do ha[m] -= 2500*(1 - sv.dist/150)
+								}
+								if has_spot {
+									#unroll for m in 0..<4 do if pv := pdf[c + m]; pv.tag >= pvis_sh && pv.dist < 400 do ha[m] += 900*(1 - pv.dist/400)
+								}
+								h4 = simd.from_array(ha)
+							}
+							(^simd.f32x4)(&hs[c])^ = h4
+							b4 := div20_bin4(h4, lo4, inv20_4, bin4, zero_i4, max_b4)
+							if b4[0] == b4[1] && b4[0] == b4[2] && b4[0] == b4[3] {
+								bins[b4[0]] += ((f64(areas[c]) + f64(areas[c + 1])) + f64(areas[c + 2])) + f64(areas[c + 3])
+							} else {
+								bins[b4[0]] += f64(areas[c])
+								bins[b4[1]] += f64(areas[c + 1])
+								bins[b4[2]] += f64(areas[c + 2])
+								bins[b4[3]] += f64(areas[c + 3])
+							}
+							c += 4
+							continue
+						} else if cb4 == 0 {
+							th4 := (^simd.f32x4)(&thicks[c])^
+							if simd.extract_msbs(simd.lanes_gt(th4, mature4)) == NONE4 {
+								a4 := simd.max(gt4 - (^simd.f32x4)(&borns[c])^, zero4)
+								ge20 := simd.extract_msbs(simd.lanes_ge(a4, c20_4))
+								depth4: simd.f32x4
+								if ge20 == ALL4 {
+									aa := simd.to_array(a4)
+									if aa[0] == aa[1] && aa[0] == aa[2] && aa[0] == aa[3] {
+										a0 := aa[0]
+										bits := transmute(u32)a0
+										slot := (bits*0x9E3779B1) >> 21
+										d0: f32
+										if cache_key[slot] == bits {
+											d0 = cache_val[slot]
+										} else {
+											d0 = 5651 - 2473*math.exp(-0.0278*a0)
+											cache_key[slot] = bits
+											cache_val[slot] = d0
+										}
+										depth4 = simd.f32x4(d0)
+									} else {
+										da: [4]f32
+										#unroll for m in 0..<4 {
+											am := aa[m]
+											bits := transmute(u32)am
+											slot := (bits*0x9E3779B1) >> 21
+											if cache_key[slot] == bits {
+												da[m] = cache_val[slot]
+											} else {
+												d := 5651 - 2473*math.exp(-0.0278*am)
+												cache_key[slot] = bits
+												cache_val[slot] = d
+												da[m] = d
+											}
+										}
+										depth4 = simd.from_array(da)
+									}
+								} else if ge20 == NONE4 {
+									depth4 = simd.f32x4(2600) + simd.f32x4(365)*simd.sqrt(a4)
+								} else {
+									aa := simd.to_array(a4)
+									da: [4]f32
+									#unroll for m in 0..<4 {
+										am := aa[m]
+										if am < 20 {
+											da[m] = 2600 + 365*math.sqrt(am)
+										} else {
+											bits := transmute(u32)am
+											slot := (bits*0x9E3779B1) >> 21
+											if cache_key[slot] == bits {
+												da[m] = cache_val[slot]
+											} else {
+												d := 5651 - 2473*math.exp(-0.0278*am)
+												cache_key[slot] = bits
+												cache_val[slot] = d
+												da[m] = d
+											}
+										}
+									}
+									depth4 = simd.from_array(da)
+								}
+								h4 := -depth4 + (th4 - c7_4)*c217_4
+								if has_slab || has_spot {
+									ha := simd.to_array(h4)
+									if has_slab {
+										#unroll for m in 0..<4 do if sv := sdf[c + m]; sv.tag >= svis_sh && sv.dist < 150 do ha[m] -= 2500*(1 - sv.dist/150)
+									}
+									if has_spot {
+										#unroll for m in 0..<4 do if pv := pdf[c + m]; pv.tag >= pvis_sh && pv.dist < 400 do ha[m] += 900*(1 - pv.dist/400)
+									}
+									h4 = simd.from_array(ha)
+								}
+								(^simd.f32x4)(&hs[c])^ = h4
+								b4 := div20_bin4(h4, lo4, inv20_4, bin4, zero_i4, max_b4)
+								if b4[0] == b4[1] && b4[0] == b4[2] && b4[0] == b4[3] {
+									bins[b4[0]] += ((f64(areas[c]) + f64(areas[c + 1])) + f64(areas[c + 2])) + f64(areas[c + 3])
+								} else {
+									bins[b4[0]] += f64(areas[c])
+									bins[b4[1]] += f64(areas[c + 1])
+									bins[b4[2]] += f64(areas[c + 2])
+									bins[b4[3]] += f64(areas[c + 3])
+								}
+								c += 4
+								continue
+							}
 						}
 					}
-					h = -depth + (th - 7)*217
+					th := thicks[c]
+					cn := conts[c]
+					if !cn && th > MATURE {
+						cn = true
+						conts[c] = true
+						sync.atomic_store_explicit(&g.measure_dirty, 1, .Relaxed)
+					}
+					h: f32
+					if cn {
+						h = (th - FLOATS)*(152 if th > FLOATS else 217)
+					} else {
+						a := max(gt - borns[c], 0)
+						depth: f32
+						if a < 20 {
+							depth = 2600 + 365*math.sqrt(a)
+						} else {
+							bits := transmute(u32)a
+							slot := (bits*0x9E3779B1) >> 21
+							if cache_key[slot] == bits {
+								depth = cache_val[slot]
+							} else {
+								depth = 5651 - 2473*math.exp(-0.0278*a)
+								cache_key[slot] = bits
+								cache_val[slot] = depth
+							}
+						}
+						h = -depth + (th - 7)*217
+					}
+					if has_slab {
+						if sv := sdf[c]; sv.tag >= svis_sh && sv.dist < 150 do h -= 2500*(1 - sv.dist/150)
+					}
+					if has_spot {
+						if pv := pdf[c]; pv.tag >= pvis_sh && pv.dist < 400 do h += 900*(1 - pv.dist/400)
+					}
+					hs[c] = h
+					x := h - LO
+					bi_s := int(x*0.05)
+					if f32(bi_s*BIN) > x do bi_s -= 1
+					bins[clamp(bi_s, 0, SEA_BINS - 1)] += f64(areas[c])
+					c += 1
 				}
-				if sstamp[c] >= svis { if d := sdf[c].dist; d < 150 do h -= 2500*(1 - d/150) }
-				if pstamp[c] >= pvis { if d := pdf[c].dist; d < 400 do h += 900*(1 - d/400) }
-				hs[c] = h
-				bins[clamp(int((h - LO)/BIN), 0, SEA_BINS - 1)] += f64(areas[c])
 			}
 			}
 		})
 		total_bins: [SEA_BINS]f64
-		for &acc in crew.accounts do for b in 0..<SEA_BINS do total_bins[b] += acc.sea_bins[b]
+		for p in 0..<SEA_PARTS do for b in 0..<SEA_BINS do total_bins[b] += crew.sea_bins[p][b]
 		g.sea = sea_level_from_bins(&total_bins)
 	}
 
@@ -3018,7 +3614,7 @@ globe_step :: proc() {
 	// and each cell under the sea takes its share of what its neighbours lost; thickened continent
 	// spreads into its thinner neighbours. Uses regular interior offsets (zero g.nbr reads on 98.4% of cells).
 	if g.patch {
-		crew_run(g.n_cells, proc(id, lo, hi: int) {
+		crew_run_dyn(g.n_cells, proc(id, lo, hi: int) {
 			g := globe
 			sea := g.sea
 			dt := g.dt
@@ -3032,7 +3628,7 @@ globe_step :: proc() {
 				flows[c] = flow(c)
 			}
 		})
-		crew_run(g.n_cells, proc(id, lo, hi: int) {
+		crew_run_dyn(g.n_cells, proc(id, lo, hi: int) {
 			g := globe
 			sea := g.sea
 			hs := g.h
@@ -3078,7 +3674,7 @@ globe_step :: proc() {
 				copy(g.next_thick, g.thick)
 				rflow_ctx = {cells = cont_cells[:], slump = SLUMP*g.cell_km/CELL_KM}
 				for _ in 0..<extra {
-					crew_run(len(cont_cells), proc(id, lo, hi: int) {
+					crew_run_dyn(len(cont_cells), proc(id, lo, hi: int) {
 						#no_bounds_check {
 						g := globe
 						ccs := raw_data(rflow_ctx.cells)
@@ -3090,13 +3686,13 @@ globe_step :: proc() {
 							tc := src[fc.c]
 							f: f32
 							if fc.cnt == 4 {
-								if d := src[fc.nb[0]] - tc; abs(d) > slump do f += FLOW*(d - math.sign(d)*slump)
-								if d := src[fc.nb[1]] - tc; abs(d) > slump do f += FLOW*(d - math.sign(d)*slump)
-								if d := src[fc.nb[2]] - tc; abs(d) > slump do f += FLOW*(d - math.sign(d)*slump)
-								if d := src[fc.nb[3]] - tc; abs(d) > slump do f += FLOW*(d - math.sign(d)*slump)
+								if d := src[fc.nb[0]] - tc; d > slump { f += FLOW*(d - slump) } else if d < -slump { f += FLOW*(d + slump) }
+								if d := src[fc.nb[1]] - tc; d > slump { f += FLOW*(d - slump) } else if d < -slump { f += FLOW*(d + slump) }
+								if d := src[fc.nb[2]] - tc; d > slump { f += FLOW*(d - slump) } else if d < -slump { f += FLOW*(d + slump) }
+								if d := src[fc.nb[3]] - tc; d > slump { f += FLOW*(d - slump) } else if d < -slump { f += FLOW*(d + slump) }
 							} else {
 								for j in 0..<fc.cnt {
-									if d := src[fc.nb[j]] - tc; abs(d) > slump do f += FLOW*(d - math.sign(d)*slump)
+									if d := src[fc.nb[j]] - tc; d > slump { f += FLOW*(d - slump) } else if d < -slump { f += FLOW*(d + slump) }
 								}
 							}
 							dst[fc.c] = tc + f if f != 0 else tc
@@ -3108,18 +3704,20 @@ globe_step :: proc() {
 			}
 		}
 	} else {
-		// Single-pass planet wear & flow: writes directly to g.next_thick (4-wide SIMD ocean fast path),
-		// swaps thick/next_thick, and applies coastal deposits only on the ~1,000 coastal cliff cells!
-		crew_run(g.n_cells, proc(id, lo, hi: int) {
+		// Pass 1 (parallel): 4-wide SIMD ocean/continent wear & flow writing directly to g.next_thick;
+		// coastal cliff cells write worns[k] = w and mark 64-cell sea_blk for parallel Pass 2 deposits!
+		crew_run_dyn(g.n_cells, proc(id, lo, hi: int) {
 			#no_bounds_check {
 			g := globe
-			cliffs := &crew.accounts[id].cliffs
+			cliffs := &crew.dyn_cliffs[id]
 			clear(cliffs)
 			sea := g.sea
 			dt := g.dt
 			hs := raw_data(g.h)
 			thicks := raw_data(g.thick)
 			nthicks := raw_data(g.next_thick)
+			worns := raw_data(g.worn)
+			sea_bits := raw_data(g.sea_bits)
 			plates := raw_data(g.plate)
 			conts := raw_data(g.cont)
 			nbrs := raw_data(g.nbr)
@@ -3127,9 +3725,29 @@ globe_step :: proc() {
 			sea4 := simd.f32x4(sea)
 			low4 := simd.f32x4(LOWLAND)
 			slump4 := simd.f32x4(slump)
+			neg_slump4 := simd.f32x4(-slump)
+			flow4 := simd.f32x4(FLOW)
+			zero4 := simd.f32x4(0)
+			one4 := simd.f32x4(1)
+			dt4 := simd.f32x4(dt)
+			c152_4 := simd.f32x4(152)
+			wear4 := simd.f32x4(WEAR)
+			c1500_4 := simd.f32x4(1500)
+			c7_4 := simd.f32x4(7)
 			ALL4 :: bit_set[0..=3]{0, 1, 2, 3}
+			NONE4 :: bit_set[0..=3]{}
 			c := lo
 			for c < hi {
+				if c + 8 <= hi && (^u64)(&conts[c])^ == 0 {
+					o0 := (^simd.f32x4)(&hs[c])^ - sea4
+					o1 := (^simd.f32x4)(&hs[c + 4])^ - sea4
+					if simd.extract_msbs(simd.lanes_le(o0, low4) & simd.lanes_le(o1, low4)) == ALL4 {
+						(^simd.f32x4)(&nthicks[c])^ = (^simd.f32x4)(&thicks[c])^
+						(^simd.f32x4)(&nthicks[c + 4])^ = (^simd.f32x4)(&thicks[c + 4])^
+						c += 8
+						continue
+					}
+				}
 				if c + 4 <= hi {
 					cb4 := (^u32)(&conts[c])^
 					if cb4 == 0 {
@@ -3143,36 +3761,67 @@ globe_step :: proc() {
 						ci, cj := c & 255, (c >> 8) & 255
 						if ci >= 1 && ci <= 251 && cj >= 1 && cj <= 254 {
 							tc4 := (^simd.f32x4)(&thicks[c])^
-							flat := simd.lanes_le(simd_abs4((^simd.f32x4)(&thicks[c + 1])^ - tc4), slump4) &
-							        simd.lanes_le(simd_abs4((^simd.f32x4)(&thicks[c - 1])^ - tc4), slump4) &
-							        simd.lanes_le(simd_abs4((^simd.f32x4)(&thicks[c + GLOBE_N])^ - tc4), slump4) &
-							        simd.lanes_le(simd_abs4((^simd.f32x4)(&thicks[c - GLOBE_N])^ - tc4), slump4)
-							if simd.extract_msbs(flat) == ALL4 {
+							d0 := (^simd.f32x4)(&thicks[c + 1])^ - tc4
+							d1 := (^simd.f32x4)(&thicks[c - 1])^ - tc4
+							d2 := (^simd.f32x4)(&thicks[c + GLOBE_N])^ - tc4
+							d3 := (^simd.f32x4)(&thicks[c - GLOBE_N])^ - tc4
+							flat := simd.lanes_le(simd_abs4(d0), slump4) &
+							        simd.lanes_le(simd_abs4(d1), slump4) &
+							        simd.lanes_le(simd_abs4(d2), slump4) &
+							        simd.lanes_le(simd_abs4(d3), slump4)
+							is_flat := simd.extract_msbs(flat) == ALL4
+							pc4 := u32(plates[c])*0x01010101
+							uniform_nb := !is_flat &&
+							              (^u32)(&plates[c])^ == pc4 && (^u32)(&plates[c - 1])^ == pc4 && (^u32)(&plates[c + 1])^ == pc4 &&
+							              (^u32)(&plates[c - GLOBE_N])^ == pc4 && (^u32)(&plates[c + GLOBE_N])^ == pc4 &&
+							              (^u32)(&conts[c - 1])^ == 0x01010101 && (^u32)(&conts[c + 1])^ == 0x01010101 &&
+							              (^u32)(&conts[c - GLOBE_N])^ == 0x01010101 && (^u32)(&conts[c + GLOBE_N])^ == 0x01010101
+							if is_flat || uniform_nb {
+								f4 := zero4
+								if uniform_nb {
+									f4 = simd.select(simd.lanes_gt(d0, slump4), flow4*(d0 - slump4), simd.select(simd.lanes_lt(d0, neg_slump4), flow4*(d0 + slump4), zero4))
+									f4 += simd.select(simd.lanes_gt(d1, slump4), flow4*(d1 - slump4), simd.select(simd.lanes_lt(d1, neg_slump4), flow4*(d1 + slump4), zero4))
+									f4 += simd.select(simd.lanes_gt(d2, slump4), flow4*(d2 - slump4), simd.select(simd.lanes_lt(d2, neg_slump4), flow4*(d2 + slump4), zero4))
+									f4 += simd.select(simd.lanes_gt(d3, slump4), flow4*(d3 - slump4), simd.select(simd.lanes_lt(d3, neg_slump4), flow4*(d3 + slump4), zero4))
+								}
 								over4 := (^simd.f32x4)(&hs[c])^ - sea4
-								if simd.extract_msbs(simd.lanes_le(over4, low4)) == ALL4 {
-									(^simd.f32x4)(&nthicks[c])^ = tc4
+								mask_over := simd.lanes_gt(over4, low4)
+								if simd.extract_msbs(mask_over) == NONE4 {
+									(^simd.f32x4)(&nthicks[c])^ = tc4 + f4
 									c += 4
 									continue
 								}
-								// Flat plateau: f == 0 for all 4 cells, only apply erosion w!
-								for m in 0..<4 {
-									cm := c + m
-									tc := thicks[cm]
-									if over := hs[cm] - sea; over > LOWLAND {
-										w := min((over - LOWLAND)/152*dt/WEAR*min(1, over/1500), tc - 7)
-										nthicks[cm] = tc + (-w) if w != 0 else tc
-										if w > 0 {
-											cmi := cm & 255
-											has_sea := false
-											if cmi > 1 && cmi < 254 && cj > 1 && cj < 254 {
-												has_sea = hs[cm + 1] < sea || hs[cm - 1] < sea || hs[cm + GLOBE_N] < sea || hs[cm - GLOBE_N] < sea
-											} else {
-												for n in nbrs[cm] do if hs[n] < sea { has_sea = true; break }
+								w4 := simd.min((((over4 - low4)/c152_4)*dt4)/wear4*simd.min(one4, over4/c1500_4), tc4 - c7_4)
+								w4 = simd.select(mask_over, w4, zero4)
+								(^simd.f32x4)(&nthicks[c])^ = tc4 + (f4 - w4)
+								wpos := simd.lanes_gt(w4, zero4)
+								if simd.extract_msbs(wpos) != NONE4 {
+									if ci >= 2 && ci <= 250 && cj >= 2 && cj <= 253 {
+										sea_nb := simd.lanes_lt((^simd.f32x4)(&hs[c + 1])^, sea4) |
+										          simd.lanes_lt((^simd.f32x4)(&hs[c - 1])^, sea4) |
+										          simd.lanes_lt((^simd.f32x4)(&hs[c + GLOBE_N])^, sea4) |
+										          simd.lanes_lt((^simd.f32x4)(&hs[c - GLOBE_N])^, sea4)
+										cmask := simd.extract_msbs(wpos & sea_nb)
+										if cmask != NONE4 {
+											wa := simd.to_array(w4)
+											for m in 0..<4 do if m in cmask {
+												cm := c + m
+												worns[cm] = wa[m]
+												append(cliffs, i32(cm))
+												if hs[cm + 1] < sea do mark_bit(sea_bits, i32(cm + 1))
+												if hs[cm - 1] < sea do mark_bit(sea_bits, i32(cm - 1))
+												if hs[cm + GLOBE_N] < sea do mark_bit(sea_bits, i32(cm + GLOBE_N))
+												if hs[cm - GLOBE_N] < sea do mark_bit(sea_bits, i32(cm - GLOBE_N))
 											}
-											if has_sea do append(cliffs, Wear_Cliff{i32(cm), w})
 										}
 									} else {
-										nthicks[cm] = tc
+										wa := simd.to_array(w4)
+										for m in 0..<4 do if wa[m] > 0 {
+											cm := c + m
+											has_sea := false
+											for n in nbrs[cm] do if hs[n] < sea { has_sea = true; mark_bit(sea_bits, n) }
+											if has_sea { worns[cm] = wa[m]; append(cliffs, i32(cm)) }
+										}
 									}
 								}
 								c += 4
@@ -3192,13 +3841,13 @@ globe_step :: proc() {
 				if conts[c] {
 					pc := plates[c]
 					if interior {
-						if n := c + 1;       plates[n] == pc && conts[n] { if d := thicks[n] - tc; abs(d) > slump do f += FLOW*(d - math.sign(d)*slump) }
-						if n := c - 1;       plates[n] == pc && conts[n] { if d := thicks[n] - tc; abs(d) > slump do f += FLOW*(d - math.sign(d)*slump) }
-						if n := c + GLOBE_N; plates[n] == pc && conts[n] { if d := thicks[n] - tc; abs(d) > slump do f += FLOW*(d - math.sign(d)*slump) }
-						if n := c - GLOBE_N; plates[n] == pc && conts[n] { if d := thicks[n] - tc; abs(d) > slump do f += FLOW*(d - math.sign(d)*slump) }
+						if n := c + 1;       plates[n] == pc && conts[n] { if d := thicks[n] - tc; d > slump { f += FLOW*(d - slump) } else if d < -slump { f += FLOW*(d + slump) } }
+						if n := c - 1;       plates[n] == pc && conts[n] { if d := thicks[n] - tc; d > slump { f += FLOW*(d - slump) } else if d < -slump { f += FLOW*(d + slump) } }
+						if n := c + GLOBE_N; plates[n] == pc && conts[n] { if d := thicks[n] - tc; d > slump { f += FLOW*(d - slump) } else if d < -slump { f += FLOW*(d + slump) } }
+						if n := c - GLOBE_N; plates[n] == pc && conts[n] { if d := thicks[n] - tc; d > slump { f += FLOW*(d - slump) } else if d < -slump { f += FLOW*(d + slump) } }
 					} else {
 						for n in nbrs[c][:4] do if plates[n] == pc && conts[n] {
-							if d := thicks[n] - tc; abs(d) > slump do f += FLOW*(d - math.sign(d)*slump)
+							if d := thicks[n] - tc; d > slump { f += FLOW*(d - slump) } else if d < -slump { f += FLOW*(d + slump) }
 						}
 					}
 				}
@@ -3207,83 +3856,136 @@ globe_step :: proc() {
 				if w > 0 {
 					has_sea := false
 					if ci > 1 && ci < 254 && cj > 1 && cj < 254 {
-						has_sea = hs[c + 1] < sea || hs[c - 1] < sea || hs[c + GLOBE_N] < sea || hs[c - GLOBE_N] < sea
+						if hs[c + 1] < sea { has_sea = true; mark_bit(sea_bits, i32(c + 1)) }
+						if hs[c - 1] < sea { has_sea = true; mark_bit(sea_bits, i32(c - 1)) }
+						if hs[c + GLOBE_N] < sea { has_sea = true; mark_bit(sea_bits, i32(c + GLOBE_N)) }
+						if hs[c - GLOBE_N] < sea { has_sea = true; mark_bit(sea_bits, i32(c - GLOBE_N)) }
 					} else {
-						for n in nbrs[c] do if hs[n] < sea { has_sea = true; break }
+						for n in nbrs[c] do if hs[n] < sea { has_sea = true; mark_bit(sea_bits, n) }
 					}
-					if has_sea do append(cliffs, Wear_Cliff{i32(c), w})
+					if has_sea { worns[c] = w; append(cliffs, i32(c)) }
 				}
 				c += 1
 			}
 			}
 		})
 		g.thick, g.next_thick = g.next_thick, g.thick
-		#no_bounds_check {
-		g.active_gen += 1
-		dgen := g.active_gen
-		astamp := raw_data(g.active_stamp)
-		worns := raw_data(g.worn)
-		hs := raw_data(g.h)
-		thicks := raw_data(g.thick)
-		areas := raw_data(g.area)
-		nbrs := raw_data(g.nbr)
-		sea := g.sea
-		sea_cells := make([dynamic]i32, 0, 2048, context.temp_allocator)
-		for &acc in crew.accounts do for cl in acc.cliffs {
-			k := int(cl.c)
-			worns[k] = cl.w
-			ki, kj := k & 255, (k >> 8) & 255
-			if ki > 1 && ki < 254 && kj > 1 && kj < 254 {
-				nb4 := [4]i32{cl.c + 1, cl.c - 1, cl.c + GLOBE_N, cl.c - GLOBE_N}
-				for n in nb4 do if hs[n] < sea && astamp[n] != dgen { astamp[n] = dgen; append(&sea_cells, n) }
-			} else {
-				for n in nbrs[k] do if hs[n] < sea && astamp[n] != dgen { astamp[n] = dgen; append(&sea_cells, n) }
-			}
-		}
-		for sc in sea_cells {
-			c := int(sc)
-			ci, cj := c & 255, (c >> 8) & 255
-			nb4: [4]i32
-			if ci > 0 && ci < 255 && cj > 0 && cj < 255 {
-				nb4 = {sc + 1, sc - 1, sc + GLOBE_N, sc - GLOBE_N}
-			} else {
-				nb := nbrs[c]
-				nb4 = {nb[0], nb[1], nb[2], nb[3]}
-			}
-			for k in nb4 do if wk := worns[k]; wk > 0 {
-				ki, kj := int(k) & 255, (int(k) >> 8) & 255
-				lows := 0
-				if ki > 0 && ki < 255 && kj > 0 && kj < 255 {
-					lows = int(hs[k + 1] < sea) + int(hs[k - 1] < sea) + int(hs[k + GLOBE_N] < sea) + int(hs[k - GLOBE_N] < sea)
-				} else {
-					for n in nbrs[k][:4] do lows += int(hs[n] < sea)
+		// Pass 2 (parallel): coastal deposits ONLY on exact marked coastal sea cells (49 KB bitset, self-clearing!).
+		crew_run_dyn(len(g.sea_bits), proc(id, lo, hi: int) {
+			#no_bounds_check {
+			g := globe
+			sea_bits := raw_data(g.sea_bits)
+			hs := raw_data(g.h)
+			worns := raw_data(g.worn)
+			thicks := raw_data(g.thick)
+			areas := raw_data(g.area)
+			nbrs := raw_data(g.nbr)
+			sea := g.sea
+			for bi in lo..<hi {
+				bits := sea_bits[bi]
+				if bits == 0 do continue
+				sea_bits[bi] = 0
+				c_base := bi << 6
+				for ; bits != 0; bits &= bits - 1 {
+					cm := c_base + int(intrinsics.count_trailing_zeros(bits))
+					ci, cj := cm & 255, (cm >> 8) & 255
+					nb4: [4]i32
+					if ci > 0 && ci < 255 && cj > 0 && cj < 255 {
+						ic := i32(cm)
+						nb4 = {ic + 1, ic - 1, ic + GLOBE_N, ic - GLOBE_N}
+					} else {
+						nb := nbrs[cm]
+						nb4 = {nb[0], nb[1], nb[2], nb[3]}
+					}
+					for k in nb4 do if wk := worns[k]; wk > 0 {
+						ki, kj := int(k) & 255, (int(k) >> 8) & 255
+						lows := 0
+						if ki > 0 && ki < 255 && kj > 0 && kj < 255 {
+							lows = int(hs[k + 1] < sea) + int(hs[k - 1] < sea) + int(hs[k + GLOBE_N] < sea) + int(hs[k - GLOBE_N] < sea)
+						} else {
+							for n in nbrs[k][:4] do lows += int(hs[n] < sea)
+						}
+						thicks[cm] += wk*areas[k]/areas[cm]/f32(lows)
+					}
 				}
-				thicks[c] += wk*areas[k]/areas[c]/f32(lows)
 			}
-		}
-		for &acc in crew.accounts do for cl in acc.cliffs do worns[cl.c] = 0
+			}
+		})
+		#no_bounds_check {
+		worns := raw_data(g.worn)
+		for cl_list in crew.dyn_cliffs do for k in cl_list do worns[k] = 0
 		}
 	}
+	// Fused arc volcano build + volcano wear (1 pass over volcanoes instead of 2!).
 	if len(g.volcanoes) < 2048 {
+		band := ARC_HALF + 0.5*g.cell_km
+		fvis_sh := u32(g.exp_gen[.Front]*4) << SPREAD_SHIFT
+		fdf := g.df[.Front]
 		for &v in g.volcanoes do if !v.gone {
-			base := g.h[v.cell] - g.sea
+			c := v.cell
+			if v.arc {
+				if !g.patch || t - v.born <= math.lerp(VENT_LIFE[0], VENT_LIFE[1], (v.most - ARC_TOP[0])/(ARC_TOP[1] - ARC_TOP[0])) {
+					if sv := fdf[c]; sv.tag >= fvis_sh && abs(sv.dist) < band && g.plate[c] == v.plate {
+						v.last = t
+						v.built = min(v.built + (v.most/REGION_DT if g.patch else ARC_BUILD)*g.dt, v.most)
+					}
+				}
+			}
+			base := g.h[c] - g.sea
 			if top := base + v.built; top > 0 do v.built -= min(top, max(top*VOLCANO_WEAR, 40)*g.dt)
 			v.top = base + v.built
 		}
 	} else {
-		crew_run(len(g.volcanoes), proc(id, lo, hi: int) {
+		crew_run_dyn(len(g.volcanoes), proc(id, lo, hi: int) {
 			#no_bounds_check {
 			g := globe
+			t := g.t
+			band := ARC_HALF + 0.5*g.cell_km
+			fdf := raw_data(g.df[.Front])
+			fvis_sh := u32(g.exp_gen[.Front]*4) << SPREAD_SHIFT
+			plates := raw_data(g.plate)
 			hs := raw_data(g.h)
 			vols := raw_data(g.volcanoes)
 			sea := g.sea
 			dt := g.dt
-			for idx in lo..<hi {
-				v := &vols[idx]
-				if !v.gone {
-					base := hs[v.cell] - sea
-					if top := base + v.built; top > 0 do v.built -= min(top, max(top*VOLCANO_WEAR, 40)*dt)
-					v.top = base + v.built
+			if g.patch {
+				for idx in lo..<hi {
+					v := &vols[idx]
+					if !v.gone {
+						c := v.cell
+						if v.arc && t - v.born <= math.lerp(VENT_LIFE[0], VENT_LIFE[1], (v.most - ARC_TOP[0])/(ARC_TOP[1] - ARC_TOP[0])) {
+							if sv := fdf[c]; sv.tag >= fvis_sh && abs(sv.dist) < band && plates[c] == v.plate {
+								v.last = t
+								v.built = min(v.built + (v.most/REGION_DT)*dt, v.most)
+							}
+						}
+						base := hs[c] - sea
+						if top := base + v.built; top > 0 do v.built -= min(top, max(top*VOLCANO_WEAR, 40)*dt)
+						v.top = base + v.built
+					}
+				}
+			} else {
+				add := ARC_BUILD*dt
+				for idx in lo..<hi {
+					if idx + 8 < hi {
+						if pv := &vols[idx + 8]; !pv.gone {
+							intrinsics.prefetch_read_data(&hs[pv.cell], 3)
+							if pv.arc do intrinsics.prefetch_read_data(&fdf[pv.cell], 3)
+						}
+					}
+					v := &vols[idx]
+					if !v.gone {
+						c := v.cell
+						if v.arc {
+							if sv := fdf[c]; sv.tag >= fvis_sh && abs(sv.dist) < band && plates[c] == v.plate {
+								v.last = t
+								v.built = min(v.built + add, v.most)
+							}
+						}
+						base := hs[c] - sea
+						if top := base + v.built; top > 0 do v.built -= min(top, max(top*VOLCANO_WEAR, 40)*dt)
+						v.top = base + v.built
+					}
 				}
 			}
 			}
@@ -3393,45 +4095,205 @@ volcanoes_compact :: proc() {
 	for &h in g.hotspots do if h.last >= 0 do h.last = remap[h.last]
 }
 
-// Per-plate parallel worker for spread(): all seeds belong to a single plate, so different plates
-// are 100% disjoint and run concurrently with bit-identical output. Uses exp_stamp to skip duplicate
-// expansions in the same or later buckets, and inline face-interior offsets to skip reading 12.6 MB g.nbr.
+// Fast O(N) counting-bucket sort for cell indices in [0, GLOBE_CELLS): 384 buckets of 1024 cells,
+// followed by insertion sort on each small bucket (average ~6 elements, zero branch-heavy quicksort!).
 @(private="file")
-spread_plate :: proc(f: Globe_Field, seeds: []i32, reach: f32, vis: u16) {
+bucket_sort_i32 :: proc(a: []i32) {
+	#no_bounds_check {
+	n := len(a)
+	if n <= 16 {
+		p := raw_data(a)
+		for i in 1..<n {
+			v := p[i]
+			j := i - 1
+			for j >= 0 && p[j] > v { p[j + 1] = p[j]; j -= 1 }
+			p[j + 1] = v
+		}
+		return
+	}
+	NB :: (GLOBE_CELLS + 1023) >> 10
+	counts: [NB]u32
+	p := raw_data(a)
+	for i in 0..<n do counts[u32(p[i]) >> 10] += 1
+	offsets: [NB]u32
+	cur := u32(0)
+	for b in 0..<NB {
+		offsets[b] = cur
+		cur += counts[b]
+	}
+	tmp := make([]i32, n, context.temp_allocator)
+	tp := raw_data(tmp)
+	pos := offsets
+	for i in 0..<n {
+		v := p[i]
+		b := u32(v) >> 10
+		idx := pos[b]
+		tp[idx] = v
+		pos[b] = idx + 1
+	}
+	for b in 0..<NB {
+		cnt := int(counts[b])
+		if cnt == 0 do continue
+		lo := int(offsets[b])
+		if cnt == 1 {
+			p[lo] = tp[lo]
+		} else {
+			for i in 0..<cnt do p[lo + i] = tp[lo + i]
+			for i in lo + 1..<lo + cnt {
+				v := p[i]
+				j := i - 1
+				for j >= lo && p[j] > v { p[j + 1] = p[j]; j -= 1 }
+				p[j + 1] = v
+			}
+		}
+	}
+	}
+}
+
+@(private="file")
+grow_i32 :: #force_no_inline proc(arr: ^[dynamic]i32, v: i32) {
+	append(arr, v)
+}
+
+@(private="file")
+push_i32 :: #force_inline proc(arr: ^[dynamic]i32, v: i32) {
+	#no_bounds_check {
+	n := len(arr)
+	if n < cap(arr) {
+		raw_data(arr^)[n] = v
+		(^runtime.Raw_Dynamic_Array)(arr).len = n + 1
+		return
+	}
+	grow_i32(arr, v)
+	}
+}
+
+@(private="file")
+mark_blk :: #force_inline proc(blk: [^]u8, c: i32) {
+	#no_bounds_check {
+	bi := int(c) >> 6
+	if sync.atomic_load_explicit(&blk[bi], .Relaxed) == 0 {
+		sync.atomic_store_explicit(&blk[bi], 1, .Relaxed)
+	}
+	}
+}
+
+@(private="file")
+mark_bit :: #force_inline proc(bits: [^]u64, c: i32) {
+	#no_bounds_check {
+	bi := int(c) >> 6
+	mask := u64(1) << u64(c & 63)
+	if (sync.atomic_load_explicit(&bits[bi], .Relaxed) & mask) == 0 {
+		sync.atomic_or_explicit(&bits[bi], mask, .Relaxed)
+	}
+	}
+}
+
+// Compile-time specialized planet spread worker: zero runtime do_arc/blk_mark/patch branches,
+// exact 1-seed fast path (handles all hotspots with constant sc4 & zero re-expansion checks),
+// 1-instruction same-source skip via 2-bit tag encoding, and row + bucket prefetching.
+@(private="file")
+spread_planet_core :: #force_no_inline proc(
+	$DO_ARC: bool,
+	$HAS_BLK: bool,
+	f: Globe_Field,
+	seeds: []i32,
+	reach: f32,
+	vis: u16,
+	blk_mark: [^]u8,
+) {
 	#no_bounds_check {
 	g := globe
-	buckets := &crew.spread_buckets[crew_worker_id]
-	max_b := min(int(reach/10), len(buckets) - 1)
-	for b in 0..=max_b do clear(&buckets[b])
+	wid := crew_worker_id
+	buckets := &crew.spread_buckets[wid]
+	visited := &crew.spread_visited[wid]
+	when DO_ARC do clear(visited)
+	else do _ = visited
 	df := raw_data(g.df[f])
-	exp := raw_data(g.exp_stamp[f])
 	plates := raw_data(g.plate)
-	centres := raw_data(g.centre)
+	xyza := raw_data(g.cell_xyza)
 	nbrs := raw_data(g.nbr)
-	done := vis + 1
+	vis_sh := u32(vis) << SPREAD_SHIFT
+	done_sh := u32(vis + 1) << SPREAD_SHIFT
+	seed_sh := u32(vis + 2) << SPREAD_SHIFT
+	DONE_BIT :: u32(1) << SPREAD_SHIFT
+	clear(&buckets[0])
 	for s in seeds {
-		if exp[s] >= vis do continue
-		df[s], exp[s] = {0, s}, vis
-		append(&buckets[0], s)
+		if df[s].tag >= vis_sh do continue
+		df[s] = {0, seed_sh | u32(s)}
+		push_i32(&buckets[0], s)
+		when DO_ARC do push_i32(visited, s)
+		when HAS_BLK do mark_blk(blk_mark, s)
 	}
-	if len(buckets[0]) == 0 do return
+	n_seeds := len(buckets[0])
+	if n_seeds == 0 do return
 	pc := plates[buckets[0][0]]
 	inv_planet := f32(1.0/PLANET)
 	reach_r := reach*inv_planet
 	reach2_hi := reach_r*reach_r*1.00001
 	dn2_scale := inv_planet*inv_planet*1.00001
-	if !g.patch {
+	div10_exact :: #force_inline proc(d: f32) -> int {
+		bi := int(d*0.1)
+		if f32(bi*10) > d do bi -= 1
+		return bi
+	}
+	max_b := min(int(reach/10), len(buckets) - 1)
+	for b in 1..=max_b do clear(&buckets[b])
+
+	if n_seeds == 1 {
+		// Exact 1-seed fast path (all hotspots & 1-seed fronts): single constant sc4,
+		// every cell is written at most once; skipping push when b > 0 && d < b_lo matches
+		// general Dial's b_lo pop filter 100% bit-for-bit even on concave plate bays!
+		src := u32(buckets[0][0])
+		vis_src := vis_sh | src
+		sc4 := xyza[src]
 		for b in 0..=max_b {
 			b_lo := f32(b*10)
-			b_lo_fast := b_lo - 1e-3
-			for idx := 0; idx < len(buckets[b]); idx += 1 {
-				c := buckets[b][idx]
-				if exp[c] == done do continue
+			bk := &buckets[b]
+			for idx := 0; idx < len(bk^); idx += 1 {
+				c := raw_data(bk^)[idx]
+				ci, cj := int(c) & 255, (int(c) >> 8) & 255
+				nb: [8]i32
+				if ci > 0 && ci < 255 && cj > 0 && cj < 255 {
+					nb = {c + 1, c - 1, c + GLOBE_N, c - GLOBE_N, c + GLOBE_N + 1, c + GLOBE_N - 1, c - GLOBE_N + 1, c - GLOBE_N - 1}
+				} else {
+					nb = nbrs[c]
+				}
+				for n in nb {
+					if plates[n] != pc || df[n].tag >= vis_sh do continue
+					diff := xyza[n] - sc4
+					sq := diff*diff
+					d2 := (simd.extract(sq, 0) + simd.extract(sq, 1)) + simd.extract(sq, 2)
+					if d2 >= reach2_hi do continue
+					if d := math.sqrt(d2)*PLANET; d < reach {
+						df[n] = {d, vis_src}
+						when DO_ARC do push_i32(visited, n)
+						when HAS_BLK do mark_blk(blk_mark, n)
+						if b == 0 || d >= b_lo {
+							push_i32(&buckets[clamp(div10_exact(d), b, max_b)], n)
+						}
+					}
+				}
+			}
+		}
+	} else {
+		last_src := u32(0xFFFFFFFF)
+		sc4: simd.f32x4
+		for b in 0..=max_b {
+			b_lo := f32(b*10)
+			bk := &buckets[b]
+			for idx := 0; idx < len(bk^); idx += 1 {
+				c := raw_data(bk^)[idx]
 				cv := df[c]
-				if b > 0 && cv.dist < b_lo && (cv.dist < b_lo_fast || int(cv.dist/10) < b) do continue
-				exp[c] = done
-				src := cv.from
-				sc := centres[src]
+				if cv.tag >= done_sh && cv.tag < seed_sh do continue
+				if b > 0 && cv.dist < b_lo do continue
+				src := cv.tag & SPREAD_FROM_MASK
+				if cv.tag < seed_sh do df[c].tag = done_sh | src
+				if src != last_src {
+					last_src = src
+					sc4 = xyza[src]
+				}
+				vis_src := vis_sh | src
 				min_d := cv.dist - 75
 				ci, cj := int(c) & 255, (int(c) >> 8) & 255
 				nb: [8]i32
@@ -3442,76 +4304,194 @@ spread_plate :: proc(f: Globe_Field, seeds: []i32, reach: f32, vis: u16) {
 				}
 				for n in nb {
 					if plates[n] != pc do continue
-					if exp[n] >= vis {
-						nv := df[n]
-						if nv.from == src || nv.dist <= min_d || nv.dist == 0 do continue
-						diff := centres[n] - sc
-						d2 := diff.x*diff.x + diff.y*diff.y + diff.z*diff.z
+					nv := df[n]
+					if nv.tag >= vis_sh {
+						if (nv.tag &~ DONE_BIT) == vis_src || nv.tag >= seed_sh || nv.dist <= min_d do continue
+						diff := xyza[n] - sc4
+						sq := diff*diff
+						d2 := (simd.extract(sq, 0) + simd.extract(sq, 1)) + simd.extract(sq, 2)
 						if d2 >= nv.dist*nv.dist*dn2_scale do continue
 						if d := math.sqrt(d2)*PLANET; d < nv.dist {
-							df[n], exp[n] = {d, src}, vis
-							append(&buckets[clamp(int(d/10), b, max_b)], n)
+							df[n] = {d, vis_src}
+							push_i32(&buckets[clamp(div10_exact(d), b, max_b)], n)
 						}
 					} else {
-						diff := centres[n] - sc
-						d2 := diff.x*diff.x + diff.y*diff.y + diff.z*diff.z
+						diff := xyza[n] - sc4
+						sq := diff*diff
+						d2 := (simd.extract(sq, 0) + simd.extract(sq, 1)) + simd.extract(sq, 2)
 						if d2 >= reach2_hi do continue
 						if d := math.sqrt(d2)*PLANET; d < reach {
-							df[n], exp[n] = {d, src}, vis
-							append(&buckets[clamp(int(d/10), b, max_b)], n)
+							df[n] = {d, vis_src}
+							push_i32(&buckets[clamp(div10_exact(d), b, max_b)], n)
+							when DO_ARC do push_i32(visited, n)
+							when HAS_BLK do mark_blk(blk_mark, n)
 						}
 					}
 				}
 			}
 		}
-	} else {
-		for b in 0..=max_b {
-			b_lo := f32(b*10)
-			b_lo_fast := b_lo - 1e-3
-			for idx := 0; idx < len(buckets[b]); idx += 1 {
-				c := buckets[b][idx]
-				if exp[c] == done do continue
-				cv := df[c]
-				if b > 0 && cv.dist < b_lo && (cv.dist < b_lo_fast || int(cv.dist/10) < b) do continue
-				exp[c] = done
-				src := cv.from
-				sc := centres[src]
-				min_d := cv.dist - 12
-				for n in nbrs[c] {
-					if plates[n] != pc do continue
-					if exp[n] >= vis {
-						nv := df[n]
-						if nv.from == src || nv.dist <= min_d || nv.dist == 0 do continue
-						diff := centres[n] - sc
-						d2 := diff.x*diff.x + diff.y*diff.y + diff.z*diff.z
-						if d2 >= nv.dist*nv.dist*dn2_scale do continue
-						if d := math.sqrt(d2)*PLANET; d < nv.dist {
-							df[n], exp[n] = {d, src}, vis
-							append(&buckets[clamp(int(d/10), b, max_b)], n)
-						}
-					} else {
-						diff := centres[n] - sc
-						d2 := diff.x*diff.x + diff.y*diff.y + diff.z*diff.z
-						if d2 >= reach2_hi do continue
-						if d := math.sqrt(d2)*PLANET; d < reach {
-							df[n], exp[n] = {d, src}, vis
-							append(&buckets[clamp(int(d/10), b, max_b)], n)
-						}
-					}
+	}
+	when DO_ARC {
+		setbacks := raw_data(g.setback)
+		thicks := raw_data(g.thick)
+		conts := raw_data(g.cont)
+		astamp := raw_data(g.active_stamp)
+		agen := g.active_gen
+		vents := &crew.spread_vents[wid]
+		grow := ARC_GROWS*g.dt
+		vent_band := 0.6*g.cell_km
+		v_ptr := raw_data(visited^)
+		v_len := len(visited^)
+		for vi in 0..<v_len {
+			if vi + 8 < v_len do intrinsics.prefetch_read_data(&df[v_ptr[vi + 8]], 3)
+			c := v_ptr[vi]
+			sv := df[c]
+			off := sv.dist - setbacks[sv.tag & SPREAD_FROM_MASK]
+			df[c].dist = off
+			aoff := abs(off)
+			if aoff < ARC_HALF do thicks[c] = min(thicks[c] + grow, 45 if conts[c] else 32)
+			if aoff < vent_band {
+				if astamp[c] == agen do continue
+				ci, cj := int(c) & 255, (int(c) >> 8) & 255
+				near: bool
+				if ci > 0 && ci < 255 && cj > 0 && cj < 255 {
+					near = astamp[c + 1] == agen || astamp[c - 1] == agen || astamp[c + GLOBE_N] == agen || astamp[c - GLOBE_N] == agen ||
+					       astamp[c + GLOBE_N + 1] == agen || astamp[c + GLOBE_N - 1] == agen || astamp[c - GLOBE_N + 1] == agen || astamp[c - GLOBE_N - 1] == agen
+				} else {
+					for n in nbrs[c] do near ||= astamp[n] == agen
 				}
+				if !near do push_i32(vents, c)
 			}
 		}
 	}
 	}
 }
 
+// Per-plate parallel worker for spread(): dispatches planet fields to compile-time specialized
+// spread_planet_core (zero runtime branches/spills), and handles regional patches directly.
+@(private="file")
+spread_plate :: proc(f: Globe_Field, seeds: []i32, reach: f32, vis: u16, do_arc := false) {
+	g := globe
+	if !g.patch {
+		if do_arc {
+			spread_planet_core(true, false, f, seeds, reach, vis, nil)
+		} else if f == .Slab {
+			spread_planet_core(false, true, f, seeds, reach, vis, raw_data(g.slab_blk))
+		} else if f == .Spot {
+			spread_planet_core(false, true, f, seeds, reach, vis, raw_data(g.spot_blk))
+		} else {
+			spread_planet_core(false, false, f, seeds, reach, vis, nil)
+		}
+		return
+	}
+	#no_bounds_check {
+	wid := crew_worker_id
+	buckets := &crew.spread_buckets[wid]
+	visited := &crew.spread_visited[wid]
+	clear(visited)
+	df := raw_data(g.df[f])
+	plates := raw_data(g.plate)
+	xyza := raw_data(g.cell_xyza)
+	nbrs := raw_data(g.nbr)
+	vis_sh := u32(vis) << SPREAD_SHIFT
+	done_sh := u32(vis + 1) << SPREAD_SHIFT
+	seed_sh := u32(vis + 2) << SPREAD_SHIFT
+	DONE_BIT :: u32(1) << SPREAD_SHIFT
+	clear(&buckets[0])
+	for s in seeds {
+		if df[s].tag >= vis_sh do continue
+		df[s] = {0, seed_sh | u32(s)}
+		push_i32(&buckets[0], s)
+		if do_arc do push_i32(visited, s)
+	}
+	n_seeds := len(buckets[0])
+	if n_seeds == 0 do return
+	pc := plates[buckets[0][0]]
+	inv_planet := f32(1.0/PLANET)
+	reach_r := reach*inv_planet
+	reach2_hi := reach_r*reach_r*1.00001
+	dn2_scale := inv_planet*inv_planet*1.00001
+	div10_exact :: #force_inline proc(d: f32) -> int {
+		bi := int(d*0.1)
+		if f32(bi*10) > d do bi -= 1
+		return bi
+	}
+	max_b := min(int(reach/10), len(buckets) - 1)
+	for b in 1..=max_b do clear(&buckets[b])
+	last_src := u32(0xFFFFFFFF)
+	sc4: simd.f32x4
+	for b in 0..=max_b {
+		b_lo := f32(b*10)
+		bk := &buckets[b]
+		for idx := 0; idx < len(bk^); idx += 1 {
+			c := raw_data(bk^)[idx]
+			cv := df[c]
+			if cv.tag >= done_sh && cv.tag < seed_sh do continue
+			if b > 0 && cv.dist < b_lo do continue
+			src := cv.tag & SPREAD_FROM_MASK
+			if cv.tag < seed_sh do df[c].tag = done_sh | src
+			if src != last_src {
+				last_src = src
+				sc4 = xyza[src]
+			}
+			vis_src := vis_sh | src
+			min_d := cv.dist - 12
+			for n in nbrs[c] {
+				if plates[n] != pc do continue
+				nv := df[n]
+				if (nv.tag &~ DONE_BIT) == vis_src do continue
+				if nv.tag < vis_sh {
+					diff := xyza[n] - sc4
+					sq := diff*diff
+					d2 := (simd.extract(sq, 0) + simd.extract(sq, 1)) + simd.extract(sq, 2)
+					if d2 >= reach2_hi do continue
+					if d := math.sqrt(d2)*PLANET; d < reach {
+						df[n] = {d, vis_src}
+						push_i32(&buckets[clamp(div10_exact(d), b, max_b)], n)
+						if do_arc do push_i32(visited, n)
+					}
+				} else {
+					if nv.tag >= seed_sh || nv.dist <= min_d do continue
+					diff := xyza[n] - sc4
+					sq := diff*diff
+					d2 := (simd.extract(sq, 0) + simd.extract(sq, 1)) + simd.extract(sq, 2)
+					if d2 >= nv.dist*nv.dist*dn2_scale do continue
+					if d := math.sqrt(d2)*PLANET; d < nv.dist {
+						df[n] = {d, vis_src}
+						push_i32(&buckets[clamp(div10_exact(d), b, max_b)], n)
+					}
+				}
+			}
+		}
+	}
+	if do_arc {
+		setbacks := raw_data(g.setback)
+		thicks := raw_data(g.thick)
+		conts := raw_data(g.cont)
+		astamp := raw_data(g.active_stamp)
+		agen := g.active_gen
+		vents := &crew.spread_vents[wid]
+		grow := ARC_GROWS*g.dt
+		vent_band := 0.6*g.cell_km
+		for c in visited {
+			sv := df[c]
+			off := sv.dist - setbacks[sv.tag & SPREAD_FROM_MASK]
+			df[c].dist = off
+			aoff := abs(off)
+			if aoff < ARC_HALF do thicks[c] = min(thicks[c] + grow, 45 if conts[c] else 32)
+			if aoff < vent_band && astamp[c] != agen do push_i32(vents, c)
+		}
+	}
+	}
+}
+
 spread :: proc(f: Globe_Field, seeds: []i32, reach: f32) {
-	if globe.exp_gen[f] >= 32000 {
-		mem.zero_slice(globe.exp_stamp[f])
+	if globe.exp_gen[f] >= 2000 {
+		mem.zero_slice(globe.df[f])
 		globe.exp_gen[f] = 0
 	}
 	globe.exp_gen[f] += 1
-	spread_plate(f, seeds, reach, globe.exp_gen[f]*2)
+	spread_plate(f, seeds, reach, globe.exp_gen[f]*4, false)
 }
 
 // How far behind a trench cell its volcanic front lies, varying smoothly along the trench over a
@@ -3526,10 +4506,12 @@ plate_merge :: proc(small, big: int, why: string) {
 	for &v in g.volcanoes do if v.plate == sb do v.plate = bb
 	append(&g.events, Plate_Event{t = g.t, what = why, a = g.plates[small].serial, b = g.plates[big].serial, at = linalg.normalize(g.plates[small].centre)})
 	g.plates[big].area += g.plates[small].area
+	g.plates[small].area = 0
 	g.plates[small].alive = false
 	append(&changes, Change{true, small, big})
 	for k in 0..<MAX_PLATES do g.smashed[min(k, small)][max(k, small)], g.polarity[min(k, small)][max(k, small)], g.stilled[min(k, small)][max(k, small)] = 0, 0, 0
 	g.merges += 1
+	g.measure_dirty = 1
 }
 
 // Slivers left by the grid join the neighbour they share the most edge with.
@@ -3564,6 +4546,57 @@ split_ctx: struct {
 	seed:   u32,
 }
 
+// Exact bit-identical replacement for globe_measure() after splitting plate i into (i, k) on planet
+// when no other plate's cells or cont flags changed since the last measure_reduce().
+@(private="file")
+globe_measure_split_exact :: proc(g: ^Globe, i, k: int, pcells: []i32) {
+	#no_bounds_check {
+	for &p in g.plates {
+		p.torque, p.slab, p.slab_age, p.old_margin = 0, 0, 0, 0
+	}
+	g.plates[i].area, g.plates[i].cont, g.plates[i].centre, g.plates[i].cont_centre, g.plates[i].drag = 0, 0, 0, 0, 0
+	g.plates[k].area, g.plates[k].cont, g.plates[k].centre, g.plates[k].cont_centre, g.plates[k].drag = 0, 0, 0, 0, 0
+	N := g.n_cells
+	ui := u8(i)
+	plates := raw_data(g.plate)
+	conts := raw_data(g.cont)
+	xyza := raw_data(g.cell_xyza)
+	pc := raw_data(pcells)
+	n_pc := len(pcells)
+	di, dk: [6]f32
+	idx := 0
+	for id in 0..<CREW {
+		hi := N*(id + 1)/CREW
+		ari, kri, ark, krk: f32
+		aci, akci, ad1i, ad2i: simd.f32x4
+		ack, akck, ad1k, ad2k: simd.f32x4
+		for idx < n_pc {
+			c := int(pc[idx])
+			if c >= hi do break
+			if plates[c] == ui {
+				measure_accum_cell(xyza[c], conts[c], &ari, &aci, &kri, &akci, &ad1i, &ad2i)
+			} else {
+				measure_accum_cell(xyza[c], conts[c], &ark, &ack, &krk, &akck, &ad1k, &ad2k)
+			}
+			idx += 1
+		}
+		g.plates[i].area += ari; g.plates[i].cont += kri
+		g.plates[i].centre += {simd.extract(aci, 0), simd.extract(aci, 1), simd.extract(aci, 2)}
+		g.plates[i].cont_centre += {simd.extract(akci, 0), simd.extract(akci, 1), simd.extract(akci, 2)}
+		di += {simd.extract(ad1i, 0), simd.extract(ad1i, 1), simd.extract(ad1i, 2), simd.extract(ad1i, 3), simd.extract(ad2i, 0), simd.extract(ad2i, 1)}
+		g.plates[k].area += ark; g.plates[k].cont += krk
+		g.plates[k].centre += {simd.extract(ack, 0), simd.extract(ack, 1), simd.extract(ack, 2)}
+		g.plates[k].cont_centre += {simd.extract(akck, 0), simd.extract(akck, 1), simd.extract(akck, 2)}
+		dk += {simd.extract(ad1k, 0), simd.extract(ad1k, 1), simd.extract(ad1k, 2), simd.extract(ad1k, 3), simd.extract(ad2k, 0), simd.extract(ad2k, 1)}
+	}
+	g.plates[i].drag = matrix[3, 3]f32{di[0], di[1], di[2], di[1], di[3], di[4], di[2], di[4], di[5]}
+	g.plates[k].drag = matrix[3, 3]f32{dk[0], dk[1], dk[2], dk[1], dk[3], dk[4], dk[2], dk[4], dk[5]}
+	if g.plates[i].alive && g.plates[i].area == 0 do g.plates[i].alive = false
+	if g.plates[k].alive && g.plates[k].area == 0 do g.plates[k].alive = false
+	rebuild_alive(g)
+	}
+}
+
 // The rows of SPLITS, tried on every plate.
 plates_split :: proc() {
 	g := globe
@@ -3577,14 +4610,25 @@ plates_split :: proc() {
 		if row.line == .Arc && (p.slab < row.slab || p.slab_age < row.old) do continue
 		if row.line == .Margin && p.old_margin < row.old do continue
 		if hash01(i32(p.serial), step*8 + i32(r), world_seed + (610 if g.patch else 600)) >= row.chance*g.dt do continue
-		side := make([]bool, g.n_cells, context.temp_allocator)
 		mid: [3]f32
 		toward_v: [3]f32
 		pi := u8(i)
 		// Collect cells belonging to plate i once so all loops touch only plate i's cells!
 		pcells := make([dynamic]i32, 0, g.n_cells/8, context.temp_allocator)
-		plates := g.plate
-		for k in 0..<g.n_cells do if plates[k] == pi do append(&pcells, i32(k))
+		#no_bounds_check {
+		plates := raw_data(g.plate)
+		pi16 := simd.u8x16(pi)
+		k := 0
+		for ; k + 16 <= g.n_cells; k += 16 {
+			m := transmute(u16)simd.extract_msbs(simd.lanes_eq((^simd.u8x16)(&plates[k])^, pi16))
+			for bits := u32(m); bits != 0; bits &= bits - 1 {
+				append(&pcells, i32(k + int(intrinsics.count_trailing_zeros(bits))))
+			}
+		}
+		for ; k < g.n_cells; k += 1 do if plates[k] == pi do append(&pcells, i32(k))
+		}
+		// Compact side array indexed by pcells position (10x smaller than g.n_cells!).
+		side := make([]bool, len(pcells), context.temp_allocator)
 		switch row.line {
 		case .Across:
 			c := linalg.normalize(p.cont_centre)
@@ -3594,7 +4638,7 @@ plates_split :: proc() {
 			wander := make([]f32, len(pcells), context.temp_allocator)
 			split_ctx = {cells = pcells[:], wander = wander, seed = world_seed + 602 + u32(step)}
 			if len(pcells) >= 4096 {
-				crew_run(len(pcells), proc(id, lo, hi: int) {
+				crew_run_dyn(len(pcells), proc(id, lo, hi: int) {
 					g := globe
 					cs := split_ctx.cells
 					ws := split_ctx.wander
@@ -3604,35 +4648,42 @@ plates_split :: proc() {
 			} else {
 				for k, idx in pcells do wander[idx] = RIFT_WANDER*noise3(g.centre[k], RIFT_WAVE, 3, split_ctx.seed)
 			}
-			// Of the ways tried that leave a quarter of the continent or more on each side, the one
-			// that cuts the least of it: the shortest rift is the easiest to break.
+			// Pre-extract continental cells once so the 6 rift trials skip ocean cells & random gathers!
+			Cont_Trial :: struct { x: [3]f32, w, ar: f32 }
+			ctrials := make([dynamic]Cont_Trial, 0, len(pcells)/2, context.temp_allocator)
+			#no_bounds_check {
+			conts := raw_data(g.cont)
+			centres := raw_data(g.centre)
+			areas := raw_data(g.area)
+			for k, idx in pcells do if conts[k] do append(&ctrials, Cont_Trial{centres[k], wander[idx], areas[k]})
+			}
+			half_cell := 0.5*g.cell_km/PLANET
 			for try in 0..<6 {
 				a := 2*math.PI*hash01(i32(p.serial), step*8 + i32(try), world_seed + 601)
 				n := math.cos(a)*e1 + math.sin(a)*e2
 				left, cut: f32
-				for k, idx in pcells do if g.cont[k] {
-					across := linalg.dot(g.centre[k], n) + wander[idx]
-					if across > 0 do left += g.area[k]
-					if abs(across) < 0.5*g.cell_km/PLANET do cut += g.area[k]
+				for ct in ctrials {
+					across := linalg.dot(ct.x, n) + ct.w
+					if across > 0 do left += ct.ar
+					if abs(across) < half_cell do cut += ct.ar
 				}
 				if abs(left/p.cont - 0.5) < 0.25 && cut < best do best, toward_v = cut, n
 			}
 			if best > 1e9 do continue
 			for k, idx in pcells {
 				across := linalg.dot(g.centre[k], toward_v) + wander[idx]
-				side[k] = across > 0
+				side[idx] = across > 0
 				// The continent is stretched thin either side of the rift: its margins sink to shelves.
 				if d := abs(across)*PLANET; g.cont[k] && d < STRETCH do g.thick[k] = 7 + (g.thick[k] - 7)*(0.45 + 0.55*d/STRETCH)
 			}
 			mid = c
 		case .Arc:
-			fvis := g.exp_gen[.Front]*2
-			fstamp := g.exp_stamp[.Front]
+			fvis_sh := u32(g.exp_gen[.Front]*4) << SPREAD_SHIFT
 			fdf := g.df[.Front]
-			for k in pcells do if fstamp[k] >= fvis && fdf[k].dist < 25 && fdf[k].dist > -1e8 {
-				side[k] = true
+			for k, idx in pcells do if sv := fdf[k]; sv.tag >= fvis_sh && sv.dist < 25 && sv.dist > -1e8 {
+				side[idx] = true
 				mid += g.centre[k]
-				toward_v += g.centre[fdf[k].from] - g.centre[k]
+				toward_v += g.centre[sv.tag & SPREAD_FROM_MASK] - g.centre[k]
 			}
 		case .Margin:
 			cc := linalg.normalize(p.cont_centre)
@@ -3641,8 +4692,8 @@ plates_split :: proc() {
 			for k in pcells do if g.cont[k] do for n in g.nbr[k][:4] {
 				if g.plate[n] == pi && !g.cont[n] && t - g.born[n] > oldest do oldest, at = t - g.born[n], g.centre[n]
 			}
-			for k in pcells do if !floats_at(g, int(k)) && linalg.dot(g.centre[k] - cc, at - cc) > 0 {
-				side[k] = true
+			for k, idx in pcells do if !floats_at(g, int(k)) && linalg.dot(g.centre[k] - cc, at - cc) > 0 {
+				side[idx] = true
 				mid += g.centre[k]
 			}
 			toward_v = linalg.normalize(p.cont_centre) - linalg.normalize(mid)
@@ -3651,14 +4702,15 @@ plates_split :: proc() {
 			oldest: f32
 			for k in pcells do oldest = max(oldest, t - g.born[k])
 			if oldest < row.old do continue
-			for k in pcells {
-				side[k] = !floats_at(g, int(k)) && t - g.born[k] > 0.75*row.old
-				if side[k] { mid += g.centre[k] } else { rest += g.centre[k] }
+			for k, idx in pcells {
+				s_flag := !floats_at(g, int(k)) && t - g.born[k] > 0.75*row.old
+				side[idx] = s_flag
+				if s_flag { mid += g.centre[k] } else { rest += g.centre[k] }
 			}
 			toward_v = linalg.normalize(rest) - linalg.normalize(mid)
 		}
 		moved: f32
-		for k in pcells do if side[k] do moved += g.area[k]
+		for k, idx in pcells do if side[idx] do moved += g.area[k]
 		if keep := f32(0.1 if g.patch else 0.15); moved < keep*p.area || moved > (1 - keep)*p.area do continue
 		mid = linalg.normalize(mid)
 		toward_v = linalg.normalize(toward_v - linalg.dot(toward_v, mid)*mid)
@@ -3669,11 +4721,11 @@ plates_split :: proc() {
 		if g.patch do g.plates[k].from, g.plates[k].push, g.plates[k].until = i, push, t + row.lasting
 		else do append(&changes, Change{false, i, k})
 		if g.patch {
-			for c in pcells do if side[c] do g.plate[c] = u8(k)
+			for c, idx in pcells do if side[idx] do g.plate[c] = u8(k)
 		} else {
 			q_remap := make([]i32, len(g.q_table), context.temp_allocator)
 			slice.fill(q_remap, -1)
-			for c in pcells do if side[c] {
+			for c, idx in pcells do if side[idx] {
 				g.plate[c] = u8(k)
 				old := g.q_id[c]
 				ni := q_remap[old]
@@ -3686,11 +4738,16 @@ plates_split :: proc() {
 				g.q_id[c] = u16(ni)
 			}
 		}
-		for &v in g.volcanoes do if !v.gone && v.cell >= 0 && side[v.cell] do v.plate = u8(k)
+		uk := u8(k)
+		for &v in g.volcanoes do if !v.gone && v.cell >= 0 && g.plate[v.cell] == uk do v.plate = uk
 		p.split = t
 		append(&g.events, Plate_Event{t = t, what = row.name, a = p.serial, b = g.plates[k].serial, at = mid})
 		g.splits += 1
-		globe_measure()
+		if !g.patch && g.measure_dirty == 0 {
+			globe_measure_split_exact(g, i, k, pcells[:])
+		} else {
+			globe_measure()
+		}
 		break
 	}
 }
@@ -3705,8 +4762,8 @@ setting_row :: proc(c: int) -> int {
 		v: f32
 		if s.field == .Height {
 			v = g.h[c]
-		} else if g.exp_stamp[s.field][c] >= g.exp_gen[s.field]*2 {
-			v = g.df[s.field][c].dist
+		} else if sv := g.df[s.field][c]; sv.tag >= (u32(g.exp_gen[s.field]*4) << SPREAD_SHIFT) {
+			v = sv.dist
 		} else {
 			v = 1e9
 		}
@@ -3790,7 +4847,7 @@ window_choose :: proc() {
 	}
 	for b in 0..<LON_BINS do window_top_bins[b] = bins[b][:]
 	n_cands := (GLOBE_CELLS + 2)/3
-	crew_run(n_cands, proc(id, lo, hi: int) {
+	crew_run_dyn(n_cands, proc(id, lo, hi: int) {
 		g := globe
 		best: f32 = -1e9
 		best_c := -1
@@ -3808,17 +4865,17 @@ window_choose :: proc() {
 			if lat < 20 || lat > 40 do continue
 			e, n := east_north(x)
 			land, cont, arc, spot: f32
-			fstamp := g.exp_stamp[.Front]
-			sstamp := g.exp_stamp[.Spot]
-			fvis := g.exp_gen[.Front]*2
-			svis := g.exp_gen[.Spot]*2
+			fvis_sh := u32(g.exp_gen[.Front]*4) << SPREAD_SHIFT
+			svis_sh := u32(g.exp_gen[.Spot]*4) << SPREAD_SHIFT
+			fdf := g.df[.Front]
+			sdf := g.df[.Spot]
 			for j in 0..<7 do for i in 0..<7 {
 				p := linalg.normalize(x + ((f32(i) - 3)*e - (f32(j) - 3)*n)*f32(WINDOW/6/PLANET))
 				k := cube_cell(p)
 				if g.h[k] > g.sea do land += 1.0/49
 				if g.cont[k] do cont += 1.0/49
-				if fstamp[k] >= fvis && abs(g.df[.Front][k].dist) < 100 do arc = 1
-				if sstamp[k] >= svis && g.df[.Spot][k].dist < 300 do spot = 1
+				if fv := fdf[k]; fv.tag >= fvis_sh && abs(fv.dist) < 100 do arc = 1
+				if sv := sdf[k]; sv.tag >= svis_sh && sv.dist < 300 do spot = 1
 			}
 			islands: f32
 			lb := lon_bin(x)
@@ -3832,14 +4889,14 @@ window_choose :: proc() {
 			score := -4*abs(land - 0.3) + min(islands, 20)/4 + 2*arc + 0.5*spot + (1 if cont > 0.1 else 0)
 			if score > best do best, best_c = score, c
 		}
-		crew.accounts[id].best_score = best
-		crew.accounts[id].best_cell = best_c
+		crew.dyn_best_score[id] = best
+		crew.dyn_best_cell[id] = best_c
 	})
 	best: f32 = -1e9
-	for &acc in crew.accounts {
-		if acc.best_cell >= 0 && acc.best_score > best {
-			best = acc.best_score
-			g.window = g.centre[acc.best_cell]
+	for id in 0..<DYN_PARTS {
+		if crew.dyn_best_cell[id] >= 0 && crew.dyn_best_score[id] > best {
+			best = crew.dyn_best_score[id]
+			g.window = g.centre[crew.dyn_best_cell[id]]
 		}
 	}
 	g.east, g.north = east_north(g.window)
@@ -3964,9 +5021,10 @@ patch_cell :: #force_inline proc(p: [3]f32) -> int {
 	d := linalg.dot(p, g.window)
 	if d <= 0 do return -1
 	q := p/d - g.window
-	i := int(math.floor((linalg.dot(q, g.east)*PLANET + REGION_SIDE/2)/REGION_KM))
-	j := int(math.floor((-linalg.dot(q, g.north)*PLANET + REGION_SIDE/2)/REGION_KM))
-	return j*REGION_N + i if i >= 0 && j >= 0 && i < REGION_N && j < REGION_N else -1
+	u := (linalg.dot(q, g.east)*PLANET + REGION_SIDE/2)/REGION_KM
+	v := (-linalg.dot(q, g.north)*PLANET + REGION_SIDE/2)/REGION_KM
+	if !(u >= 0 && v >= 0 && u < REGION_N && v < REGION_N) do return -1
+	return int(v)*REGION_N + int(u)
 }
 
 // The forearc's outer high (OUTER) in a cell of a regional history this step: how fast it lifts the
@@ -3975,10 +5033,9 @@ patch_cell :: #force_inline proc(p: [3]f32) -> int {
 outer_lift :: #force_inline proc(c: int, h: f32) -> f32 {
 	g := globe
 	rate: f32
-	if g.exp_stamp[.Front][c] >= g.exp_gen[.Front]*2 {
-		sv := g.df[.Front][c]
+	if sv := g.df[.Front][c]; sv.tag >= (u32(g.exp_gen[.Front]*4) << SPREAD_SHIFT) {
 		if off := sv.dist; off < 0 {
-			trench := sv.from
+			trench := i32(sv.tag & SPREAD_FROM_MASK)
 			back := arc_front(trench)
 			rate = OUTER.rise*math.exp(-math.pow(((off + back)/back - OUTER.at)/OUTER.width, 2))*smoothstep(OUTER.old, OUTER.young, g.incoming[trench])
 		}
@@ -4104,7 +5161,6 @@ planet_restore :: proc() {
 	pl, cn, th, bn, qi := planet.plate, planet.cont, planet.thick, planet.born, planet.q_id
 	npl, ncn, nth, nbn, nqi := planet.next_plate, planet.next_cont, planet.next_thick, planet.next_born, planet.next_q_id
 	h, bound, cr := planet.h, planet.bound, planet.crust
-	exp_st := planet.exp_stamp
 	exp_g := planet.exp_gen
 	act_st := planet.active_stamp
 	act_g := planet.active_gen
@@ -4120,7 +5176,7 @@ planet_restore :: proc() {
 	planet.plate, planet.cont, planet.thick, planet.born, planet.q_id = pl, cn, th, bn, qi
 	planet.next_plate, planet.next_cont, planet.next_thick, planet.next_born, planet.next_q_id = npl, ncn, nth, nbn, nqi
 	planet.h, planet.bound, planet.crust = h, bound, cr
-	planet.exp_stamp, planet.exp_gen = exp_st, exp_g
+	planet.exp_gen = exp_g
 	planet.active_stamp, planet.active_gen = act_st, act_g
 	saved = {}
 }
@@ -4134,6 +5190,7 @@ regional_init :: proc() {
 	r := &regional
 	r^ = {patch = true, dt = REGION_DT, cell_km = REGION_KM, n_cells = N, t = planet.t, sea = planet.sea, window = planet.window, east = planet.east, north = planet.north, serials = 1_000_000, plates = planet.plates, polarity = planet.polarity, apart = planet.apart}
 	r.centre, r.area, r.nbr, r.block, r.setback = make([][3]f32, N), make([]f32, N), make([][8]i32, N), make([]i32, N), make([]f32, N)
+	r.cell_xyza = make([]simd.f32x4, N)
 	r.plate, r.cont, r.thick, r.born, r.q = make([]u8, N), make([]bool, N), make([]f32, N), make([]f32, N), make([]quaternion128, N)
 	r.next_plate, r.next_cont, r.next_thick, r.next_born, r.next_q = make([]u8, N), make([]bool, N), make([]f32, N), make([]f32, N), make([]quaternion128, N)
 	r.lift, r.next_lift, r.went, r.next_went = make([]f32, N), make([]f32, N), make([]u16, N), make([]u16, N)
@@ -4146,7 +5203,6 @@ regional_init :: proc() {
 	r.block_reach = make([][2]u64, NB)
 	for f in Globe_Field do if f != .Height {
 		r.df[f] = make([]Spread_Val, N)
-		r.exp_stamp[f] = make([]u16, N)
 		r.exp_gen[f] = 1
 	}
 	// Build 25x25 block neighborhood table.
@@ -4172,13 +5228,15 @@ regional_init :: proc() {
 	}
 	// Parallel cell initialization.
 	globe = r
-	crew_run(N, proc(id, lo, hi: int) {
+	crew_run_dyn(N, proc(id, lo, hi: int) {
 		r := &regional
 		steps := [8][2]int{{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, 1}, {1, -1}, {-1, -1}}
 		for c in lo..<hi {
 			i, j := c%REGION_N, c/REGION_N
 			p := linalg.normalize(r.window + (((f32(i) + 0.5)*REGION_KM - REGION_SIDE/2)*r.east - ((f32(j) + 0.5)*REGION_KM - REGION_SIDE/2)*r.north)/PLANET)
-			r.centre[c], r.area[c] = p, REGION_KM*REGION_KM*math.pow(linalg.dot(p, r.window), 3)
+			ar := REGION_KM*REGION_KM*math.pow(linalg.dot(p, r.window), 3)
+			r.centre[c], r.area[c] = p, ar
+			r.cell_xyza[c] = {p.x, p.y, p.z, ar}
 			r.block[c] = i32((j/REGION_B)*REGION_BN + (i/REGION_B))
 			for s, k in steps do r.nbr[c][k] = i32(clamp(j + s.y, 0, REGION_N - 1)*REGION_N + clamp(i + s.x, 0, REGION_N - 1))   // at the edge, itself
 			r.setback[c] = math.lerp(ARC_FRONT[0], ARC_FRONT[1], clamp(0.5 + 0.8*noise3(p, 1200, 2, world_seed + 77), 0, 1))

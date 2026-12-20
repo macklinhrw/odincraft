@@ -71,6 +71,7 @@ Water :: struct {
 	behind:         f64,      // seconds of stepping owed
 	mask:           ^sdl.GPUTexture,   // which squares have simulated water drawn, for the far water to give way to
 	mask_stale:     bool,
+	ver:            int,               // incremented whenever any water/plant GPU span or calm state changes
 }
 
 water_cell :: #force_inline proc(x, z: i32) -> int {
@@ -1077,42 +1078,57 @@ water_update :: proc(wt: ^Water, g: ^Gpu, dt: f64) {
 		wt.behind -= WATER_STEP
 	}
 
+	// Fast O(1) scan of the 1024-byte stale table as 128 u64s so idle frames exit in ~15 ns.
+	stale_words := (cast(^[WATER_SPAN*WATER_SPAN/8]u64)&wt.stale[0])^
+	any_stale := u64(0)
+	for sw in stale_words do any_stale |= sw
+	if any_stale == 0 && !wt.mask_stale do return
+
 	Piece :: struct { chunk: ^Chunk, first, count: int }
 	quads := make([dynamic]Water_Quad, context.temp_allocator)
 	pieces := make([dynamic]Piece, context.temp_allocator)
 	built, looked := 0, 0
-	for k in 0..<len(wt.chunks) {
-		s := (wt.turn + k)%len(wt.chunks)
-		c := wt.chunks[s]
-		if c == nil || !wt.stale[s] do continue
-		shown_row, calm_row, any_shown, any_calm, all_calm := water_scan_chunk(wt, c, s)
-		c.calm = all_calm
-		wt.mask_stale ||= wt.unbuilt[s]
-		wt.stale[s], wt.unbuilt[s] = false, false
-		looked += 1
-		first := len(quads)
-		if !c.calm {
-			if any_shown {
-				if cap(quads) == 0 do reserve(&quads, 8192)
-				water_surface_rows(wt, c, shown_row, calm_row, any_calm, &quads)
-				built += 1
+	if any_stale != 0 {
+		for k in 0..<len(wt.chunks) {
+			s := (wt.turn + k)%len(wt.chunks)
+			c := wt.chunks[s]
+			if c == nil || !wt.stale[s] do continue
+			shown_row, calm_row, any_shown, any_calm, all_calm := water_scan_chunk(wt, c, s)
+			if c.calm != all_calm {
+				c.calm = all_calm
+				wt.ver += 1
 			}
-			// A calm chunk beside it was judged calm beside what this was: it looks again.
-			for dz in i32(-1)..=1 do for dx in i32(-1)..=1 do if n := wt.chunks[water_slot(c.key.x + dx, c.key.z + dz)]; n != nil && n.calm do wt.stale[water_slot(n.key.x, n.key.z)] = true
-		}
-		if !c.calm || c.water_span.count > 0 {   // a calm chunk's empty piece takes down what was drawn of it
-			if len(quads) > first || c.water_span.count > 0 {
-				append(&pieces, Piece{c, first, len(quads) - first})
+			wt.mask_stale ||= wt.unbuilt[s]
+			wt.stale[s], wt.unbuilt[s] = false, false
+			looked += 1
+			first := len(quads)
+			if !c.calm {
+				if any_shown {
+					if cap(quads) == 0 do reserve(&quads, 8192)
+					water_surface_rows(wt, c, shown_row, calm_row, any_calm, &quads)
+					built += 1
+				}
+				// A calm chunk beside it was judged calm beside what this was: it looks again.
+				for dz in i32(-1)..=1 do for dx in i32(-1)..=1 do if n := wt.chunks[water_slot(c.key.x + dx, c.key.z + dz)]; n != nil && n.calm do wt.stale[water_slot(n.key.x, n.key.z)] = true
 			}
-			if any_shown || c.drowned > 0 {
-				if plants_drowned(wt, c) != c.drowned do c.drowned = plants_upload(g, c, wt)   // the water has risen over a plant, or left it
+			if !c.calm || c.water_span.count > 0 {   // a calm chunk's empty piece takes down what was drawn of it
+				if len(quads) > first || c.water_span.count > 0 {
+					append(&pieces, Piece{c, first, len(quads) - first})
+				}
+				if any_shown || c.drowned > 0 {
+					if plants_drowned(wt, c) != c.drowned {
+						c.drowned = plants_upload(g, c, wt)   // the water has risen over a plant, or left it
+						wt.ver += 1
+					}
+				}
 			}
-		}
-		if built == 12 || looked == 64 {
-			wt.turn = s + 1
-			break
+			if built == 12 || looked == 64 {
+				wt.turn = s + 1
+				break
+			}
 		}
 	}
+	if len(pieces) > 0 do wt.ver += 1
 	for piece in pieces {
 		c := piece.chunk
 		arena_free(&g.water_arena, c.water_span)

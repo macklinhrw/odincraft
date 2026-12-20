@@ -1,6 +1,10 @@
 package main
 
+import "base:intrinsics"
 import "core:math"
+import "core:mem"
+import "core:simd"
+import "core:slice"
 
 // Trees: species, stands with ages and storm gaps, which trees stand in a rectangle (trees_in), and
 // the grower that turns one into blocks (grow). See docs/foundations/vegetation.md and
@@ -210,12 +214,12 @@ Gap_Tile_Cached :: struct {
 	rad2:   f64,
 }
 
-GAP_TABLE_CAP :: 256
+GAP_TABLE_MAX :: 4096
 Gap_Table :: struct {
 	i0, j0, w, h: i32,
 	denom:        f32,
 	active:       bool,
-	tiles:        [GAP_TABLE_CAP]Gap_Tile_Cached,
+	tiles:        []Gap_Tile_Cached,
 }
 
 gap_table_make :: proc(x0, z0, x1, z1: f64) -> (gt: Gap_Table) {
@@ -228,7 +232,10 @@ gap_table_make :: proc(x0, z0, x1, z1: f64) -> (gt: Gap_Table) {
 	gt.i0, gt.j0 = gx0 - 1, gz0 - 1
 	gt.w = (gx1 + 1) - gt.i0 + 1
 	gt.h = (gz1 + 1) - gt.j0 + 1
-	if gt.w <= 0 || gt.h <= 0 || int(gt.w)*int(gt.h) > GAP_TABLE_CAP do return
+	total := int(gt.w)*int(gt.h)
+	if gt.w <= 0 || gt.h <= 0 || total > GAP_TABLE_MAX do return
+	gt_raw, _ := mem.alloc_bytes_non_zeroed(total*size_of(Gap_Tile_Cached), align_of(Gap_Tile_Cached), context.temp_allocator)
+	gt.tiles = slice.from_ptr((^Gap_Tile_Cached)(raw_data(gt_raw)), total)
 	max_chance := STANDS.gaps*GAP_TILE*GAP_TILE/gt.denom
 	for j in gt.j0..<gt.j0 + gt.h {
 		row := int(j - gt.j0)*int(gt.w)
@@ -295,13 +302,13 @@ gap_at :: proc(x, z: f64, old, stand_age: f32) -> (inside: bool, fall: [2]f32, a
 
 // The share of a community's ground its crowns cover at a canopy spacing, which is how much of the
 // far canopy is leaf.
-cover :: proc(k: Community_Kind, c: int, spacing: f32) -> f32 {
+cover :: #force_inline proc(k: Community_Kind, c: int, spacing: f32) -> f32 {
 	r := min(wood_at(k, c).radius, CROWNS_MEET*spacing) + 0.5
 	return min(COMMUNITIES[k].density*math.PI*r*r/(spacing*spacing)*(1 + 0.5*STANDS.between), 1)
 }
 
 // The share of the community's trees each species has, picked by a number in 0..1.
-pick_species :: proc(k: Community_Kind, c: int, u: f32) -> Tree_Kind {
+pick_species :: #force_inline proc(k: Community_Kind, c: int, u: f32) -> Tree_Kind {
 	u := u
 	last: Tree_Kind
 	for share, s in wood_at(k, c).trees do if share > 0 {
@@ -310,6 +317,67 @@ pick_species :: proc(k: Community_Kind, c: int, u: f32) -> Tree_Kind {
 		if u < 0 do return s
 	}
 	return last   // rounding at the top of the last non-empty share
+}
+
+// 16-slot direct-mapped cache of 4x4 horizontal cubic polynomials for scattered land_at queries inside trees_in.
+Cubic_Patch :: struct {
+	iu, iw:         i32,
+	c0, c1, c2, c3: F4,
+}
+Cubic_Patch_Cache :: struct {
+	slots: [16]Cubic_Patch,
+}
+
+cubic_patch_init :: #force_inline proc "contextless" (cc: ^Cubic_Patch_Cache) {
+	for &s in cc.slots do s.iu = min(i32)
+}
+
+cubic_patch_sample :: #force_inline proc(cc: ^Cubic_Patch_Cache, v: []f32, n: int, x, z: f64) -> f32 {
+	cubic_slope :: #force_inline proc "contextless" (a, b: f32) -> f32 {
+		if a*b <= 0 do return 0
+		return math.sign(a)*min(abs(a), abs(b), 0.25*abs(a + b))*2
+	}
+	cubic_slope_4 :: #force_inline proc "contextless" (a, b: F4) -> F4 {
+		pos := simd.lanes_gt(a*b, F4(0))
+		m := simd.min(simd.min(abs4(a), abs4(b)), F4(0.25)*abs4(a + b))
+		signed_m := transmute(F4)(transmute(U4)m | (transmute(U4)a & U4(0x80000000)))
+		return simd.select(pos, signed_m*F4(2), F4(0))
+	}
+	d := region.size/f64(n)
+	half := region.size/2
+	u, w := (x + half)/d - 0.5, (z + half)/d - 0.5
+	iu32, fu := fast_floor_i32(u)
+	iw32, fw := fast_floor_i32(w)
+	tu, tw := f32(u - fu), f32(w - fw)
+	idx := (u32(iu32) & 3) | ((u32(iw32) & 3) << 2)
+	s := &cc.slots[idx]
+	if s.iu != iu32 || s.iw != iw32 {
+		iu, iw := int(iu32), int(iw32)
+		col0 := clamp(iu - 1, 0, n - 1)
+		col1 := clamp(iu, 0, n - 1)
+		col2 := clamp(iu + 1, 0, n - 1)
+		col3 := clamp(iu + 2, 0, n - 1)
+		r0 := clamp(iw - 1, 0, n - 1)*n
+		r1 := clamp(iw, 0, n - 1)*n
+		r2 := clamp(iw + 1, 0, n - 1)*n
+		r3 := clamp(iw + 2, 0, n - 1)*n
+		p0 := F4{v[r0 + col0], v[r1 + col0], v[r2 + col0], v[r3 + col0]}
+		p1 := F4{v[r0 + col1], v[r1 + col1], v[r2 + col1], v[r3 + col1]}
+		p2 := F4{v[r0 + col2], v[r1 + col2], v[r2 + col2], v[r3 + col2]}
+		p3 := F4{v[r0 + col3], v[r1 + col3], v[r2 + col3], v[r3 + col3]}
+		s0, s1, s2 := p1 - p0, p2 - p1, p3 - p2
+		m1, m2 := cubic_slope_4(s0, s1), cubic_slope_4(s1, s2)
+		s.iu, s.iw = iu32, iw32
+		s.c0 = p1
+		s.c1 = m1
+		s.c2 = ((F4(3)*s1) - (F4(2)*m1)) - m2
+		s.c3 = (m1 + m2) - (F4(2)*s1)
+	}
+	tu4 := F4(tu)
+	rows := simd.to_array(s.c0 + tu4*(s.c1 + tu4*(s.c2 + tu4*s.c3)))
+	s0, s1, s2 := rows[1] - rows[0], rows[2] - rows[1], rows[3] - rows[2]
+	m1, m2 := cubic_slope(s0, s1), cubic_slope(s1, s2)
+	return rows[1] + tw*(m1 + tw*(3*s1 - 2*m1 - m2 + tw*(m1 + m2 - 2*s1)))
 }
 
 // Every tree whose trunk stands in a rectangle of blocks, and `near`, the small, dead and fallen as
@@ -355,6 +423,24 @@ trees_in :: proc(x0, z0, x1, z1: i32, out: ^[dynamic]Tree, near := false, col: ^
 	}
 
 	has_slide := rx1 > landslide.box[0] && rx0 < landslide.box[2] && rz1 > landslide.box[1] && rz0 < landslide.box[3]
+	has_lake := false
+	has_slid_debris := false
+	if has_slide {
+		n := land.n
+		half := region.size/2
+		six0 := clamp(int(math.floor((rx0 + half)/LAND_CELL - 0.5)) - 1, 0, n - 1)
+		six1 := clamp(int(math.floor((rx1 + half)/LAND_CELL - 0.5)) + 2, 0, n - 1)
+		siz0 := clamp(int(math.floor((rz0 + half)/LAND_CELL - 0.5)) - 1, 0, n - 1)
+		siz1 := clamp(int(math.floor((rz1 + half)/LAND_CELL - 0.5)) + 2, 0, n - 1)
+		for iz in siz0..=siz1 {
+			row := iz*n
+			for ix in six0..=six1 {
+				idx := row + ix
+				if land.lake[idx] > 0 do has_lake = true
+				if land.slid[idx] != 0 do has_slid_debris = true
+			}
+		}
+	}
 
 	no_trails := true
 	if len(trails.segments) > 0 && len(trails.buckets) > 0 {
@@ -377,15 +463,29 @@ trees_in :: proc(x0, z0, x1, z1: i32, out: ^[dynamic]Tree, near := false, col: ^
 		}
 	}
 
-	need_ground := near || col == nil || col.forest == nil || x0 - m < col_x0 || x1 + m >= col_x0 + P || z0 - m < col_z0 || z1 + m >= col_z0 + P
+	ground_ready := false
 	prev_cull: Rock_Cull
 	prev_riv: Chunk_Rivers
-	fold_nc: [2]Noise_Cache
-	cover_nc: [2]Noise_Cache
-	hill_nc: [3]Noise_Cache
+	fold_nc: [2]Noise_Cache = ---
+	cover_nc: [2]Noise_Cache = ---
+	hill_nc: [3]Noise_Cache = ---
+	ledge_nc: Ledge_Cache = ---
+	vary_nc: [2][2]Noise_Cache = ---
+	vary_nc_init := false
+	z_patch: Cubic_Patch_Cache = ---
+	slope_patch: Cubic_Patch_Cache = ---
 	tree_hints: Ground_Hints
 	no_fans := false
-	if need_ground {
+	simple_surf := false
+
+	init_ground := proc(
+		rx0, rz0, rx1, rz1: f64,
+		has_lake, has_slid_debris, no_trails: bool,
+		prev_cull: ^Rock_Cull, prev_riv: ^Chunk_Rivers,
+		fold_nc, cover_nc: ^[2]Noise_Cache, hill_nc: ^[3]Noise_Cache,
+		ledge_nc: ^Ledge_Cache, z_patch, slope_patch: ^Cubic_Patch_Cache,
+		tree_hints: ^Ground_Hints, no_fans, simple_surf: ^bool,
+	) {
 		n := land.n
 		half := region.size/2
 		ix0 := clamp(int(math.floor((rx0 + half)/LAND_CELL - 0.5)), 0, n - 1)
@@ -407,7 +507,7 @@ trees_in :: proc(x0, z0, x1, z1: i32, out: ^[dynamic]Tree, near := false, col: ^
 				if cv != 255 && Community_Kind(cv) in POOL_COMMUNITIES do any_marsh = true
 			}
 		}
-		no_fans = !any_fan
+		no_fans^ = !any_fan
 		has_pillars := false
 		for pl in pillars {
 			reach := f64(pl.r*pl.long*2 + 8)
@@ -416,24 +516,30 @@ trees_in :: proc(x0, z0, x1, z1: i32, out: ^[dynamic]Tree, near := false, col: ^
 				break
 			}
 		}
-		prev_cull = rock_cull_begin(rx0, rz0, rx1, rz1, 1)
-		prev_riv = chunk_rivers_begin(rx0, rz0, rx1, rz1, 1, max_lz + 50)
+		prev_cull^ = rock_cull_begin(rx0, rz0, rx1, rz1, 1)
+		prev_riv^ = chunk_rivers_begin(rx0, rz0, rx1, rz1, 1, max_lz + 75)
 		noise_cache_init(&fold_nc[0]); noise_cache_init(&fold_nc[1])
 		if rocks.cover != nil { noise_cache_init(&cover_nc[0]); noise_cache_init(&cover_nc[1]) }
 		noise_cache_init(&hill_nc[0]); noise_cache_init(&hill_nc[1]); noise_cache_init(&hill_nc[2])
-		tree_hints = {
+		ledge_cache_init(ledge_nc)
+		cubic_patch_init(z_patch)
+		cubic_patch_init(slope_patch)
+		simple_surf^ = !any_surf && !any_fan && !has_lake && !has_slid_debris && no_trails
+		tree_hints^ = {
 			no_surf    = !any_surf,
-			no_slide   = !has_slide,
+			no_slide   = !has_lake && !has_slid_debris,
+			no_lake    = !has_lake,
 			no_pillars = !has_pillars,
-			no_fans    = no_fans,
+			no_fans    = !any_fan,
 			no_marsh   = !any_marsh,
 			no_trails  = no_trails,
-			fold_nc    = &fold_nc,
-			cover_nc   = &cover_nc if rocks.cover != nil else nil,
-			hill_nc    = &hill_nc,
+			fold_nc    = fold_nc,
+			cover_nc   = cover_nc if rocks.cover != nil else nil,
+			hill_nc    = hill_nc,
+			ledge_nc   = ledge_nc,
 		}
 	}
-	defer if need_ground {
+	defer if ground_ready {
 		chunk_rivers_end(prev_riv)
 		rock_cull_end(prev_cull)
 	}
@@ -447,34 +553,41 @@ trees_in :: proc(x0, z0, x1, z1: i32, out: ^[dynamic]Tree, near := false, col: ^
 	gx_lo, gx_hi := floor_div(x0 - m, TREE_GRID), floor_div(x1 + m, TREE_GRID)
 	gz_lo, gz_hi := floor_div(z0 - m, TREE_GRID), floor_div(z1 + m, TREE_GRID)
 
-	// Precompute candidate grid positions and vigours once so the 5x5 shade and 9x9 push loops
-	// avoid hashing and dividing the same neighbours 30-100 times each.
+	// Precompute candidate grid vigours (4 bytes/cell -> 16/cache line for SIMD scans) and
+	// metadata ({x, z, r}, only touched on active cells or vigorous hits) in 2 non-zeroed arrays.
+	// PAD = 3 covers all neighbours within two_reach <= 8.40 < 10 (dj/di == ±4 has min dist 10).
+	Tree_Grid_Meta :: struct { x, z: i32, r: u32 }
 	MAX_K :: 2
-	PAD   :: 2*MAX_K
-	Cand :: struct { r, v: u32, x, z: i32 }
+	PAD   :: 3
 	gw, gh := int(gx_hi - gx_lo + 1 + 2*PAD), int(gz_hi - gz_lo + 1 + 2*PAD)
 	use_grid := gw*gh <= 65536
-	grid: []Cand
+	grid_v: []u32
+	grid_m: []Tree_Grid_Meta
 	if use_grid {
-		grid = make([]Cand, gw*gh, context.temp_allocator)
+		tot := gw*gh
+		gv_raw, _ := mem.alloc_bytes_non_zeroed(tot*size_of(u32), align_of(u32), context.temp_allocator)
+		gm_raw, _ := mem.alloc_bytes_non_zeroed(tot*size_of(Tree_Grid_Meta), align_of(Tree_Grid_Meta), context.temp_allocator)
+		grid_v = slice.from_ptr((^u32)(raw_data(gv_raw)), tot)
+		grid_m = slice.from_ptr((^Tree_Grid_Meta)(raw_data(gm_raw)), tot)
+		s140, s141 := seed + 140, seed + 141
 		for j in 0..<gh {
 			gz := gz_lo - PAD + i32(j)
+			gz3 := gz*TREE_GRID
 			row := j*gw
 			for i in 0..<gw {
 				gx := gx_lo - PAD + i32(i)
-				r := hash(gx, gz, seed + 140)
-				grid[row + i] = {
-					r = r,
-					v = hash(gx, gz, seed + 141) >> 8,
-					x = gx*TREE_GRID + i32(r % TREE_GRID),
-					z = gz*TREE_GRID + i32((r >> 4) % TREE_GRID),
-				}
+				r := hash(gx, gz, s140)
+				idx := row + i
+				grid_v[idx] = hash(gx, gz, s141) >> 8
+				grid_m[idx] = {gx*TREE_GRID + i32(r % TREE_GRID), gz3 + i32((r >> 4) % TREE_GRID), r}
 			}
 		}
 	}
 
-	last_age := f32(-1)
-	last_spacing, last_tall, last_old: f32
+	// 4-slot ring cache for stand(age) so dithered stand-boundary hops avoid repeated math.exp.
+	stand_age := [4]f32{-1, -1, -1, -1}
+	stand_sp, stand_tl, stand_ol: [4]f32
+	stand_next := 0
 
 	for gz in gz_lo..=gz_hi {
 		row_base := int(gz - gz_lo + PAD)*gw
@@ -482,8 +595,10 @@ trees_in :: proc(x0, z0, x1, z1: i32, out: ^[dynamic]Tree, near := false, col: ^
 			r, v_bits: u32
 			x, z: i32
 			if use_grid {
-				cd := grid[row_base + int(gx - gx_lo + PAD)]
-				r, v_bits, x, z = cd.r, cd.v, cd.x, cd.z
+				cidx := row_base + int(gx - gx_lo + PAD)
+				v_bits = grid_v[cidx]
+				gm := grid_m[cidx]
+				x, z, r = gm.x, gm.z, gm.r
 			} else {
 				r = hash(gx, gz, seed + 140)
 				v_bits = hash(gx, gz, seed + 141) >> 8
@@ -502,15 +617,24 @@ trees_in :: proc(x0, z0, x1, z1: i32, out: ^[dynamic]Tree, near := false, col: ^
 			if du >= (c.density if !near else max(c.density, c.bushes)) do continue
 
 			age := land.age[cell]
-			if age != last_age {
-				last_age = age
-				last_spacing, last_tall, last_old = stand(age)
+			spacing, tall, old: f32
+			if age == stand_age[0] {
+				spacing, tall, old = stand_sp[0], stand_tl[0], stand_ol[0]
+			} else if age == stand_age[1] {
+				spacing, tall, old = stand_sp[1], stand_tl[1], stand_ol[1]
+			} else if age == stand_age[2] {
+				spacing, tall, old = stand_sp[2], stand_tl[2], stand_ol[2]
+			} else if age == stand_age[3] {
+				spacing, tall, old = stand_sp[3], stand_tl[3], stand_ol[3]
+			} else {
+				spacing, tall, old = stand(age)
+				stand_age[stand_next] = age
+				stand_sp[stand_next], stand_tl[stand_next], stand_ol[stand_next] = spacing, tall, old
+				stand_next = (stand_next + 1) & 3
 			}
-			spacing, tall, old := last_spacing, last_tall, last_old
 			reach := 0.56*spacing
 			reach2 := reach*reach
-			k := i32(math.ceil(reach/TREE_GRID))
-			k_shade := min(int(k), max(1, int(math.ceil((reach + f32(TREE_GRID - 1) + 1e-5)/TREE_GRID)) - 1))
+			k := i32(1) if reach <= 3.0 else (i32(2) if reach <= 6.0 else fast_ceil_f32(reach/TREE_GRID))
 			u_mod := f32(u%1000)/1000
 
 			gap := false
@@ -526,26 +650,41 @@ trees_in :: proc(x0, z0, x1, z1: i32, out: ^[dynamic]Tree, near := false, col: ^
 				shaded := false
 				if use_grid && k <= MAX_K {
 					ci, cj := int(gx - gx_lo + PAD), int(gz - gz_lo + PAD)
-					// Check inner 3x3 first for fast early rejection.
+					// Check inner 3x3 first for fast early rejection (~80% of shaded trees hit here).
 					inner: for dj in -1..=1 {
 						nb_row := (cj + dj)*gw + ci
 						for di in -1..=1 {
-							nb := grid[nb_row + di]
-							if nb.v > v_bits {
-								dx, dz := f32(nb.x - x), f32(nb.z - z)
+							idx := nb_row + di
+							if grid_v[idx] > v_bits {
+								gm := grid_m[idx]
+								dx, dz := f32(gm.x - x), f32(gm.z - z)
 								if dx*dx + dz*dz < reach2 { shaded = true; break inner }
 							}
 						}
 					}
-					if !shaded && k_shade == 2 {
-						outer2: for dj in -2..=2 {
-							nb_row := (cj + dj)*gw + ci
-							for di in -2..=2 {
-								if dj >= -1 && dj <= 1 && di >= -1 && di <= 1 do continue
-								nb := grid[nb_row + di]
-								if nb.v > v_bits {
-									dx, dz := f32(nb.x - x), f32(nb.z - z)
-									if dx*dx + dz*dz < reach2 { shaded = true; break outer2 }
+					// For k == 2, corners (±2, ±2) have min dist^2 = 4^2 + 4^2 = 32 > reach2 (max 17.64), so check only the 12 edge cells.
+					if !shaded && k == 2 {
+						outer_edge: {
+							for dj in ([2]int{-2, 2}) {
+								nb_row := (cj + dj)*gw + ci
+								for di in -1..=1 {
+									idx := nb_row + di
+									if grid_v[idx] > v_bits {
+										gm := grid_m[idx]
+										dx, dz := f32(gm.x - x), f32(gm.z - z)
+										if dx*dx + dz*dz < reach2 { shaded = true; break outer_edge }
+									}
+								}
+							}
+							for dj in -1..=1 {
+								nb_row := (cj + dj)*gw + ci
+								for di in ([2]int{-2, 2}) {
+									idx := nb_row + di
+									if grid_v[idx] > v_bits {
+										gm := grid_m[idx]
+										dx, dz := f32(gm.x - x), f32(gm.z - z)
+										if dx*dx + dz*dz < reach2 { shaded = true; break outer_edge }
+									}
 								}
 							}
 						}
@@ -571,12 +710,15 @@ trees_in :: proc(x0, z0, x1, z1: i32, out: ^[dynamic]Tree, near := false, col: ^
 				stop_on_any := gap || !inside || (!near && u_mod >= STANDS.between)
 				if use_grid && k <= MAX_K {
 					ci, cj := int(gx - gx_lo + PAD), int(gz - gz_lo + PAD)
-					shade_loop: for dj in -k_shade..=k_shade {
+					ki := int(k)
+					shade_loop: for dj in -ki..=ki {
 						nb_row := (cj + dj)*gw + ci
-						for di in -k_shade..=k_shade {
-							nb := grid[nb_row + di]
-							if nb.v > v_bits {
-								dx, dz := f32(nb.x - x), f32(nb.z - z)
+						lim_i := ki - 1 if (dj == -2 || dj == 2) else ki   // corners (±2, ±2) have min d2 = 32 > 17.64
+						for di in -lim_i..=lim_i {
+							idx := nb_row + di
+							if grid_v[idx] > v_bits {
+								gm := grid_m[idx]
+								dx, dz := f32(gm.x - x), f32(gm.z - z)
 								d2 := dx*dx + dz*dz
 								if d2 < reach2 {
 									s := 1 - math.sqrt(d2)/reach
@@ -629,14 +771,45 @@ trees_in :: proc(x0, z0, x1, z1: i32, out: ^[dynamic]Tree, near := false, col: ^
 				ff := col.forest[(z - col_z0)*P + (x - col_x0)]
 				soil, gh_val = ff.community != 0, ff.height
 			} else {
-				p := Point{x = fx, z = fz, cell = 1}
-				p.g = ground_core(fx, fz, 1, tree_hints, &p)
-				soil, gh_val = surface_row_fast(&p, no_fans, no_trails, !has_slide) == len(SURFACES) - 1, p.g.h
+				if !ground_ready {
+					init_ground(rx0, rz0, rx1, rz1, has_lake, has_slid_debris, no_trails, &prev_cull, &prev_riv, &fold_nc, &cover_nc, &hill_nc, &ledge_nc, &z_patch, &slope_patch, &tree_hints, &no_fans, &simple_surf)
+					ground_ready = true
+				}
+				hints := tree_hints
+				hints.has_samples = true
+				hints.base_z = cubic_patch_sample(&z_patch, land.z[0], land.n, fx, fz)
+				hints.raw_slope = cubic_patch_sample(&slope_patch, land.slope, land.n, fx, fz)
+				if simple_surf {
+					g := ground_core(fx, fz, 1, hints)
+					gh_val = g.h
+					if g.laid <= 0.3 {
+						if g.cover == .Gravel || g.fallen > 0 || g.steep > 1.555 || g.h <= 0.5 {
+							soil = false
+						} else if g.steep > 1.045 {
+							if !vary_nc_init {
+								noise_cache_init(&vary_nc[0][0]); noise_cache_init(&vary_nc[0][1])
+								noise_cache_init(&vary_nc[1][0]); noise_cache_init(&vary_nc[1][1])
+								vary_nc_init = true
+							}
+							v := fbm2_cached(&vary_nc[0], fx, fz, 120, 1, seed + 100) + 0.7*fbm2_cached(&vary_nc[1], fx, fz, 22, 1, seed + 101)
+							soil = g.steep - (SOIL_HOLDS + 0.15*v) <= 0
+						} else {
+							soil = true
+						}
+					} else {
+						p := Point{x = fx, z = fz, cell = 1, g = g, slope_val = hints.raw_slope, land_z_val = hints.base_z, surf_val = 0, cached = {.Slope, .Land_Z, .Surf}}
+						soil = surface_row_fast(&p, no_fans, no_trails, !has_lake, !has_slid_debris) == len(SURFACES) - 1
+					}
+				} else {
+					p := Point{x = fx, z = fz, cell = 1}
+					p.g = ground_core(fx, fz, 1, hints, &p)
+					soil, gh_val = surface_row_fast(&p, no_fans, no_trails, !has_lake, !has_slid_debris) == len(SURFACES) - 1, p.g.h
+				}
 			}
 
-			t := Tree{x = x, z = z, base = i32(math.round(gh_val)), form = form, opened = ago}
+			t := Tree{x = x, z = z, base = fast_round_f32(gh_val), form = form, opened = ago}
 			// A young lake still has the trunks of the trees it drowned standing in it.
-			if has_slide do if lake := lake_near(fx, fz); lake != nil && gh_val < lake.level && form <= .Between && region.features[landslide.feature].age < DROWNED {
+			if has_lake do if lake := lake_near(fx, fz); lake != nil && gh_val < lake.level && form <= .Between && region.features[landslide.feature].age < DROWNED {
 				if (u >> 24)&1 == 0 do continue   // half have fallen
 				if !near && .Dead > max_form do continue
 				t.height, t.kind, t.form = 5 + i32((u >> 16)%6), pick_species(com, cell, hash01(gx, gz, seed + 143)), .Dead
@@ -661,6 +834,10 @@ trees_in :: proc(x0, z0, x1, z1: i32, out: ^[dynamic]Tree, near := false, col: ^
 				// also limited by the original tree and its support.
 				t.decay = min(ago/STANDS.refill*(0.8 + 0.5*land.wet[cell]), 1)
 				if t.decay >= 1 do continue
+				if !ground_ready {
+					init_ground(rx0, rz0, rx1, rz1, has_lake, has_slid_debris, no_trails, &prev_cull, &prev_riv, &fold_nc, &cover_nc, &hill_nc, &ledge_nc, &z_patch, &slope_patch, &tree_hints, &no_fans, &simple_surf)
+					ground_ready = true
+				}
 				fallen_span(&t, gap_fall(gi, gj), min(i32(full) - 1, 4 + i32((w >> 16)%4)), tree_hints, has_hollows)
 				if t.height == 0 do t.form, t.height = .Stump, 1
 			}
@@ -677,18 +854,91 @@ trees_in :: proc(x0, z0, x1, z1: i32, out: ^[dynamic]Tree, near := false, col: ^
 					push: [2]f32
 					two_reach := 2*reach
 					two_reach2 := two_reach*two_reach
-					if use_grid && k <= MAX_K {
+					if use_grid && k <= MAX_K && two_reach < 10 {
 						ci, cj := int(gx - gx_lo + PAD), int(gz - gz_lo + PAD)
-						r2k := min(int(2*k), max(1, int(math.ceil((two_reach + f32(TREE_GRID - 1) + 1e-5)/TREE_GRID)) - 1))
-						for dj in -r2k..=r2k {
-							nb_row := (cj + dj)*gw + ci
-							for di in -r2k..=r2k {
-								nb := grid[nb_row + di]
-								if nb.v > v_bits {
-									d := [2]f32{f32(nb.x - x), f32(nb.z - z)}
+						v4_thresh := U4(v_bits)
+						if two_reach <= 7 {
+							// |dj| == 3 has min dz = 7 >= two_reach, so only 5x5 (-2..=2) can overlap.
+							for dj in -2..=2 {
+								nb_row := (cj + dj)*gw + ci
+								v4 := intrinsics.unaligned_load((^U4)(&grid_v[nb_row - 2]))
+								if simd.reduce_or(simd.lanes_gt(v4, v4_thresh)) != 0 {
+									for di in -2..=1 {
+										idx := nb_row + di
+										if grid_v[idx] > v_bits {
+											gm := grid_m[idx]
+											d := [2]f32{f32(gm.x - x), f32(gm.z - z)}
+											if d2 := d.x*d.x + d.y*d.y; d2 < two_reach2 {
+												l := math.sqrt(d2)
+												push -= d/l*(1 - l/two_reach)
+											}
+										}
+									}
+								}
+								if idx := nb_row + 2; grid_v[idx] > v_bits {
+									gm := grid_m[idx]
+									d := [2]f32{f32(gm.x - x), f32(gm.z - z)}
 									if d2 := d.x*d.x + d.y*d.y; d2 < two_reach2 {
 										l := math.sqrt(d2)
 										push -= d/l*(1 - l/two_reach)
+									}
+								}
+							}
+						} else {
+							// two_reach in (7, 10): |dj| == 4 has min dz = 10 > two_reach, and corners (±3, ±3) have min d2 = 98 > two_reach2 (max 70.56).
+							for dj in -3..=3 {
+								nb_row := (cj + dj)*gw + ci
+								if dj == -3 || dj == 3 {
+									v4 := intrinsics.unaligned_load((^U4)(&grid_v[nb_row - 2]))
+									if simd.reduce_or(simd.lanes_gt(v4, v4_thresh)) != 0 {
+										for di in -2..=1 {
+											idx := nb_row + di
+											if grid_v[idx] > v_bits {
+												gm := grid_m[idx]
+												d := [2]f32{f32(gm.x - x), f32(gm.z - z)}
+												if d2 := d.x*d.x + d.y*d.y; d2 < two_reach2 {
+													l := math.sqrt(d2)
+													push -= d/l*(1 - l/two_reach)
+												}
+											}
+										}
+									}
+									if idx := nb_row + 2; grid_v[idx] > v_bits {
+										gm := grid_m[idx]
+										d := [2]f32{f32(gm.x - x), f32(gm.z - z)}
+										if d2 := d.x*d.x + d.y*d.y; d2 < two_reach2 {
+											l := math.sqrt(d2)
+											push -= d/l*(1 - l/two_reach)
+										}
+									}
+								} else {
+									v_lo := intrinsics.unaligned_load((^U4)(&grid_v[nb_row - 3]))
+									if simd.reduce_or(simd.lanes_gt(v_lo, v4_thresh)) != 0 {
+										for di in -3..=0 {
+											idx := nb_row + di
+											if grid_v[idx] > v_bits {
+												gm := grid_m[idx]
+												d := [2]f32{f32(gm.x - x), f32(gm.z - z)}
+												if d2 := d.x*d.x + d.y*d.y; d2 < two_reach2 {
+													l := math.sqrt(d2)
+													push -= d/l*(1 - l/two_reach)
+												}
+											}
+										}
+									}
+									v_hi := intrinsics.unaligned_load((^U4)(&grid_v[nb_row]))
+									if simd.reduce_or(simd.lanes_gt(v_hi, v4_thresh) & U4{0, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF}) != 0 {
+										for di in 1..=3 {
+											idx := nb_row + di
+											if grid_v[idx] > v_bits {
+												gm := grid_m[idx]
+												d := [2]f32{f32(gm.x - x), f32(gm.z - z)}
+												if d2 := d.x*d.x + d.y*d.y; d2 < two_reach2 {
+													l := math.sqrt(d2)
+													push -= d/l*(1 - l/two_reach)
+												}
+											}
+										}
 									}
 								}
 							}
@@ -723,7 +973,7 @@ trees_in :: proc(x0, z0, x1, z1: i32, out: ^[dynamic]Tree, near := false, col: ^
 // between. Try the two axes nearest the storm direction where the
 // wind was oblique. A ledge can catch the log one block lower.
 fallen_span :: proc(t: ^Tree, wind: [2]f32, length: i32, hints: Ground_Hints = {}, has_hollows := true) {
-	limit := i32(math.round(f32(length)*(1 - 0.65*t.decay*t.decay)))
+	limit := fast_round_f32(f32(length)*(1 - 0.65*t.decay*t.decay))
 	first := 0 if abs(wind.x) > abs(wind.y) else 1
 	for axis in ([2]int{first, 1 - first}) {
 		if abs(wind[axis]) < 0.4 do continue
@@ -734,7 +984,7 @@ fallen_span :: proc(t: ^Tree, wind: [2]f32, length: i32, hints: Ground_Hints = {
 			at := [2]i32{t.x, t.z} + dir*d
 			x, z := f64(at.x) + 0.5, f64(at.y) + 0.5
 			g := ground_core(x, z, 1, hints)
-			h := i32(math.round(g.h))
+			h := fast_round_f32(g.h)
 			if n == 0 && h == t.base - 1 do y = h
 			if h != y || g.water > f32(h) || (!hints.no_trails && trail_near(x, z) < 1) || (has_hollows && opened_hollow(at.x, at.y)) do break
 			n += 1
@@ -777,7 +1027,7 @@ crown_at :: #force_inline proc(t: Tree) -> [2]f32 {
 // tree. Downwind the limbs are longer, and the wind cuts the windward side lower. Everything
 // is drawn from the tree's own hash and its place, so every chunk grows the same tree.
 // Blocks go into a volume whose block (0, 0, 0) is the world block `o`, over the ground in `c`.
-grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns) {
+grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns, leaf_roof: ^[P*P]u8 = nil, leaf_dirty: ^bool = nil) {
 	H, r := f32(t.height), f32(t.radius) + 0.5
 	foot := [3]f32{f32(t.x) + 0.5, f32(t.base), f32(t.z) + 0.5}
 	mid := crown_at(t)
@@ -788,14 +1038,21 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns) {
 		return
 	}
 	layers := i32(len(blocks)/(P*P))
-	put :: #force_inline proc(blocks: []Mat, layers: i32, p: [3]i32, m: Mat, replace: bool) {
+	put :: #force_inline proc(blocks: []Mat, layers: i32, p: [3]i32, m: Mat, replace: bool, oy: i32, c: ^Columns, leaf_roof: ^[P*P]u8, leaf_dirty: ^bool) {
 		if p.x < 0 || p.x >= P || p.z < 0 || p.z >= P || p.y < 0 || p.y >= layers do return   // below y is this chunk's solid ground: a tree at a cliff's foot
-		k := int(p.x) + int(p.z)*P + int(p.y)*P*P
-		if blocks[k] == .Air || replace && is(blocks[k], LEAVES) do blocks[k] = m
+		col_k := int(p.x) + int(p.z)*P
+		k := col_k + int(p.y)*P*P
+		if blocks[k] == .Air {
+			blocks[k] = m
+			if leaf_roof != nil && is(m, LEAVES) && p.y + oy >= c.top[col_k] + 3 do leaf_roof[col_k] = 1
+		} else if replace && is(blocks[k], LEAVES) {
+			blocks[k] = m
+			if leaf_dirty != nil && !is(m, LEAVES) do leaf_dirty^ = true
+		}
 	}
 	// Walk the crossed voxel faces in order. Even on a diagonal, successive
 	// lengths of bark touch by a face. Ties always step x, then y, then z.
-	line :: proc(blocks: []Mat, layers: i32, o: [3]i32, a, b: [3]f32, m: Mat, thick: bool, replace: bool) {
+	line :: proc(blocks: []Mat, layers: i32, o: [3]i32, a, b: [3]f32, m: Mat, thick: bool, replace: bool, c: ^Columns, leaf_roof: ^[P*P]u8, leaf_dirty: ^bool) {
 		at, end, step: [3]i32
 		next, delta: [3]f32
 		for axis in 0..<3 {
@@ -809,7 +1066,7 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns) {
 			delta[axis] = 1/abs(d)
 		}
 		for {
-			for k in 0..<(4 if thick else 1) do put(blocks, layers, at - o + {i32(k%2), 0, i32(k/2)}, m, replace)
+			for k in 0..<(4 if thick else 1) do put(blocks, layers, at - o + {i32(k%2), 0, i32(k/2)}, m, replace, o.y, c, leaf_roof, leaf_dirty)
 			if at == end do break
 			axis := 0 if next.x <= next.y else 1
 			if next.z < next[axis] do axis = 2
@@ -854,7 +1111,7 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns) {
 			i := clamp(int(f*3), 0, 2)
 			return knee[i] + (knee[i + 1] - knee[i])*(f*3 - f32(i))
 		}
-		if sp.crown != .Bush do for i in 0..<3 do line(blocks, layers, o, knee[i], knee[i + 1], sp.bark, big && s == 0, true)
+		if sp.crown != .Bush do for i in 0..<3 do line(blocks, layers, o, knee[i], knee[i + 1], sp.bark, big && s == 0, true, c, leaf_roof, leaf_dirty)
 		if sp.crown == .Fronds && t.form != .Dead {
 			// A single crown of arching fronds. Each rises from the stem
 			// and bends down outside the unfurling leaves at the centre.
@@ -864,8 +1121,8 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns) {
 				ray := [3]f32{math.cos(az), 0, math.sin(az)}*(r - 0.55)*(0.7 + 0.3*draw(&h))
 				arch := middle + 0.45*ray + {0, H - 0.5, 0}
 				tip := middle + ray + {0, max(clear + 0.25, H - 1 - 1.4*draw(&h)), 0}
-				line(blocks, layers, o, end, arch, sp.leaf, false, false)
-				line(blocks, layers, o, arch, tip, sp.leaf, false, false)
+				line(blocks, layers, o, end, arch, sp.leaf, false, false, c, leaf_roof, leaf_dirty)
+				line(blocks, layers, o, arch, tip, sp.leaf, false, false, c, leaf_roof, leaf_dirty)
 			}
 			continue
 		}
@@ -881,7 +1138,7 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns) {
 				l := math.hypot(side.x, side.z)
 				side = side/l if l > 0.1 else spread
 				tip := middle + {0, H - 2.5, 0} + 1.1*side
-				line(blocks, layers, o, end, tip, sp.bark, false, false)
+				line(blocks, layers, o, end, tip, sp.bark, false, false, c, leaf_roof, leaf_dirty)
 				lobes[0], lobes[1] = {middle + {0, H - 1.5, 0}, 1.9, 1.6}, {tip, 1.4, 1.4}
 			} else {
 				lobes[0], lobes[1] = {middle + {0, H - 1.8, 0}, 1.2, 2}, {end, 1.4, 1.4}
@@ -925,7 +1182,7 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns) {
 				under, over := envelope(t, d)
 				tip.y = foot.y + max(math.lerp(min(under + b, over - b), over - b, draw(&h)), clear + 0.7*b)   // and rounded underneath, over the clear bole
 			}
-			line(blocks, layers, o, from, tip - {0, 0.5*b, 0}, sp.bark, false, false)
+			line(blocks, layers, o, from, tip - {0, 0.5*b, 0}, sp.bark, false, false, c, leaf_roof, leaf_dirty)
 			if e < len(ends) do ends[e] = tip - {0, 0.5*b, 0}
 			e = min(e + 1, len(ends))
 			if n < len(lobes) do lobes[n] = {tip, a, b}
@@ -952,7 +1209,7 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns) {
 		for d in ([5][3]i32{{0, 1, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}}) {
 			q := at + d
 			if q.x < 0 || q.x >= P || q.z < 0 || q.z >= P || f32(q.y + o.y - c.top[q.z*P + q.x]) < clear do continue
-			put(blocks, layers, q, sp.leaf, false)
+			put(blocks, layers, q, sp.leaf, false, o.y, c, leaf_roof, leaf_dirty)
 		}
 	}
 	if t.form == .Dead do return
@@ -964,12 +1221,12 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns) {
 	E_MAX2 :: f32(1.02*1.02)
 	E_MIN2 :: f32(0.94*0.94)
 	for lb in lobes[:min(n, len(lobes))] {
-		x0 := max(i32(math.floor(lb.at.x - lb.a)), o.x)
-		x1 := min(i32(math.ceil(lb.at.x + lb.a)), o.x + P)
-		y0 := max(i32(math.floor(max(lb.at.y - lb.b, foot.y + clear))), o.y)
-		y1 := min(i32(math.ceil(min(lb.at.y + lb.b, top_h))), o.y + layers)
-		z0 := max(i32(math.floor(lb.at.z - lb.a)), o.z)
-		z1 := min(i32(math.ceil(lb.at.z + lb.a)), o.z + P)
+		x0 := max(fast_floor_f32(lb.at.x - lb.a), o.x)
+		x1 := min(fast_ceil_f32(lb.at.x + lb.a), o.x + P)
+		y0 := max(fast_floor_f32(max(lb.at.y - lb.b, foot.y + clear)), o.y)
+		y1 := min(fast_ceil_f32(min(lb.at.y + lb.b, top_h)), o.y + layers)
+		z0 := max(fast_floor_f32(lb.at.z - lb.a), o.z)
+		z1 := min(fast_ceil_f32(lb.at.z + lb.a), o.z + P)
 		if x0 >= x1 || y0 >= y1 || z0 >= z1 do continue
 		for y in y0..<y1 {
 			py := f32(y) + 0.5
@@ -989,10 +1246,15 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns) {
 				lz := int(z - o.z)
 				row_k := lz*P
 				row_off := y_off + row_k
-				for x in x0..<x1 {
+				rx := math.sqrt(r2 - mz2) + 1e-3
+				ax := math.sqrt(E_MAX2 - dyz2)*lb.a + 1e-3
+				xl := max(x0, fast_floor_f32(mid.x - rx - 0.5), fast_floor_f32(lb.at.x - ax - 0.5))
+				xh := min(x1, fast_floor_f32(mid.x + rx - 0.5) + 1, fast_floor_f32(lb.at.x + ax - 0.5) + 1)
+				for x in xl..<xh {
 					lx := int(x - o.x)
 					if blocks[row_off + lx] != .Air do continue
-					if f32(y - c.top[row_k + lx]) < clear do continue   // over a walker's head on the ground beneath as well
+					col_top := c.top[row_k + lx]
+					if f32(y - col_top) < clear do continue   // over a walker's head on the ground beneath as well
 					px := f32(x) + 0.5
 					mx := px - mid.x
 					if mx*mx + mz2 > r2 do continue   // inside the envelope, and so within reach of every chunk that grows the tree
@@ -1008,6 +1270,7 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns) {
 						if py > top_h - sp.wind*H*max(-u/r, 0) do continue
 					}
 					blocks[row_off + lx] = sp.leaf
+					if leaf_roof != nil && y >= col_top + 3 do leaf_roof[row_k + lx] = 1
 				}
 			}
 		}

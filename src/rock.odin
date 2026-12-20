@@ -2,6 +2,7 @@ package main
 
 import "core:fmt"
 import "core:math"
+import "core:simd"
 
 // The rock under the island: one function of a point, fixed in the finished world. The
 // land forming reads it shifted by the uplift still to come, so the beds the erosion cut
@@ -316,6 +317,7 @@ Body :: struct {
 	size:  f32,      // a fault's throw at its middle; a dike's width
 	high:  f32,      // a pluton's top over the sea
 	key:   u32,
+	min_x, max_x, min_z, max_z: f64,   // conservative world-space AABB (infinite for faults)
 }
 
 // A land cell's cover and body (Grid.bodies, land.odin).
@@ -363,9 +365,13 @@ Rocks :: struct {
 	over:   f32,                // the height of the surface it lies on, over the base,
 	slant:  [2]f64,             // its rise per metre east and south,
 	swell:  f32,                // and how far its old hills and hollows stand from that, metres
-	cover_at:   f32,            // where the cover's beds begin in the table, metres from its start
-	cover_from: int,            // the first of them in `beds`
-	bodies: [dynamic]Body,
+	cover_at:        f32,       // where the cover's beds begin in the table, metres from its start
+	cover_from:      int,       // the first of them in `beds`
+	bodies:          [dynamic]Body,
+	run_end:         [STACK_LEN]u16,   // next table[0] index where material changes (or cover_at/STACK_LEN)
+	min_ledge_steep: f32,              // below this steepness ledges() is guaranteed a no-op
+	sim_bodies:      [64]int,          // body indices that survive at cell >= LAND_CELL
+	sim_count:       int,
 }
 
 DRAPE :: 32
@@ -516,6 +522,53 @@ rock_init :: proc(full: bool) {
 		}
 	}
 	if full do bodies_draw(story)
+
+	// Precompute level-0 contiguous material run ends for fast gen_volume strata filling.
+	cover_split := int(rocks.cover_at)
+	rocks.run_end[STACK_LEN - 1] = STACK_LEN
+	for i := STACK_LEN - 2; i >= 0; i -= 1 {
+		same := rocks.table[0][i] == rocks.table[0][i + 1] && (i + 1 != cover_split)
+		rocks.run_end[i] = rocks.run_end[i + 1] if same else u16(i + 1)
+	}
+
+	// Precompute the exact minimum hillside steepness at which ledges() can do any work.
+	min_str := f32(1e9)
+	for b in rocks.beds {
+		if s := MATERIALS[b.kind].strength; s > 0 && s < min_str do min_str = s
+		if bk := FORMS[b.kind].baked; bk != .Air do if s := MATERIALS[bk].strength; s > 0 && s < min_str do min_str = s
+	}
+	for b in rocks.bodies {
+		if b.kind != .Air do if s := MATERIALS[b.kind].strength; s > 0 && s < min_str do min_str = s
+	}
+	min_steep := f32(0.9 * SOIL_HOLDS)
+	check_ledge_mat :: #force_inline proc(m: Mat, min_str: f32, min_steep: ^f32) {
+		if m == .Air do return
+		s := MATERIALS[m].strength
+		if s <= 0 do return
+		lim := rocks.law[m].limit
+		if math.is_nan(lim) || lim <= 0 do return
+		if s - min_str > 0.05 do min_steep^ = min(min_steep^, 0.5*lim)
+		if s > 0.4 do min_steep^ = min(min_steep^, 0.85*lim)
+	}
+	for b in rocks.beds {
+		check_ledge_mat(b.kind, min_str, &min_steep)
+		check_ledge_mat(FORMS[b.kind].baked, min_str, &min_steep)
+	}
+	for b in rocks.bodies do check_ledge_mat(b.kind, min_str, &min_steep)
+	rocks.min_ledge_steep = max(min_steep - 1e-5, 0)
+
+	// Precompute indices of bodies that survive at cell >= LAND_CELL for fast erosion/land rock_base.
+	rocks.sim_count = 0
+	if len(rocks.bodies) <= len(rocks.sim_bodies) {
+		for b, idx in rocks.bodies {
+			if b.what == .Fault || b.what == .Pluton || (b.what == .Plug && b.long >= LAND_CELL/2) || (b.what == .Dike && f64(b.size) >= LAND_CELL/2) {
+				rocks.sim_bodies[rocks.sim_count] = idx
+				rocks.sim_count += 1
+			}
+		}
+	} else {
+		rocks.sim_count = -1
+	}
 	fmt.println()
 }
 
@@ -544,6 +597,21 @@ bodies_draw :: proc(story: ^Story) {
 				b.along = {math.cos(t), math.sin(t)}
 			}
 			if sb.what == .Plug do b.long = f64(b.size)/2
+			switch sb.what {
+			case .Fault:
+				b.min_x, b.max_x, b.min_z, b.max_z = -1e30, 1e30, -1e30, 1e30
+			case .Dike:
+				half, hw := b.long/2, f64(b.size)/2 + 1
+				ex := half*abs(b.along.x) + hw*abs(b.along.y)
+				ez := half*abs(b.along.y) + hw*abs(b.along.x)
+				b.min_x, b.max_x, b.min_z, b.max_z = b.at.x - ex, b.at.x + ex, b.at.y - ez, b.at.y + ez
+			case .Plug:
+				lim := 1.4*b.long + 1
+				b.min_x, b.max_x, b.min_z, b.max_z = b.at.x - lim, b.at.x + lim, b.at.y - lim, b.at.y + lim
+			case .Pluton:
+				lim := 1.8*b.long + 1
+				b.min_x, b.max_x, b.min_z, b.max_z = b.at.x - lim, b.at.x + lim, b.at.y - lim, b.at.y + lim
+			}
 			append(&rocks.bodies, b)
 			lo, hi = min(lo, b.size if sb.what != .Pluton else f32(b.long)), max(hi, b.size if sb.what != .Pluton else f32(b.long))
 		}
@@ -646,6 +714,7 @@ rock_cull_end :: #force_inline proc(prev: Rock_Cull) {
 }
 
 rock_apply_body :: #force_inline proc(b: Body, x, z, cell: f64, u: ^Under) {
+	if x < b.min_x || x > b.max_x || z < b.min_z || z > b.max_z do return
 	switch b.what {
 	case .Fault:
 		across, _, share := fault_at(b, x, z, cell)
@@ -683,6 +752,36 @@ rock_apply_body :: #force_inline proc(b: Body, x, z, cell: f64, u: ^Under) {
 	}
 }
 
+// Thread-local noise cache for standalone rock_base calls (e.g. erosion refine / land grid_make).
+// Pure memoization of lattice corner hashes + constant-z/cell row invariants keyed to (island, seed); thread-safe per ADR 0005.
+Rock_TL_Cache :: struct {
+	island:         ^Formed,
+	seed:           u32,
+	has_z:          bool,
+	last_z:         f64,
+	has_cell:       bool,
+	last_cell:      f64,
+	fold_w0, fold_w1:   f32,
+	cover_w0, cover_w1: f32,
+	fold_iy0:       i32,
+	fold_uy0:       f32,
+	cover_iy0:      i32,
+	cover_uy0:      f32,
+	z06, z08:       f64,
+	dip_z:          f64,
+	slant_z:        f64,
+	drape_n:        int,
+	drape_dmax:     f64,
+	drape_tv:       f32,
+	drape_row0:     []f32,
+	drape_row1:     []f32,
+	fold0_slot:     Noise_Slot,
+	cover0_slot:    Noise_Slot,
+	fold_nc:        [2]Noise_Cache,
+	cover_nc:       [2]Noise_Cache,
+}
+@(thread_local) tl_rock_nc: Rock_TL_Cache
+
 // What lies under a point, as seen at a cell size: the height of the stack's base (the tilt, the
 // folds, the ground the vents built and the faults' throws), the surface a cover lies on, and the
 // body standing there. Bodies narrower than half a cell drop out, as `band` drops noise.
@@ -697,6 +796,8 @@ rock_base_cached :: #force_inline proc(x, z, cell: f64, fold_nc: ^[2]Noise_Cache
 	}
 	if rock_cull.island == here && x >= rock_cull.x0 && x <= rock_cull.x1 && z >= rock_cull.z0 && z <= rock_cull.z1 && cell == rock_cull.cell {
 		for idx in rock_cull.indices[:rock_cull.count] do rock_apply_body(rocks.bodies[idx], x, z, cell, &u)
+	} else if cell >= LAND_CELL && rocks.sim_count >= 0 {
+		for idx in rocks.sim_bodies[:rocks.sim_count] do rock_apply_body(rocks.bodies[idx], x, z, cell, &u)
 	} else {
 		for b in rocks.bodies do rock_apply_body(b, x, z, cell, &u)
 	}
@@ -704,7 +805,245 @@ rock_base_cached :: #force_inline proc(x, z, cell: f64, fold_nc: ^[2]Noise_Cache
 }
 
 rock_base :: proc(x, z, cell: f64) -> (u: Under) {
-	return rock_base_cached(x, z, cell)
+	if tl_rock_nc.island != here || tl_rock_nc.seed != seed {
+		tl_rock_nc.island, tl_rock_nc.seed, tl_rock_nc.has_z, tl_rock_nc.has_cell = here, seed, false, false
+		tl_rock_nc.fold0_slot.ix = min(i32)
+		tl_rock_nc.cover0_slot.ix = min(i32)
+		noise_cache_init(&tl_rock_nc.fold_nc[0]); noise_cache_init(&tl_rock_nc.fold_nc[1])
+		noise_cache_init(&tl_rock_nc.cover_nc[0]); noise_cache_init(&tl_rock_nc.cover_nc[1])
+	}
+	if !tl_rock_nc.has_cell || tl_rock_nc.last_cell != cell {
+		tl_rock_nc.has_cell, tl_rock_nc.last_cell = true, cell
+		wl := rocks.wave
+		tl_rock_nc.fold_w0 = band(wl, cell) if wl > 2*cell else 0
+		tl_rock_nc.fold_w1 = band(wl*0.5, cell) if tl_rock_nc.fold_w0 > 0 else 0
+		if rocks.cover != nil {
+			tl_rock_nc.cover_w0 = band(2500, cell) if 2500 > 2*cell else 0
+			tl_rock_nc.cover_w1 = band(1250, cell) if tl_rock_nc.cover_w0 > 0 else 0
+		} else {
+			tl_rock_nc.cover_w0, tl_rock_nc.cover_w1 = 0, 0
+		}
+	}
+	if !tl_rock_nc.has_z || tl_rock_nc.last_z != z {
+		tl_rock_nc.has_z, tl_rock_nc.last_z = true, z
+		tl_rock_nc.fold_iy0, tl_rock_nc.fold_uy0 = noise_row_y(z, rocks.wave)
+		if rocks.cover != nil do tl_rock_nc.cover_iy0, tl_rock_nc.cover_uy0 = noise_row_y(z, 2500)
+		tl_rock_nc.z06, tl_rock_nc.z08 = 0.6*z, 0.8*z
+		tl_rock_nc.dip_z, tl_rock_nc.slant_z = rocks.dip.y*z, rocks.slant.y*z
+		if len(rocks.drape) > 0 {
+			dn := int(region.size)/DRAPE + 1
+			dmax := f64(dn) - 1.001
+			v := clamp((z + region.size/2)/DRAPE, 0, dmax)
+			jv := int(v)
+			tl_rock_nc.drape_n = dn
+			tl_rock_nc.drape_dmax = dmax
+			tl_rock_nc.drape_tv = f32(v - f64(jv))
+			tl_rock_nc.drape_row0 = rocks.drape[jv*dn:]
+			tl_rock_nc.drape_row1 = rocks.drape[(jv + 1)*dn:]
+		}
+	}
+	// Fast row-cached fbm2 for fold.
+	fold: f32
+	if w0 := tl_rock_nc.fold_w0; w0 > 0 {
+		wl := rocks.wave
+		qx := x/wl
+		ix, fx := fast_floor_i32(qx)
+		tx := f32(qx - fx)
+		ux := tx*tx*tx*(tx*(tx*6 - 15) + 10)
+		s0 := &tl_rock_nc.fold0_slot
+		if s0.ix != ix || s0.iy != tl_rock_nc.fold_iy0 {
+			s0 = noise_slot_get(&tl_rock_nc.fold_nc[0], ix, tl_rock_nc.fold_iy0, seed + 303)
+			tl_rock_nc.fold0_slot = s0^
+		}
+		v0 := s0.a + s0.k1*ux + s0.k2*tl_rock_nc.fold_uy0 + s0.k4*ux*tl_rock_nc.fold_uy0
+		sum := w0*(v0*2 - 1)
+		if w1 := tl_rock_nc.fold_w1; w1 > 0 {
+			wl1 := wl*0.5
+			px, pz := 0.8*x - tl_rock_nc.z06, 0.6*x + tl_rock_nc.z08
+			v1 := noise1_cached(&tl_rock_nc.fold_nc[1], px/wl1, pz/wl1, seed + 304)
+			sum += w1*0.5*(v1*2 - 1)
+		}
+		fold = sum/1.5
+	}
+	if rocks.ridge != {} do fold = f32(math.sin(2*math.PI*(x*rocks.ridge.x + z*rocks.ridge.y)/rocks.wave + 2*f64(fold)))
+	drape: f32
+	if len(rocks.drape) > 0 {
+		uu := clamp((x + region.size/2)/DRAPE, 0, tl_rock_nc.drape_dmax)
+		iu := int(uu)
+		tu := f32(uu - f64(iu))
+		drape = math.lerp(math.lerp(tl_rock_nc.drape_row0[iu], tl_rock_nc.drape_row0[iu + 1], tu), math.lerp(tl_rock_nc.drape_row1[iu], tl_rock_nc.drape_row1[iu + 1], tu), tl_rock_nc.drape_tv)
+	}
+	u = {base = f32(rocks.dip.x*x + tl_rock_nc.dip_z) + rocks.fold*fold + drape, cover = NO_COVER, roof = NO_ROOF}
+	if !rocks.full do return
+	if rocks.cover != nil {
+		cn: f32
+		if w0 := tl_rock_nc.cover_w0; w0 > 0 {
+			qx := x/2500
+			ix, fx := fast_floor_i32(qx)
+			tx := f32(qx - fx)
+			ux := tx*tx*tx*(tx*(tx*6 - 15) + 10)
+			s0 := &tl_rock_nc.cover0_slot
+			if s0.ix != ix || s0.iy != tl_rock_nc.cover_iy0 {
+				s0 = noise_slot_get(&tl_rock_nc.cover_nc[0], ix, tl_rock_nc.cover_iy0, seed + 304)
+				tl_rock_nc.cover0_slot = s0^
+			}
+			v0 := s0.a + s0.k1*ux + s0.k2*tl_rock_nc.cover_uy0 + s0.k4*ux*tl_rock_nc.cover_uy0
+			sum := w0*(v0*2 - 1)
+			if w1 := tl_rock_nc.cover_w1; w1 > 0 {
+				px, pz := 0.8*x - tl_rock_nc.z06, 0.6*x + tl_rock_nc.z08
+				v1 := noise1_cached(&tl_rock_nc.cover_nc[1], px/1250, pz/1250, seed + 305)
+				sum += w1*0.5*(v1*2 - 1)
+			}
+			cn = sum/1.5
+		}
+		u.cover = rocks.over + f32(rocks.slant.x*x + tl_rock_nc.slant_z) + rocks.swell*cn
+	}
+	if rock_cull.island == here && x >= rock_cull.x0 && x <= rock_cull.x1 && z >= rock_cull.z0 && z <= rock_cull.z1 && cell == rock_cull.cell {
+		for idx in rock_cull.indices[:rock_cull.count] do rock_apply_body(rocks.bodies[idx], x, z, cell, &u)
+	} else if cell >= LAND_CELL && rocks.sim_count >= 0 {
+		for idx in rocks.sim_bodies[:rocks.sim_count] do rock_apply_body(rocks.bodies[idx], x, z, cell, &u)
+	} else {
+		for b in rocks.bodies do rock_apply_body(b, x, z, cell, &u)
+	}
+	return
+}
+
+// 4-wide SIMD batch evaluation of rock_base along a horizontal chunk row (constant z).
+// 100% IEEE-754 bit-identical to 4 scalar rock_base_cached calls.
+rock_base_4_row :: #force_inline proc(
+	i: i32,
+	x01, x23, px1_01, px1_23, pz1_01, pz1_23: D2,
+	z, cell: f64,
+	fold_nc0: ^Row_Noise_Cache, fold_nc1: ^Noise_Cache, fold_oct0: ^Oct0_Row, fold_iy0: i32, fold_uy0: f32,
+	cover_nc0: ^Row_Noise_Cache, cover_nc1: ^Noise_Cache, cover_oct0: ^Oct0_Row, cover_iy0: i32, cover_uy0: f32,
+	has_drape: bool, drape_row0, drape_row1: []f32, drape_tv: f32, drape_i: [4]int, drape_tu: F4,
+	dip_z, slant_z: f64,
+	out: ^[4]Under,
+) {
+	fold4 := fbm2_4_oct0_row(fold_nc0, fold_nc1, fold_oct0, i, px1_01, px1_23, pz1_01, pz1_23, rocks.wave, cell, fold_iy0, fold_uy0, seed + 303)
+	if rocks.ridge != {} {
+		fa := simd.to_array(fold4)
+		xa0 := simd.to_array(x01)
+		xa1 := simd.to_array(x23)
+		xs := [4]f64{xa0[0], xa0[1], xa1[0], xa1[1]}
+		rz := z*rocks.ridge.y
+		for m in 0..<4 {
+			fa[m] = f32(math.sin(2*math.PI*(xs[m]*rocks.ridge.x + rz)/rocks.wave + 2*f64(fa[m])))
+		}
+		fold4 = F4{fa[0], fa[1], fa[2], fa[3]}
+	}
+	dip_01 := D2(rocks.dip.x)*x01 + D2(dip_z)
+	dip_23 := D2(rocks.dip.x)*x23 + D2(dip_z)
+	da0, da1 := simd.to_array(dip_01), simd.to_array(dip_23)
+	dip4 := F4{f32(da0[0]), f32(da0[1]), f32(da1[0]), f32(da1[1])}
+
+	drape4 := F4(0)
+	if has_drape {
+		i0, i3 := drape_i[0], drape_i[3]
+		a00, a01, a10, a11: F4
+		if i0 == i3 {
+			a00, a01 = F4(drape_row0[i0]), F4(drape_row0[i0 + 1])
+			a10, a11 = F4(drape_row1[i0]), F4(drape_row1[i0 + 1])
+		} else {
+			i1, i2 := drape_i[1], drape_i[2]
+			a00 = F4{drape_row0[i0], drape_row0[i1], drape_row0[i2], drape_row0[i3]}
+			a01 = F4{drape_row0[i0 + 1], drape_row0[i1 + 1], drape_row0[i2 + 1], drape_row0[i3 + 1]}
+			a10 = F4{drape_row1[i0], drape_row1[i1], drape_row1[i2], drape_row1[i3]}
+			a11 = F4{drape_row1[i0 + 1], drape_row1[i1 + 1], drape_row1[i2 + 1], drape_row1[i3 + 1]}
+		}
+		one_m_tu := F4(1) - drape_tu
+		top4 := a00*one_m_tu + a01*drape_tu
+		bot4 := a10*one_m_tu + a11*drape_tu
+		drape4 = top4*F4(1 - drape_tv) + bot4*F4(drape_tv)
+	}
+
+	base_arr := simd.to_array((dip4 + F4(rocks.fold)*fold4) + drape4)
+	if !rocks.full {
+		for m in 0..<4 do out[m] = {base = base_arr[m], cover = NO_COVER, roof = NO_ROOF}
+		return
+	}
+
+	cover_arr := [4]f32{NO_COVER, NO_COVER, NO_COVER, NO_COVER}
+	if rocks.cover != nil {
+		cn4 := fbm2_4_oct0_row(cover_nc0, cover_nc1, cover_oct0, i, px1_01, px1_23, pz1_01, pz1_23, 2500, cell, cover_iy0, cover_uy0, seed + 304)
+		sl01 := D2(rocks.slant.x)*x01 + D2(slant_z)
+		sl23 := D2(rocks.slant.x)*x23 + D2(slant_z)
+		sa0, sa1 := simd.to_array(sl01), simd.to_array(sl23)
+		sl4 := F4{f32(sa0[0]), f32(sa0[1]), f32(sa1[0]), f32(sa1[1])}
+		cover_arr = simd.to_array((F4(rocks.over) + sl4) + F4(rocks.swell)*cn4)
+	}
+	for m in 0..<4 do out[m] = {base = base_arr[m], cover = cover_arr[m], roof = NO_ROOF}
+
+	if rock_cull.island == here && rock_cull.count == 0 && cell == rock_cull.cell &&
+	   z >= rock_cull.z0 && z <= rock_cull.z1 &&
+	   simd.extract(x01, 0) >= rock_cull.x0 && simd.extract(x23, 1) <= rock_cull.x1 {
+		return
+	}
+	xa0, xa1 := simd.to_array(x01), simd.to_array(x23)
+	xs := [4]f64{xa0[0], xa0[1], xa1[0], xa1[1]}
+	if rock_cull.island == here && cell == rock_cull.cell &&
+	   z >= rock_cull.z0 && z <= rock_cull.z1 &&
+	   xs[0] >= rock_cull.x0 && xs[3] <= rock_cull.x1 {
+		for idx in rock_cull.indices[:rock_cull.count] {
+			b := rocks.bodies[idx]
+			if z < b.min_z || z > b.max_z || xs[3] < b.min_x || xs[0] > b.max_x do continue
+			for m in 0..<4 do rock_apply_body(b, xs[m], z, cell, &out[m])
+		}
+	} else {
+		for b in rocks.bodies {
+			if z < b.min_z || z > b.max_z || xs[3] < b.min_x || xs[0] > b.max_x do continue
+			for m in 0..<4 do rock_apply_body(b, xs[m], z, cell, &out[m])
+		}
+	}
+}
+
+// Compute the exact vertical run [y, run_end) (with run_end <= y_lim) over which
+// block_rock(f32(yy) + 0.5, u, 0) is strictly constant and equal to `m`.
+next_rock_run :: #force_inline proc(y, y_lim: i32, u: Under) -> (m: Mat, run_end: i32) {
+	fy := f32(y) + 0.5
+	m = block_rock(fy, u, 0)
+	if y + 1 >= y_lim do return m, y_lim
+
+	// Inside a body (dike, plug, or pluton).
+	if fy < u.roof {
+		if u.roof >= ROOF_ALL || f32(y_lim - 1) + 0.5 < u.roof do return m, y_lim
+		re := min(y_lim, max(y + 1, fast_ceil_f32(u.roof - 0.5)))
+		for re > y + 1 && !(f32(re - 1) + 0.5 < u.roof) do re -= 1
+		for re < y_lim && f32(re) + 0.5 < u.roof do re += 1
+		return m, re
+	}
+
+	cap_y := y_lim
+	// Cap at aureole top if currently inside the baked aureole over a pluton.
+	if fy < u.roof + AUREOLE {
+		aur_top := u.roof + AUREOLE
+		if !(f32(cap_y - 1) + 0.5 < aur_top) {
+			re := min(cap_y, max(y + 1, fast_ceil_f32(aur_top - 0.5)))
+			for re > y + 1 && !(f32(re - 1) + 0.5 < aur_top) do re -= 1
+			for re < cap_y && f32(re) + 0.5 < aur_top do re += 1
+			cap_y = re
+		}
+	}
+	// Cap at cover contact if currently below a cover.
+	if fy < u.cover && u.cover < NO_COVER && !(f32(cap_y - 1) + 0.5 < u.cover) {
+		re := min(cap_y, max(y + 1, fast_ceil_f32(u.cover - 0.5)))
+		for re > y + 1 && !(f32(re - 1) + 0.5 < u.cover) do re -= 1
+		for re < cap_y && f32(re) + 0.5 < u.cover do re += 1
+		cap_y = re
+	}
+	if y + 1 >= cap_y do return m, cap_y
+
+	s0 := stack_position(fy, u)
+	idx0 := clamp(int(s0), 0, STACK_LEN - 1)
+	end_idx := int(rocks.run_end[idx0])
+	if end_idx >= STACK_LEN do return m, cap_y
+
+	diff := f32(end_idx) - s0
+	max_step := f32(cap_y - y)
+	re := cap_y if diff >= max_step else y + max(i32(1), i32(diff))
+	for re > y + 1 && stack_index(f32(re - 1) + 0.5, u) >= end_idx do re -= 1
+	for re < cap_y && stack_index(f32(re) + 0.5, u) < end_idx do re += 1
+	return m, re
 }
 
 // How much faster water cuts the ground at a point than its rock alone says: up to three times

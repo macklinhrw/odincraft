@@ -29,6 +29,9 @@ Chunk :: struct {
 	l0_idx:             int,           // index in World.l0_list (level 0 only), or -1
 	quad_span:          Page_Span,     // pages in Gpu.terrain_arena
 	ranges:             [4][6][2]u32,  // first quad and count for each part and facing (+X to -Z) (by_face, mesh.odin)
+	nonempty:           [4]u8,         // per-part bitmask of facings with >0 quads
+	part_first:         [4]u32,        // first quad offset of each part (relative to chunk base)
+	part_count:         [4]u32,        // total quad count of each part
 	leaf_first:         u32,           // contiguous start of outer + inner leaves (parts 1 & 2, level 0)
 	leaf_count:         u32,           // total leaf quads (parts 1 & 2, level 0)
 	y_base, y_lo, y_hi: i32,           // mesh origin and vertical extent, metres
@@ -42,8 +45,7 @@ Chunk :: struct {
 	plant_span:         Page_Span,     // pages in Gpu.plant_arena for undrowned plants
 	plant_count:        u32,
 	drowned:            int,
-	cap_span:           Page_Span,     // level 0 only: pages in Gpu.cap_arena for cut cap faces
-	cap_count:          u32,
+	cap_quads:          []Quad,        // level 0 only: cached cut-cap quads at (cap_level, cap_bare, cap_built)
 	cap_level:          i32,           // cut level last built for this chunk (min(i32) = unbuilt)
 	cap_bare:           bool,
 	cap_ver, cap_built: int,           // incremented whenever blocks change, so caps rebuild incrementally
@@ -168,7 +170,7 @@ build :: proc(job: Job, c: ^Columns) -> (b: Built) {
 	defer free_all(context.temp_allocator)
 	gen_columns(job.key.level, job.key.x, job.key.z, c, job.flood)
 
-	quads := make([dynamic]Quad, 0, 4096)
+	quads := make([dynamic]Quad, 0, 4096, context.temp_allocator)
 	plants: [dynamic]Quad
 	parts: [4][2]u32
 	if job.key.level == 0 {
@@ -199,8 +201,8 @@ build :: proc(job: Job, c: ^Columns) -> (b: Built) {
 		mesh_columns(c, s, b.y_base, &quads, &parts)
 		b.y_lo, b.y_hi = b.y_base, c.hi
 	}
-	b.ranges = by_face(quads[:], parts)
-	b.quads, b.plants = quads[:], plants[:]
+	b.quads, b.ranges = by_face_out(quads[:], parts)
+	b.plants = plants[:]
 	return
 }
 
@@ -374,7 +376,7 @@ world_update :: proc(w: ^World, g: ^Gpu, cam: [3]f64) {
 		for key in gone {
 			c := w.chunks[key]
 			if c.ready {
-				if c.quad_span.count > 0 || c.cap_count > 0 do shadow_mark_chunk(w, c)
+				if c.quad_span.count > 0 || len(c.cap_quads) > 0 do shadow_mark_chunk(w, c)
 				ready_list_remove(w, c)
 				parent_mask_update(w, key, false)
 			}
@@ -382,7 +384,7 @@ world_update :: proc(w: ^World, g: ^Gpu, cam: [3]f64) {
 			if key.level == 0 {
 				water_unload(&w.water, g, c)
 				arena_free(&g.plant_arena, c.plant_span)
-				arena_free(&g.cap_arena, c.cap_span)
+				delete(c.cap_quads)
 			}
 			delete(c.plants)
 			delete(c.blocks)
@@ -515,12 +517,21 @@ world_update :: proc(w: ^World, g: ^Gpu, cam: [3]f64) {
 			c.quad_span = arena_upload(&g.terrain_arena, g.dev, &g.uploads, raw_data(b.quads), u32(len(b.quads)), {b.key.x*CHUNK*s, b.y_base, b.key.z*CHUNK*s, s})
 		}
 		c.ranges, c.y_base, c.y_lo, c.y_hi = b.ranges, b.y_base, b.y_lo, b.y_hi
-		c.leaf_first = c.quad_span.start*QUAD_PAGE + c.ranges[1][0][0]
-		leaf_n: u32
-		if b.key.level == 0 {
-			for p in 1..=2 do for f in 0..<6 do leaf_n += c.ranges[p][f][1]
+		for p in 0..<4 {
+			mask: u8
+			cnt: u32
+			for f in 0..<6 {
+				if n := c.ranges[p][f][1]; n > 0 {
+					mask |= u8(1) << u8(f)
+					cnt += n
+				}
+			}
+			c.nonempty[p] = mask
+			c.part_first[p] = c.ranges[p][0][0]
+			c.part_count[p] = cnt
 		}
-		c.leaf_count = leaf_n
+		c.leaf_first = c.quad_span.start*QUAD_PAGE + c.part_first[1]
+		c.leaf_count = c.part_count[1] + c.part_count[2] if b.key.level == 0 else 0
 		c.blocks, c.h = b.blocks, b.h
 		was_ready := c.ready
 		c.ready, c.building = true, false
@@ -589,7 +600,7 @@ world_block :: proc(w: ^World, x, y, z: i32) -> (m: Mat, known: bool) {
 // The rock a column of a nearest-level chunk holds at a height under the layers it keeps, where all
 // is solid: what gen_volume would have put there. The chunk's island must be bound; the open sea,
 // where there is none, is sand to the bottom.
-under_rock :: proc(c: ^Chunk, k: int, y: i32, sea: bool) -> Mat {
+under_rock :: #force_inline proc(c: ^Chunk, k: int, y: i32, sea: bool) -> Mat #no_bounds_check {
 	return .Sand if sea else block_rock(f32(y) + 0.5, c.under[k], 0)
 }
 
