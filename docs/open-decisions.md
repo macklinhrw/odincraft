@@ -6,6 +6,14 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
+**2026-12-20, by the owner** (water rendering, shaders and fluid dynamics)
+
+- Proceed with the full Tier 0 → Tier 1 → Tier 2 water upgrade path within the 120 Hz / 8.33 ms Apple Silicon frame budget (zero frames over 12.5 ms): async SIMD CPU bulk shallow-water simulation paired with GPU compute FFT ocean waves, interactive wakes, foam and turbidity advection, and waterfall spray, adding compute shader translation to `tools/spirv.py`.
+- Adopt D7 free-flowing rivers with upstream-rim discharge and coupled lip-to-pool waterfalls so player dams, canals and diversions raise and redirect water; schedule the hold-anchored 512×512 m resident water window alongside P3.
+- Prototype coastal surf and wave-forced shoreline swash behind a toggleable visual gate for owner review on rocky and sandy shores before enabling by default (updating the earlier "No surf" deferral below to trial-gated).
+- Give distinct geological Beer-Lambert optical palettes to ocean, clear rivers, karst/groundwater blue pools, peat/bog water, silty floods and glacial melt, and close water sliced by the horizontal cut plane (`adr/0007`) with translucent depth-tinted cross-section caps and a meniscus rim.
+- Keep the single 4× MSAA Linear HDR (`RGBA16F`) TBDR scene pass permanently, declining Tier 3a split-pass screen-space refraction (+1.45–2.10 ms) to preserve 120 Hz headroom for upcoming play and lighting work.
+
 **2026-12-19, by the owner** (faster capture, implementation by Codex)
 
 - Keep the 1080p 10-bit HEVC format and the simulation step. Use x265's `veryfast` preset at CRF 23. It kept leaf detail and file size close to the forest reference. Skip drawing while chunks are loading, then let the shadows settle before recording. Let the GPU draw the next picture while the previous one goes to FFmpeg. Keep only two readback buffers, wait for each in order and send the last frame before closing the pipe. Hidden video runs need no display refresh delay.
@@ -675,7 +683,7 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 - **The platform the forming cut 2 m under the sea is raised to the sea's level near an open shore**, so it can be seen and walked on, with gullies and pools along the strike of the beds. With no tide, a platform under the water would never show. This is a choice of look as much as a cause.
 - **Shingle and boulders are the island's own broken rock** (the rock's loose block), so they are dark on basalt and buff on sandstone, and they lie only in heaps along the foot of what stands behind the platform, never scattered one by one, which the owner rejected in step 2.
 - **Stacks are features ranked by host as notches are**: a headland open to the swell, in rock of strength 0.5 or more, at a cliff. Each stands 5 to 40 m off the cliff's foot, at 40 to 90% of the cliff's height, with up to three skerries, and its sides step at its beds. Every island so far gets two.
-- **No surf.** White water at the shore was left out: the sea shader is being changed by another step, and nothing tried in this one looked right.
+- **No surf.** White water at the shore was left out: the sea shader is being changed by another step, and nothing tried in this one looked right. *Updated 2026-12-20: coastal surf and wave-forced shoreline swash are now prototyped behind a toggleable visual gate for owner review.*
 
 - **Ground plants are drawn only within about 190 m**, thinning from 70 m, and the ground's tile stands in beyond. Drawing them farther cost more than it showed.
 - **Plants cast no shadow and are lit as the ground they stand on**, a little brighter where a picture faces the sun. Shadows from grass would speckle at the resolution of the near shadow map.

@@ -71,6 +71,8 @@ CREATURES := [?]Creature{
 }
 BIRD_FAR :: 3000   // metres off beyond which no bird is drawn: past about 1 km one is a pixel or less
 FISH_FAR :: 40     // and no fish, which under water shows little past 20
+// Stage 2 sets this to false once GPU ballistic waterfall spray particles are active.
+creatures_box_spray := true
 
 // One box as the GPU takes it (vs_box, shaders.metal): its middle from the eye and its three half
 // axes, with the colours and the depth of water over it in the spare places.
@@ -209,8 +211,8 @@ haunt_make :: proc(k: int, at: [2]f64, top: f32, cause: int) {
 
 // Metres of water over the ground in the simulated column at a point in the world, and that ground.
 water_at :: proc(wt: ^Water, x, z: f64) -> (floor, depth: f32, ok: bool) {
-	i := water_cell(i32(math.floor(x)), i32(math.floor(z)))
-	return wt.floor[i], wt.depth[i], wt.floor[i] < WALL/2
+	floor, depth, _, _, _, ok = water_sample_read(wt, x, z)
+	return
 }
 
 // The boxes of every animal near enough to see, posed for the clock, from the eye: those of each
@@ -303,7 +305,7 @@ island_pose :: proc(out: ^[dynamic]Box, eye: [3]f64, clock: f64, dt, hour, day: 
 			fish(out, k, u64(c) << 24 | u64(j) << 4 | u64(k) | 1 << 63, middle_of(land.grid, c) + {f64(r[0] - 0.5), f64(r[1] - 0.5)}*LAND_CELL, {}, e, o, clock, dt, day, wt)
 		}
 	}
-	spray(out, e, clock)
+	if creatures_box_spray do spray(out, e, clock)
 }
 
 // Four draws in 0..1 for an animal.
@@ -347,6 +349,25 @@ fish :: proc(out: ^[dynamic]Box, k: int, key: u64, at, flow: [2]f64, e: [3]f64, 
 			}
 		}
 		heading, beat = f32(math.atan2(away.x, -away.y)), beat*(1 + 3*fled)
+		// Emit a wake dipole impulse into the water ripple ring when darting near the surface.
+		if wt != nil && dt > 0 && fled > 0.05 && fled < 0.95 && depth < 1.5 {
+			water_push_impulse(wt, {
+				pos      = {f32(p.x + o.x), f32(p.y + o.y)},
+				dir      = {f32(away.x), f32(away.y)},
+				radius   = 0.35,
+				strength = fled*(0.045 if row.motion == .Hold else 0.025),
+				kind     = .Wake_Dipole,
+			})
+		}
+	} else if wt != nil && dt > 0 && row.motion == .Hold && depth < 0.75 && math.mod(clock + phase, 0.65) < f64(dt) {
+		// Subtle periodic surface ripple from fish holding in shallow streams.
+		water_push_impulse(wt, {
+			pos      = {f32(p.x + o.x), f32(p.y + o.y)},
+			dir      = {f32(-flow.x), f32(-flow.y)},
+			radius   = 0.25,
+			strength = 0.012,
+			kind     = .Wake_Dipole,
+		})
 	}
 	grown := clamp((day - row.season[0])/90, 0, 1)
 	scale := row.drawn*math.lerp(row.length[0], row.length[1], grown)/row.length[1]
