@@ -197,6 +197,7 @@ main :: proc() {
 	g: Gpu
 	gpu_init(&g, window)
 	g.unseen = unseen
+	g.uncapped = opt.uncapped
 	w := new(World)
 	w.flood = flood_pulse(opt.day)
 	world_init(w)
@@ -218,7 +219,7 @@ main :: proc() {
 	if opt.has_over do a.at, a.yaw = {opt.over.x, 0, opt.over.y}, 0
 	if opt.has_turn do a.yaw = math.to_radians(opt.turn)
 	clock := Clock{speed = 2 if opt.pace == 4 else max(opt.pace - 1, 0), paused = opt.pace == 0}
-	islands_form(others[soon:], 3, .Low, false)
+	islands_form(others[soon:], 3, .Low, true)
 	hour := opt.hour
 	place := Mat.Stone
 	captured := false
@@ -362,8 +363,9 @@ main :: proc() {
 			yaw, fov = a.yaw, ABOVE_FOV
 		}
 		passed := clock_step(&clock, dt)   // the world's time this frame
-		world_update(w, g.dev, centre)
-		water_update(&w.water, g.dev, passed)
+		gpu_tick(&g)
+		world_update(w, &g, centre)
+		water_update(&w.water, &g, passed)
 
 		// The block aimed at in first person, which can be broken and built on; from above, the block
 		// under the pointer, picked through the cut, and the box of blocks marked with it.
@@ -437,6 +439,7 @@ main :: proc() {
 				fmt.eprintln("video timed out waiting for the world to load")
 				break
 			} else if backlog > 0 {
+				gpu_flush_standalone(&g)
 				free_all(context.temp_allocator)
 				sdl.Delay(1)
 				continue
@@ -465,7 +468,7 @@ main :: proc() {
 		if !filming do append(&work, f32(f64(sdl.GetPerformanceCounter() - now)/frequency - g.waited))
 		if opt.bench > 0 do append(&drawn, Drawn{g.quads_drawn, g.plants_drawn, g.boxes_drawn, g.water_drawn, g.shadow_layers, g.shadow_quads})
 
-		if !filming && seconds - title_at > 0.5 {
+		if !filming && !unseen && seconds - title_at > 0.5 {
 			recent := intervals[title_from:]
 			at := p.pos if afoot else a.at
 			island := island_near(at.x, at.z)

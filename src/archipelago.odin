@@ -108,11 +108,12 @@ known_point :: proc(x, z: f64) -> [2]f32 {
 // The world's fields at a point in the world. A host reads several at one point, so the last point
 // read on each thread is kept, keyed by the point in the known world and by the known world it was
 // read from (its seed and its samples), so a known world made or a start moved since cannot answer.
+@(private="file", thread_local)
+world_last: struct { at: [2]f32, seed: u32, samples: rawptr, w: World_Point, k_front: f32, ok: bool }
+
 world_at :: proc(x, z: f64) -> (w: World_Point) {
 	at := known_point(x, z)
-	@(thread_local) last: struct { at: [2]f32, seed: u32, samples: rawptr, w: World_Point, ok: bool }
-	if last.ok && last.at == at && last.seed == known.seed && last.samples == raw_data(known.samples) do return last.w
-	defer last = {at, known.seed, raw_data(known.samples), w, true}
+	if world_last.ok && world_last.at == at && world_last.seed == known.seed && world_last.samples == raw_data(known.samples) do return world_last.w
 	k, inland := known_at(at)
 	over := k.front < 1e3   // on a plate over a sinking slab, within reach of its trench
 	w.front = abs(k.front) if over else 1e4
@@ -123,6 +124,7 @@ world_at :: proc(x, z: f64) -> (w: World_Point) {
 	w.depth, w.inland = max(-k.h, 0), inland
 	w.crust, w.across = k.thick, (k.front + k.setback)/k.setback if over else 1e4
 	w.setting = .Continent if inland > 0 else .Arc if w.front < 10 else .Hotspot if w.track < 10 else .Forearc if over && k.front < 0 else .Back_Arc if over && k.front < 400 && !k.cont else .Shelf if k.cont else .Open_Sea
+	world_last = {at, known.seed, raw_data(known.samples), w, k.front, true}
 	return
 }
 
@@ -167,18 +169,29 @@ archipelago_make :: proc(say := false, forced := -1) {
 	// Where each row of SITES says the history makes an island, over the whole known world.
 	Candidate :: struct { at: [2]f32, row: int, key: i32, d: f32 }
 	cands := make([dynamic]Candidate, context.temp_allocator)
-	for s, i in known.samples {
-		at := [2]f32{f32(i%KNOWN_N) + 0.5, f32(i/KNOWN_N) + 0.5}*KNOWN_STEP - WINDOW/2
-		share := (s.front + s.setback)/s.setback if s.front < 1e3 else -1   // of the way back from the trench to the volcanic front
-		jitter := ([2]f32{hash01(i32(i), 1, world_seed + 1703), hash01(i32(i), 2, world_seed + 1703)} - 0.5)*KNOWN_STEP
-		for row, r in SITES {
-			on: bool
-			switch row.line {
-			case .Forearc: on = abs(share - OUTER.at) < 0.5*OUTER.width
-			case .Shelf:   on = s.cont && s.h < 0 && s.h > -LOW_STAND && known.inland[i] < -10
-			case .Front, .Vent, .Land:
+	samples := known.samples
+	inlands := known.inland
+	for y in 0..<KNOWN_N {
+		row_base := y*KNOWN_N
+		ay := (f32(y) + 0.5)*KNOWN_STEP - WINDOW/2
+		for x in 0..<KNOWN_N {
+			i := row_base + x
+			s := samples[i]
+			forearc_on := false
+			if s.front < 1e3 {
+				share := (s.front + s.setback)/s.setback   // of the way back from the trench to the volcanic front
+				forearc_on = abs(share - OUTER.at) < 0.5*OUTER.width
 			}
-			if on do append(&cands, Candidate{at + jitter, r, i32(i), 0})
+			shelf_on := s.cont && s.h < 0 && s.h > -LOW_STAND && inlands[i] < -10
+			if !forearc_on && !shelf_on do continue
+			at := [2]f32{(f32(x) + 0.5)*KNOWN_STEP - WINDOW/2, ay}
+			jitter := ([2]f32{hash01(i32(i), 1, world_seed + 1703), hash01(i32(i), 2, world_seed + 1703)} - 0.5)*KNOWN_STEP
+			pos := at + jitter
+			for row, r in SITES {
+				if (row.line == .Forearc && forearc_on) || (row.line == .Shelf && shelf_on) {
+					append(&cands, Candidate{pos, r, i32(i), 0})
+				}
+			}
 		}
 	}
 	for v, i in known.vents do if live := v.arc && v.last < 2*REGION_DT; v.top > (-200 if live else 0) {   // a growing vent near the sea, or a dead one not yet planed to it
@@ -201,12 +214,19 @@ archipelago_make :: proc(say := false, forced := -1) {
 		return
 	}
 	rich :: proc(c: [2]f32, w: World_Point) -> f32 {
-		k, _ := known_at(c)
-		return math.exp(-math.pow((k.front + 60)/70, 2)) + 0.5*smoothstep(10, 30, -w.inland) - linalg.length(c)/800
+		kf: f32
+		if world_last.ok && world_last.at == c && world_last.seed == known.seed && world_last.samples == raw_data(known.samples) {
+			kf = world_last.k_front
+		} else {
+			k, _ := known_at(c)
+			kf = k.front
+		}
+		return math.exp(-math.pow((kf + 60)/70, 2)) + 0.5*smoothstep(10, 30, -w.inland) - linalg.length(c)/800
 	}
 	best, chosen := f32(-1), [2]f32{}
 	for cand in cands {
 		p := world_of(cand.at)
+		if known_inland_at(known_point(p.x, p.y)) > -6 do continue
 		w := world_at(p.x, p.y)
 		if w.inland > -6 do continue
 		if s := 100*math.floor(holds_any(p, forced)*50)/50 + 0.2*rich(cand.at, w) + 0.01*hash01(cand.key, i32(cand.row), world_seed + 1701); s > best do best, chosen = s, cand.at   // the host first, to 0.02
@@ -214,6 +234,7 @@ archipelago_make :: proc(say := false, forced := -1) {
 	if best < 100*0.02 do for j in -80..=80 do for i in -80..=80 {   // no site holds the kind forced
 		c := [2]f32{f32(i), f32(j)}*5
 		p := world_of(c)
+		if known_inland_at(known_point(p.x, p.y)) > -6 do continue
 		w := world_at(p.x, p.y)
 		if w.inland > -6 do continue
 		if s := 100*math.floor(holds_any(p, forced)*50)/50 + 0.2*rich(c, w) + 0.01*hash01(i32(i), i32(j), world_seed + 1701); s > best do best, chosen = s, c
@@ -237,7 +258,7 @@ archipelago_make :: proc(say := false, forced := -1) {
 		size = math.floor(size/2048)*2048
 		for ; size >= SIDES[0]; size -= 2048 {
 			ashore := false
-			for c in ([8][2]f64{{-1, -1}, {0, -1}, {1, -1}, {1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}}) do ashore ||= world_at(at.x + c.x*size/2, at.y + c.y*size/2).inland > 0
+			for c in ([8][2]f64{{-1, -1}, {0, -1}, {1, -1}, {1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}}) do ashore ||= known_inland_at(known_point(at.x + c.x*size/2, at.y + c.y*size/2)) > 0
 			if !ashore do break
 		}
 		return size
@@ -354,10 +375,24 @@ continent_make :: proc() {
 	clear(&continent.coast)
 	clear(&continent.crest)
 	continent.height = 0
-	from, by := -1, f32(1e9)
-	for _, i in known.samples do if m := known.mass[i]; m > 0 && known.masses[m - 1].large {
-		at := [2]f32{f32(i%N) + 0.5, f32(i/N) + 0.5}*KNOWN_STEP - WINDOW/2
-		if d := linalg.length(at - world_frame.start); d < by do from, by = i, d
+	from, by, by2 := -1, f32(1e9), f32(1e18)
+	start := world_frame.start
+	mass := known.mass
+	masses := known.masses
+	for y in 0..<N {
+		row := y*N
+		dy := (f32(y) + 0.5)*KNOWN_STEP - WINDOW/2 - start.y
+		dy2 := dy*dy
+		if dy2 > by2 do continue
+		for x in 0..<N {
+			i := row + x
+			if m := mass[i]; m > 0 && masses[m - 1].large {
+				dx := (f32(x) + 0.5)*KNOWN_STEP - WINDOW/2 - start.x
+				if d2 := dx*dx + dy2; d2 <= by2 {
+					if d := math.sqrt(d2); d < by do from, by, by2 = i, d, d2
+				}
+			}
+		}
 	}
 	if from < 0 {   // none in the known world: a coast beyond it, 2,000 km off, which nothing reaches
 		far := world_of(world_frame.start + {2000, 0})
@@ -392,14 +427,50 @@ continent_make :: proc() {
 	}
 	for p, i in edge do if i%2 == 0 do append(&continent.coast, point(p))
 	append(&continent.coast, continent.coast[0])
+	// Separable 1D monotonic-deque horizontal max over touched rows + 61-row vertical scan
+	// (bit-identical tie-breaking: highest h, then smallest y, then smallest x).
+	R :: 30
+	need_row := make([]bool, N, context.temp_allocator)
+	for p, i in edge do if i%5 == 0 {
+		for y in max(p.y - R, 0)..=min(p.y + R, N - 1) do need_row[y] = true
+	}
+	row_top := make([]i32, N*N, context.temp_allocator)
+	dq := make([]int, N, context.temp_allocator)
+	samples := known.samples
+	for y in 0..<N do if need_row[y] {
+		base := y*N
+		head, tail := 0, 0
+		for x_in in 0..<min(R, N) {
+			if mass[base + x_in] == id {
+				h_in := samples[base + x_in].h
+				for tail > head && samples[base + dq[tail - 1]].h < h_in do tail -= 1
+				dq[tail] = x_in
+				tail += 1
+			}
+		}
+		for x in 0..<N {
+			if x_in := x + R; x_in < N && mass[base + x_in] == id {
+				h_in := samples[base + x_in].h
+				for tail > head && samples[base + dq[tail - 1]].h < h_in do tail -= 1
+				dq[tail] = x_in
+				tail += 1
+			}
+			for head < tail && dq[head] < x - R do head += 1
+			row_top[base + x] = i32(base + dq[head]) if head < tail else -1
+		}
+	}
 	heights := make([dynamic]f32, context.temp_allocator)
 	last := -1
 	for p, i in edge do if i%5 == 0 {
 		top := -1
-		for dy in -30..=30 do for dx in -30..=30 do if q := p + {dx, dy}; inside(q, id) && (top < 0 || known.samples[q.y*N + q.x].h > known.samples[top].h) do top = q.y*N + q.x
+		for y in max(p.y - R, 0)..=min(p.y + R, N - 1) {
+			if cand := int(row_top[y*N + p.x]); cand >= 0 && (top < 0 || samples[cand].h > samples[top].h) {
+				top = cand
+			}
+		}
 		if top >= 0 && top != last {
 			append(&continent.crest, point({top%N, top/N}))
-			append(&heights, known.samples[top].h)
+			append(&heights, samples[top].h)
 			last = top
 		}
 	}

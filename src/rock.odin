@@ -569,42 +569,142 @@ fault_at :: proc(b: Body, x, z, cell: f64) -> (across, along: f64, share: f32) {
 	return across, along, f32(1 - t*t)
 }
 
+// Thread-local chunk body culling so rock_base only tests bodies whose bounding region overlaps
+// the chunk being generated (ADR 0005: strictly thread-local and keyed to the bound island).
+Rock_Cull :: struct {
+	island:  ^Formed,
+	x0, z0, x1, z1: f64,
+	cell:    f64,
+	count:   int,
+	indices: [64]int,
+}
+@(thread_local) rock_cull: Rock_Cull
+
+rock_cull_begin :: proc(x0, z0, x1, z1, cell: f64) -> (prev: Rock_Cull) {
+	prev = rock_cull
+	if !rocks.full || len(rocks.bodies) > len(rock_cull.indices) {
+		rock_cull.island = nil
+		return
+	}
+	n := 0
+	corners := [4][2]f64{{x0, z0}, {x1, z0}, {x0, z1}, {x1, z1}}
+	for b, idx in rocks.bodies {
+		keep := false
+		switch b.what {
+		case .Fault:
+			al_min, al_max := f64(1e30), f64(-1e30)
+			ac_min, ac_max := f64(1e30), f64(-1e30)
+			for p in corners {
+				d := p - b.at
+				al := d.x*b.along.x + d.y*b.along.y
+				ac := d.y*b.along.x - d.x*b.along.y
+				al_min, al_max = min(al_min, al), max(al_max, al)
+				ac_min, ac_max = min(ac_min, ac), max(ac_max, ac)
+			}
+			half := b.long/2
+			bend := 0.05*b.long
+			lim := max(bend + 60, f64(1 + b.size/40)) + 1
+			keep = al_max > -half && al_min < half && ac_max > -lim
+		case .Dike:
+			if f64(b.size) < cell/2 do continue
+			al_min, al_max := f64(1e30), f64(-1e30)
+			ac_min, ac_max := f64(1e30), f64(-1e30)
+			for p in corners {
+				d := p - b.at
+				al := d.x*b.along.x + d.y*b.along.y
+				ac := d.y*b.along.x - d.x*b.along.y
+				al_min, al_max = min(al_min, al), max(al_max, al)
+				ac_min, ac_max = min(ac_min, ac), max(ac_max, ac)
+			}
+			half, hw := b.long/2, f64(b.size)/2
+			keep = al_max > -half && al_min < half && ac_max > -hw && ac_min < hw
+		case .Plug:
+			if b.long < cell/2 do continue
+			cx, cz := clamp(b.at.x, x0, x1), clamp(b.at.y, z0, z1)
+			dx, dz := cx - b.at.x, cz - b.at.y
+			lim := 1.4*b.long
+			keep = dx*dx + dz*dz <= lim*lim
+		case .Pluton:
+			cx, cz := clamp(b.at.x, x0, x1), clamp(b.at.y, z0, z1)
+			dx, dz := cx - b.at.x, cz - b.at.y
+			lim := 1.8*b.long
+			keep = dx*dx + dz*dz <= lim*lim
+		}
+		if keep {
+			rock_cull.indices[n] = idx
+			n += 1
+		}
+	}
+	rock_cull.island = here
+	rock_cull.x0, rock_cull.z0, rock_cull.x1, rock_cull.z1 = x0, z0, x1, z1
+	rock_cull.cell, rock_cull.count = cell, n
+	return
+}
+
+rock_cull_end :: #force_inline proc(prev: Rock_Cull) {
+	rock_cull = prev
+}
+
+rock_apply_body :: #force_inline proc(b: Body, x, z, cell: f64, u: ^Under) {
+	switch b.what {
+	case .Fault:
+		across, _, share := fault_at(b, x, z, cell)
+		if share == 0 do return
+		if across > 0 do u.base += b.size*share
+		if cell <= 2 && abs(across) < f64(1 + b.size*share/40) do u.crush = true
+	case .Dike:
+		if f64(b.size) < cell/2 do return
+		d := [2]f64{x, z} - b.at
+		t := 2*(d.x*b.along.x + d.y*b.along.y)/b.long
+		if abs(t) >= 1 do return
+		perp := abs(d.y*b.along.x - d.x*b.along.y)
+		half_w := f64(b.size)/2
+		if perp >= half_w do return
+		if perp < half_w*math.sqrt(1 - t*t) do u.roof, u.body, u.narrow = ROOF_ALL, b.kind, b.size < LAND_CELL/2
+	case .Plug:
+		if b.long < cell/2 do return
+		dx, dz := x - b.at.x, z - b.at.y
+		lim := 1.4*b.long
+		r2 := dx*dx + dz*dz
+		if r2 > lim*lim do return
+		r := math.sqrt(r2)
+		if r > lim do return
+		w := noise1(x/b.long, z/b.long, b.key)
+		if r < b.long*(0.8 + 0.5*f64(w)) do u.roof, u.body, u.narrow = ROOF_ALL, b.kind, false
+	case .Pluton:
+		dx, dz := x - b.at.x, z - b.at.y
+		lim := 1.8*b.long
+		r2 := dx*dx + dz*dz
+		if r2 > lim*lim do return
+		r := math.sqrt(r2)
+		if r > lim do return
+		r *= 1 + 0.15*f64(fbm(x, z, b.long/2, cell, 2, b.key))
+		if roof := b.high - (b.high + PLUTON_FOOT)*f32((r/b.long)*(r/b.long)); roof > u.roof do u.roof, u.body = roof, b.kind
+	}
+}
+
 // What lies under a point, as seen at a cell size: the height of the stack's base (the tilt, the
 // folds, the ground the vents built and the faults' throws), the surface a cover lies on, and the
 // body standing there. Bodies narrower than half a cell drop out, as `band` drops noise.
-rock_base :: proc(x, z, cell: f64) -> (u: Under) {
-	fold := fbm(x, z, rocks.wave, cell, 2, seed + 303)
+rock_base_cached :: #force_inline proc(x, z, cell: f64, fold_nc: ^[2]Noise_Cache = nil, cover_nc: ^[2]Noise_Cache = nil) -> (u: Under) {
+	fold := fbm2_cached(fold_nc, x, z, rocks.wave, cell, seed + 303) if fold_nc != nil else fbm(x, z, rocks.wave, cell, 2, seed + 303)
 	if rocks.ridge != {} do fold = f32(math.sin(2*math.PI*(x*rocks.ridge.x + z*rocks.ridge.y)/rocks.wave + 2*f64(fold)))   // parallel ridges, bent by the same noise
 	u = {base = f32(rocks.dip.x*x + rocks.dip.y*z) + rocks.fold*fold + drape_at(x, z), cover = NO_COVER, roof = NO_ROOF}
 	if !rocks.full do return
-	if rocks.cover != nil do u.cover = rocks.over + f32(rocks.slant.x*x + rocks.slant.y*z) + rocks.swell*fbm(x, z, 2500, cell, 2, seed + 304)
-	for b in rocks.bodies {
-		switch b.what {
-		case .Fault:
-			across, _, share := fault_at(b, x, z, cell)
-			if share == 0 do continue
-			if across > 0 do u.base += b.size*share
-			if cell <= 2 && abs(across) < f64(1 + b.size*share/40) do u.crush = true
-		case .Dike:
-			if f64(b.size) < cell/2 do continue
-			d := [2]f64{x, z} - b.at
-			t := 2*(d.x*b.along.x + d.y*b.along.y)/b.long
-			if abs(t) >= 1 do continue
-			if abs(d.y*b.along.x - d.x*b.along.y) < f64(b.size)/2*math.sqrt(1 - t*t) do u.roof, u.body, u.narrow = ROOF_ALL, b.kind, b.size < LAND_CELL/2
-		case .Plug:
-			if b.long < cell/2 do continue
-			r := math.hypot(x - b.at.x, z - b.at.y)
-			if r > 1.4*b.long do continue
-			w, _, _ := noise(x/b.long, z/b.long, b.key)
-			if r < b.long*(0.8 + 0.5*f64(w)) do u.roof, u.body, u.narrow = ROOF_ALL, b.kind, false
-		case .Pluton:
-			r := math.hypot(x - b.at.x, z - b.at.y)
-			if r > 1.8*b.long do continue
-			r *= 1 + 0.15*f64(fbm(x, z, b.long/2, cell, 2, b.key))
-			if roof := b.high - (b.high + PLUTON_FOOT)*f32((r/b.long)*(r/b.long)); roof > u.roof do u.roof, u.body = roof, b.kind
-		}
+	if rocks.cover != nil {
+		cn := fbm2_cached(cover_nc, x, z, 2500, cell, seed + 304) if cover_nc != nil else fbm(x, z, 2500, cell, 2, seed + 304)
+		u.cover = rocks.over + f32(rocks.slant.x*x + rocks.slant.y*z) + rocks.swell*cn
+	}
+	if rock_cull.island == here && x >= rock_cull.x0 && x <= rock_cull.x1 && z >= rock_cull.z0 && z <= rock_cull.z1 && cell == rock_cull.cell {
+		for idx in rock_cull.indices[:rock_cull.count] do rock_apply_body(rocks.bodies[idx], x, z, cell, &u)
+	} else {
+		for b in rocks.bodies do rock_apply_body(b, x, z, cell, &u)
 	}
 	return
+}
+
+rock_base :: proc(x, z, cell: f64) -> (u: Under) {
+	return rock_base_cached(x, z, cell)
 }
 
 // How much faster water cuts the ground at a point than its rock alone says: up to three times
@@ -618,7 +718,7 @@ rock_weak :: proc(x, z: f64) -> (w: f32) {
 	return
 }
 
-drape_at :: proc(x, z: f64) -> f32 {
+drape_at :: #force_inline proc(x, z: f64) -> f32 {
 	if len(rocks.drape) == 0 do return 0
 	n := int(region.size)/DRAPE + 1
 	u, v := clamp((x + region.size/2)/DRAPE, 0, f64(n) - 1.001), clamp((z + region.size/2)/DRAPE, 0, f64(n) - 1.001)
@@ -671,8 +771,12 @@ rock_in :: #force_inline proc(y: f32, u: Under, level: int) -> Mat {
 // cells are, so its beds are merged only once they are thinner than a quarter of a cell, about
 // two pixels where that cell is in use; merged at the cell's own size, every face beyond 4 km
 // lost its upper beds and beyond 9 km was one rock.
-rock_level :: proc(cell: f64) -> int {
-	return clamp(int(math.log2(cell)) - 2, 0, ROCK_LEVELS - 1)
+rock_level :: #force_inline proc(cell: f64) -> int {
+	if cell < 8 do return 0
+	if cell < 16 do return 1
+	if cell < 32 do return 2
+	if cell < 64 do return 3
+	return ROCK_LEVELS - 1
 }
 
 // The rock at a point, as seen at a cell size.

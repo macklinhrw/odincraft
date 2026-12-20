@@ -54,6 +54,16 @@ Above :: struct {
 	pointer: [2]f32,   // where the pointer is in the picture, from 0, 0 at its top left to 1, 1
 	shown:   bool,     // it is over the world (over_world), so the block under it is marked on screen
 	under:   Pick,     // the block under it, picked through the cut (above_point)
+	// Cached ground height and pick state to avoid redundant queries when stationary.
+	cached_xz:   [2]f64,
+	cached_g:    i32,
+	has_cached:  bool,
+	pick_eye:    [3]f64,
+	pick_params: [4]f32,   // yaw, pitch, aspect, level_or_nan
+	pick_ptr:    [2]f32,
+	pick_vol:    int,
+	pick_bare:   bool,
+	pick_valid:  bool,
 	}
 
 	// Whether a point of the picture is over the world, where a click, a drag or the wheel is the
@@ -84,8 +94,17 @@ Above :: struct {
 	// The pointer has moved, or the view under it: pick the block it is on. A box being marked follows it.
 	above_point :: proc(a: ^Above, w: ^World, eye: [3]f64, pitch, aspect: f32, pointer: [2]f32) {
 	a.pointer, a.shown = pointer, over_world(pointer)
-	a.under = {}
-	if w.finest == 0 do a.under = pick(w, eye, view_ray(a.yaw, pitch, ABOVE_FOV, aspect, pointer), above_level(a), a.bare, 4*linalg.length(a.at - eye) + 600)   // from too far off for the block volume there is no block to pick (pick_far)
+	if w.finest != 0 {
+		a.under = {}
+		a.pick_valid = false
+		return
+	}
+	lvl := above_level(a)
+	params := [4]f32{a.yaw, pitch, aspect, f32(lvl)}
+	if !a.pick_valid || a.pick_eye != eye || a.pick_params != params || a.pick_ptr != pointer || a.pick_vol != w.volume || a.pick_bare != a.bare {
+		a.under = pick(w, eye, view_ray(a.yaw, pitch, ABOVE_FOV, aspect, pointer), lvl, a.bare, 4*linalg.length(a.at - eye) + 600)   // from too far off for the block volume there is no block to pick (pick_far)
+		a.pick_eye, a.pick_params, a.pick_ptr, a.pick_vol, a.pick_bare, a.pick_valid = eye, params, pointer, w.volume, a.bare, true
+	}
 	if a.marking && a.shown && a.under.ok do a.mark[1] = a.under.block
 	}
 
@@ -133,7 +152,11 @@ above_update :: proc(a: ^Above, dt: f64, pan: [2]f32, turn, tilt, zoom: f32, fas
 	a.yaw += turn*1.6*f32(dt)
 	a.tilt = clamp(a.tilt + tilt*1.2*f32(dt), TILT_MIN, math.PI/2)
 	a.span = clamp(a.span*math.exp(f64(zoom)*1.8*dt), SPAN_MIN, SPAN_MAX)
-	ground := ground_top(a.at.x, a.at.z)
+	ground := a.cached_g
+	if !a.has_cached || a.at.xz != a.cached_xz {
+		ground = ground_top(a.at.x, a.at.z)
+		a.cached_xz, a.cached_g, a.has_cached = a.at.xz, ground, true
+	}
 	if a.follow do a.level = ground + HEADROOM
 	y := f64(min(ground, a.level) if a.cut else ground)
 	a.at.y = y if !a.settled || abs(y - a.at.y) < 1e-6 else a.at.y + (y - a.at.y)*min(1, 10*dt)   // eased, so a cliff under the middle does not throw the view
@@ -175,9 +198,29 @@ Pick :: struct {
 // it passes through leaves. Later steps mark ground to dig and build through this.
 pick :: proc(w: ^World, eye: [3]f64, dir: [3]f32, level: f64, bare: bool, reach: f64) -> (p: Pick) {
 	from := 0.0
-	if eye.y > level {
+	ceil_y := level
+	if w.volume_hi > min(i32) && f64(w.volume_hi + 1) < ceil_y do ceil_y = f64(w.volume_hi + 1)
+	if eye.y > ceil_y {
 		if dir.y >= 0 do return
-		from = (eye.y - level)/f64(-dir.y) + 1e-3
+		from = (eye.y - ceil_y)/f64(-dir.y) + 1e-3
+	}
+	// Clip ray entry to the loaded level-0 ring XZ bounds so high-altitude rays skip empty air in O(1).
+	if w.started && w.finest == 0 {
+		rx0, rx1 := f64((w.center[0].x - RADIUS - 1)*CHUNK), f64((w.center[0].x + RADIUS + 2)*CHUNK)
+		rz0, rz1 := f64((w.center[0].y - RADIUS - 1)*CHUNK), f64((w.center[0].y + RADIUS + 2)*CHUNK)
+		t0, t1 := from, reach
+		if abs(dir.x) > 1e-8 {
+			a, b := (rx0 - eye.x)/f64(dir.x), (rx1 - eye.x)/f64(dir.x)
+			if a > b do a, b = b, a
+			t0, t1 = max(t0, a), min(t1, b)
+		} else if eye.x < rx0 || eye.x > rx1 do return
+		if abs(dir.z) > 1e-8 {
+			a, b := (rz0 - eye.z)/f64(dir.z), (rz1 - eye.z)/f64(dir.z)
+			if a > b do a, b = b, a
+			t0, t1 = max(t0, a), min(t1, b)
+		} else if eye.z < rz0 || eye.z > rz1 do return
+		if t0 > t1 do return
+		if t0 > from + 1 do from = t0 - 1
 	}
 	origin := eye + [3]f64{f64(dir.x), f64(dir.y), f64(dir.z)}*from
 	cell := [3]i32{i32(math.floor(origin.x)), i32(math.floor(origin.y)), i32(math.floor(origin.z))}

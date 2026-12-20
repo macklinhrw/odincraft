@@ -1,5 +1,6 @@
 package main
 
+import "base:intrinsics"
 import "core:fmt"
 import "core:math"
 import "core:slice"
@@ -11,24 +12,47 @@ import "core:strings"
 // How steep the land came out: the share of land steeper than 45° and the median slope,
 // each cell taken by its steepest neighbour, and the tallest face, followed down the
 // drainage while it stays steeper than 45°.
-land_stats :: proc(g: ^Grid) {
+land_stats :: proc(g: ^Grid) #no_bounds_check {
+	if quiet {
+		free_all(context.temp_allocator)
+		return
+	}
 	n := g.n
-	slopes := make([dynamic]f32, context.temp_allocator)
+	dm := fast_div_make(n)
+	slopes := make([dynamic]f32, 0, len(g.order), context.temp_allocator)
+	drop := make([]f32, n*n, context.temp_allocator)
+	foot_cell := make([]i32, n*n, context.temp_allocator)
 	face, top, foot, steep := f32(0), 0, 0, 0
 	kinds: [Mat]int
+	d_orth, d_diag := g.d, g.d*math.SQRT_TWO
+	z_raw := raw_data(g.z)
+	next_raw := raw_data(g.next)
+	nlen_raw := raw_data(g.next_len)
+	ahead := [8]int{1, -1, n, -n, n + 1, -n + 1, n - 1, -n - 1}
 	for ci in g.order {
 		c := int(ci)
-		kinds[rock_in(g.z[c] - 0.5, grid_under(g, c), ROCK_SIM)] += 1
-		if c%n == 0 || c/n == 0 || c%n == n - 1 || c/n == n - 1 do continue
+		zc := z_raw[c]
+		kinds[rock_in(zc - 0.5, grid_under(g, c), ROCK_SIM)] += 1
+		r := next_raw[c]
+		foot_cell[c] = ci
+		if r >= 0 {
+			ri := int(r)
+			run := nlen_raw[c] if nlen_raw != nil else span(g, c, ri)
+			if (zc - z_raw[ri])/run >= 1 {
+				drop[c] = drop[ri] + (zc - z_raw[ri])
+				foot_cell[c] = foot_cell[ri]
+			}
+		}
+		x, y := fast_divmod(c, dm)
+		if x == 0 || y == 0 || x == n - 1 || y == n - 1 do continue
 		most: f32
-		for o in OFFSETS do most = max(most, (g.z[c] - max(g.z[c + o.y*n + o.x], 0))/(g.d*math.sqrt(f32(o.x*o.x + o.y*o.y))))
+		for k in 0..<8 {
+			denom := d_orth if k < 4 else d_diag
+			most = max(most, (zc - max(z_raw[c + ahead[k]], 0))/denom)
+		}
 		append(&slopes, most)
 		if most > 1 do steep += 1
-		drop, at := f32(0), c
-		for ; g.next[at] >= 0 && (g.z[at] - g.z[g.next[at]])/span(g, at, int(g.next[at])) >= 1; at = int(g.next[at]) {
-			drop += g.z[at] - g.z[g.next[at]]
-		}
-		if drop > face do face, top, foot = drop, c, at
+		if drop[c] > face do face, top, foot = drop[c], c, int(foot_cell[c])
 	}
 	at :: proc(g: ^Grid, c: int) -> [3]f32 { return {(f32(c%g.n) + 0.5)*g.d - f32(region.size/2), g.z[c], (f32(c/g.n) + 0.5)*g.d - f32(region.size/2)} }
 	fmt.printfln("steeper than 45°: %.1f%% of land; median slope %.0f°; tallest face %.0f m, from %.0f to %.0f",
@@ -44,28 +68,67 @@ land_stats :: proc(g: ^Grid) {
 // taken the same way, with the real high islands' range beside each. Slope is by central
 // differences on land whose eight neighbours are land; a crest is such a cell steeper than 5°
 // that nothing drains into; a shore cell is land beside the sea.
-land_figures :: proc(g: ^Grid) {
+land_figures :: proc(g: ^Grid) #no_bounds_check {
 	n := g.n
+	dm := fast_div_make(n)
 	coast := make([]bool, n*n, context.temp_allocator)   // within 100 m of the sea
 	lists: [5][dynamic]f32   // height within 100 m of a shore cell, slope near the sea, crest fall, height above the stream, within 50 m of a shore cell
 	for &l in lists do l = make([dynamic]f32, context.temp_allocator)
+	sea_raw := raw_data(g.sea)
+	z_raw := raw_data(g.z)
+	coast_raw := raw_data(coast)
+	eight :: #force_inline proc(s: [^]bool, c: int) -> u64 #no_bounds_check { return intrinsics.unaligned_load((^u64)(&s[c])) }
 	for y in 8..<n - 8 {
-		for x in 8..<n - 8 {
-			c := y*n + x
+		row := y*n
+		for x := 8; x < n - 8; {
+			c := row + x
+			if x + 8 <= n - 8 {
+				cur := eight(sea_raw, c)
+				if cur == 0 || cur == 0x0101010101010101 {
+					or_all := eight(sea_raw, c - n - 1) | eight(sea_raw, c - n) | eight(sea_raw, c - n + 1) |
+						eight(sea_raw, c - 1) | eight(sea_raw, c + 1) |
+						eight(sea_raw, c + n - 1) | eight(sea_raw, c + n) | eight(sea_raw, c + n + 1)
+					and_all := eight(sea_raw, c - n - 1) & eight(sea_raw, c - n) & eight(sea_raw, c - n + 1) &
+						eight(sea_raw, c - 1) & eight(sea_raw, c + 1) &
+						eight(sea_raw, c + n - 1) & eight(sea_raw, c + n) & eight(sea_raw, c + n + 1)
+					if (cur == 0 && or_all == 0) || (cur == 0x0101010101010101 && and_all == 0x0101010101010101) {
+						x += 8
+						continue
+					}
+				}
+			}
+			sc := sea_raw[c]
 			beside := false
-			for o in OFFSETS do beside ||= g.sea[c + o.y*n + o.x] != g.sea[c]
-			if !beside do continue
-			top: [2]f32
-			for dy in -6..=6 do for dx in -6..=6 {
-				d := dx*dx + dy*dy
-				k := c + dy*n + dx
-				if g.sea[c] && d <= 39 do coast[k] = true
-				if !g.sea[c] && !g.sea[k] && d <= 36 do top = {max(top[0], g.z[k]), max(top[1], g.z[k] if d <= 9 else 0)}
+			for o in OFFSETS do beside ||= sea_raw[c + o.y*n + o.x] != sc
+			if beside {
+				if sc {
+					for dy in -6..=6 {
+						dy2 := dy*dy
+						crow := c + dy*n
+						for dx in -6..=6 do if dx*dx + dy2 <= 39 do coast_raw[crow + dx] = true
+					}
+				} else {
+					top0, top1 := f32(0), f32(0)
+					for dy in -6..=6 {
+						dy2 := dy*dy
+						crow := c + dy*n
+						for dx in -6..=6 {
+							d := dx*dx + dy2
+							if d <= 36 {
+								k := crow + dx
+								if !sea_raw[k] {
+									zk := z_raw[k]
+									top0 = max(top0, zk)
+									if d <= 9 do top1 = max(top1, zk)
+								}
+							}
+						}
+					}
+					append(&lists[0], top0)
+					append(&lists[4], top1)
+				}
 			}
-			if !g.sea[c] {
-				append(&lists[0], top[0])
-				append(&lists[4], top[1])
-			}
+			x += 1
 		}
 	}
 	// Crests and the height above the nearest stream as the real islands were measured, every cell's
@@ -80,18 +143,23 @@ land_figures :: proc(g: ^Grid) {
 			above[c] = 0 if area[c] >= CHANNEL_AREA || r == SINK else g.z[c] if r < 0 else g.z[c] - g.z[r] + above[r]
 		}
 	}
+	tan60 := math.tan(math.to_radians(f32(60)))
+	tan5 := math.tan(math.to_radians(f32(5)))
+	cell_area_lim := g.d*g.d*1.01
+	slope_raw := raw_data(land.slope)
+	area_raw := raw_data(area)
+	above_raw := raw_data(above)
 	low, steep, inner := 0, 0, 0
 	for ci in g.order {
 		c := int(ci)
-		append(&lists[3], above[c])
-		if g.z[c] < 50 do low += 1
-		sea := false
-		for o in OFFSETS do sea ||= g.sea[c + o.y*n + o.x]
-		if sea do continue
+		append(&lists[3], above_raw[c])
+		if z_raw[c] < 50 do low += 1
+		if beside_sea(g.sea, c, n) do continue
 		inner += 1
-		if land.slope[c] > math.tan(math.to_radians(f32(60))) do steep += 1
-		if coast[c] do append(&lists[1], land.slope[c])
-		if area[c] <= g.d*g.d*1.01 && land.slope[c] > math.tan(math.to_radians(f32(5))) do append(&lists[2], g.z[c] - (g.z[c - 1] + g.z[c + 1] + g.z[c - n] + g.z[c + n])/4)
+		sc := slope_raw[c]
+		if sc > tan60 do steep += 1
+		if coast_raw[c] do append(&lists[1], sc)
+		if area_raw[c] <= cell_area_lim && sc > tan5 do append(&lists[2], z_raw[c] - (z_raw[c - 1] + z_raw[c + 1] + z_raw[c - n] + z_raw[c + n])/4)
 	}
 	median :: proc(l: [dynamic]f32) -> f32 { return middle(l[:]) }
 	rising := 0
@@ -114,15 +182,23 @@ land_figures :: proc(g: ^Grid) {
 	for c in 0..<n*n do live[c], livable = land.live[c] > 0, livable + int(land.live[c] > 0)
 	_, patch := patches(n, live, 1)
 	open := sea_table(g)
-	for y in 16..<n - 16 {
-		for x in 16..<n - 16 {
-			c := y*n + x
-			if g.sea[c] || g.z[c] >= 5 || share(open, n, x, y, int(500/g.d)) >= 1.0/3 do continue
-			beside, behind := false, false
-			for o in OFFSETS do beside ||= g.sea[c + o.y*n + o.x]
-			for dy in -6..=6 do for dx in -6..=6 do behind ||= dx*dx + dy*dy <= 36 && live[c + dy*n + dx]
-			landing[c] = beside && behind
+	r_500 := int(500/g.d)
+	for ci in g.order {
+		c := int(ci)
+		if z_raw[c] >= 5 || !beside_sea(g.sea, c, n) do continue
+		x, y := fast_divmod(c, dm)
+		if x < 16 || y < 16 || x >= n - 16 || y >= n - 16 do continue
+		if share(open, n, x, y, r_500) >= 1.0/3 do continue
+		behind := false
+		search: for dy in -6..=6 {
+			dy2 := dy*dy
+			crow := c + dy*n
+			for dx in -6..=6 do if dx*dx + dy2 <= 36 && live[crow + dx] {
+				behind = true
+				break search
+			}
 		}
+		landing[c] = behind
 	}
 	_, landings := patches(n, landing, 3)
 
@@ -135,21 +211,27 @@ land_figures :: proc(g: ^Grid) {
 	for v in region.vents do sinks ||= v.fallen
 	if !sinks do for c in g.order do hollow = max(hollow, g.fill[c] - g.z[c])
 	else {
-		fill, next, area, order := slice.clone(g.fill, context.temp_allocator), slice.clone(g.next, context.temp_allocator), slice.clone(g.area, context.temp_allocator), slice.clone(g.order[:], context.temp_allocator)
+		fill, next, area_s, order := slice.clone(g.fill, context.temp_allocator), slice.clone(g.next, context.temp_allocator), slice.clone(g.area, context.temp_allocator), slice.clone(g.order[:], context.temp_allocator)
 		for &v in region.vents do v.fallen = false
 		route(g)
 		for c in g.order do hollow = max(hollow, g.fill[c] - g.z[c])
 		for &v in region.vents do v.fallen = v.crater > 0
-		copy(g.fill, fill); copy(g.next, next); copy(g.area, area); copy(g.order[:], order)
+		copy(g.fill, fill); copy(g.next, next); copy(g.area, area_s); copy(g.order[:], order)
 	}
 	// The streams as the real islands' were measured: every cell draining CHANNEL_AREA or more, each
 	// step down a cell or a diagonal long, and the largest basin whose water reaches the sea.
 	stream, basin: f32
 	for ci in g.order {
 		c, r := int(ci), int(g.next[ci])
-		if r == -1 do basin = max(basin, area[c])
-		if area[c] < CHANNEL_AREA do continue
-		stream += g.d*(math.SQRT_TWO if r >= 0 && r%n != c%n && r/n != c/n else 1)
+		if r == -1 do basin = max(basin, area_raw[c])
+		if area_raw[c] < CHANNEL_AREA do continue
+		diag := false
+		if r >= 0 {
+			cx, cy := fast_divmod(c, dm)
+			rx, ry := fast_divmod(r, dm)
+			diag = rx != cx && ry != cy
+		}
+		stream += g.d*(math.SQRT_TWO if diag else 1)
 	}
 	streams := fmt.tprintf("  streams draining over %.2f km² %s km per km²; the largest basin at the sea %s km²", f32(CHANNEL_AREA)/1e6,
 		against(8, stream/1000/(f32(len(g.order))*g.d*g.d/1e6), "%.2f", 0.2), against(9, basin/1e6, "%.1f", 1))
@@ -159,7 +241,7 @@ land_figures :: proc(g: ^Grid) {
 }
 
 // A material's colour as the map shows it.
-map_colour :: proc(m: Mat) -> [3]f32 {
+map_colour :: #force_inline proc(m: Mat) -> [3]f32 {
 	c := MATERIALS[m].colour
 	c = {math.sqrt(c.r), math.sqrt(c.g), math.sqrt(c.b)}*1.2
 	grey := (c.r + c.g + c.b)/3
@@ -182,65 +264,142 @@ land_map :: proc(path, overlay: string) {
 	}
 	pixels := make([]u8, SIZE*SIZE*4)
 	defer delete(pixels)
-	for py in 0..<SIZE {
-		for px in 0..<SIZE {
-			x, z := (f64(px) + 0.5)*region.size/SIZE - region.size/2, (f64(py) + 0.5)*region.size/SIZE - region.size/2
-			h := land_at(land.z[0], land.n, x, z)
-			gx := land_at(land.z[0], land.n, x + 8, z) - land_at(land.z[0], land.n, x - 8, z)
-			gz := land_at(land.z[0], land.n, x, z + 8) - land_at(land.z[0], land.n, x, z - 8)
-			shade := clamp(0.75 + 0.9*(-gx - gz)/16, 0.25, 1.3)
-			col: [3]f32
-			if h <= 0 {
-				col = math.lerp([3]f32{0.35, 0.62, 0.80}, [3]f32{0.08, 0.22, 0.42}, clamp(-h/30, 0, 1))
-			} else {
-				if paint != nil {
-					p := point_at(x, z, 8) if field in GROUND_FIELDS else Point{x = x, z = z, cell = 8}
-					v := paint.at(&p)
-					switch paint.paint {
-					case .Kinds: col = map_colour(Mat(v))*shade
-					case .Soils: col = SOILS[int(v)].colour*shade
-					case .Plants: col = COMMUNITIES[Community_Kind(v)].colour*shade
-					case .Floras: col = FLORAS[int(v)].colour*shade
-					case .Zones: col = ZONES[int(v)].colour*shade
-					case .Wheel:
-						a := math.to_radians(v)
-						col = math.lerp([3]f32{0.6, 0.6, 0.6}, 0.55 + 0.4*[3]f32{math.cos(a), math.cos(a - 2.1), math.cos(a + 2.1)}, clamp(land_at(land.slope, land.n, x, z)/0.2, 0, 1))*shade
-					case .Log:  col = math.lerp(paint.from_colour, paint.to_colour, clamp((math.log10(v) - paint.lo)/(paint.hi - paint.lo), 0, 1))*shade
-					case .Ramp: col = math.lerp(paint.from_colour, paint.to_colour, clamp((v - paint.lo)/(paint.hi - paint.lo), 0, 1))*shade
-					}
-				} else {
-					// Green at the sea, tan at 200 m, brown at 500 and pale only near 1,000, so that
-					// the height of a high island still reads.
-					t := math.sqrt(clamp(h/1000, 0, 1))
-					col = math.lerp(math.lerp([3]f32{0.42, 0.60, 0.30}, [3]f32{0.66, 0.58, 0.38}, clamp(t*2.2, 0, 1)), [3]f32{0.52, 0.42, 0.34}, clamp(t*3.3 - 1.45, 0, 1))
-					col = math.lerp(col, [3]f32{0.90, 0.89, 0.86}, clamp(t*4 - 3, 0, 1))*shade
-					// Rock shows where the ground is too steep to hold soil, as on the ground.
-					bed := rock(x, f64(h) - 0.5, z, 8)
-					bare := smoothstep(0.85, 1.15, land_at(land.slope, land.n, x, z)/SOIL_HOLDS)
-					col = math.lerp(col, map_colour(bed)*shade, 0.8*bare)
-					// A slide's debris is tinted ochre and its scar pale.
-					if s := land_at(land.slid, land.n, x, z); abs(s) > 0.5 do col = math.lerp(col, ([3]f32{0.80, 0.50, 0.20} if s > 0 else {0.90, 0.88, 0.84})*shade, f32(0.5))
-					// Colour the wet ground by the community that took it.
-					if k := land.community[land_cell(x, z)]; k != 255 && Community_Kind(k) in WETLANDS do col = math.lerp(col, COMMUNITIES[Community_Kind(k)].colour*shade, f32(0.6))
-				}
-				if r, near := river_near(f32(x), f32(z)); near && r.d < max(r.half, 4) do col = {0.10, 0.30, 0.75}
-				else if near && r.d < r.bed do col = [3]f32{0.78, 0.76, 0.70}*shade   // the bed of stones round the water
-				if lake := lake_near(x, z); lake != nil && h < lake.level do col = {0.10, 0.30, 0.75}
-				if trail_near(x, z) < 4.5 do col = {0.65, 0.10, 0.05}
-				if k := trails.ford[land_cell(x, z)]; k > 0 && math.hypot(x - region.features[k - 1].at.x, z - region.features[k - 1].at.y) < 14 do col = {1, 1, 1}
-			}
-			// The shore as the ground has it (waters_edge, gen.odin): sand, stones and the rock
-			// platform in their own colours where they stand over the sea, and the stacks.
-			if _, fan := fan_at(x, z); paint == nil && (land_at(land.surf, land.n, x, z) > 0.01 || fan > 0) {
-				p := point_at(x, z, 8)
-				if w := SURFACES[surface_row(&p)].host; p.h > 0 && len(w) > 0 && (w[0].field == .Beach || w[0].field == .Surf || w[0].field == .Fan) || p.steep == 3 {
-					_, m, _ := surface_at(x, z, 8)
-					col = map_colour(m)*shade
+	// When region.size == 8192, pixel spacing is exactly 8 m so gx/gz can reuse cached heights.
+	heights: []f32
+	if region.size == f64(SIZE*8) {
+		heights = make([]f32, (SIZE + 2)*(SIZE + 2))
+		H_Ctx :: struct { heights: []f32 }
+		hctx := H_Ctx{heights}
+		shared(SIZE + 2, 32, &hctx, proc(hc: ^H_Ctx, lo, hi: int) {
+			n, half := land.n, region.size/2
+			#no_bounds_check for py in lo..<hi {
+				z := (f64(py - 1) + 0.5)*8 - half
+				row := py*(SIZE + 2)
+				for px in 0..<SIZE + 2 {
+					x := (f64(px - 1) + 0.5)*8 - half
+					hc.heights[row + px] = land_at(land.z[0], n, x, z)
 				}
 			}
-			for k in 0..<3 do pixels[(py*SIZE + px)*4 + k] = u8(clamp(col[k], 0, 1)*255)
-		}
+		})
 	}
+	defer delete(heights)
+
+	Map_Ctx :: struct {
+		pixels:  []u8,
+		heights: []f32,
+		paint:   ^Field_Info,
+		field:   Field,
+	}
+	mctx := Map_Ctx{pixels = pixels, heights = heights, paint = paint, field = field}
+	shared(SIZE, 32, &mctx, proc(mc: ^Map_Ctx, lo, hi: int) {
+		pixels := raw_data(mc.pixels)
+		heights := mc.heights
+		paint := mc.paint
+		field := mc.field
+		n := land.n
+		size, half := region.size, region.size/2
+		step_m := size/SIZE
+		#no_bounds_check for py in lo..<hi {
+			z := (f64(py) + 0.5)*step_m - half
+			hrow := (py + 1)*(SIZE + 2)
+			for px in 0..<SIZE {
+				x := (f64(px) + 0.5)*step_m - half
+				h := heights[hrow + px + 1] if len(heights) > 0 else land_at(land.z[0], n, x, z)
+				shade: f32
+				has_shade := false
+				col: [3]f32
+				if h <= 0 {
+					col = math.lerp([3]f32{0.35, 0.62, 0.80}, [3]f32{0.08, 0.22, 0.42}, clamp(-h/30, 0, 1))
+				} else {
+					gx, gz: f32
+					if len(heights) > 0 {
+						gx = heights[hrow + px + 2] - heights[hrow + px]
+						gz = heights[hrow + (SIZE + 2) + px + 1] - heights[hrow - (SIZE + 2) + px + 1]
+					} else {
+						gx = land_at(land.z[0], n, x + 8, z) - land_at(land.z[0], n, x - 8, z)
+						gz = land_at(land.z[0], n, x, z + 8) - land_at(land.z[0], n, x, z - 8)
+					}
+					shade = clamp(0.75 + 0.9*(-gx - gz)/16, 0.25, 1.3)
+					has_shade = true
+					if paint != nil {
+						p := point_at(x, z, 8) if field in GROUND_FIELDS else Point{x = x, z = z, cell = 8}
+						v := paint.at(&p)
+						switch paint.paint {
+						case .Kinds: col = map_colour(Mat(v))*shade
+						case .Soils: col = SOILS[int(v)].colour*shade
+						case .Plants: col = COMMUNITIES[Community_Kind(v)].colour*shade
+						case .Floras: col = FLORAS[int(v)].colour*shade
+						case .Zones: col = ZONES[int(v)].colour*shade
+						case .Wheel:
+							a := math.to_radians(v)
+							col = math.lerp([3]f32{0.6, 0.6, 0.6}, 0.55 + 0.4*[3]f32{math.cos(a), math.cos(a - 2.1), math.cos(a + 2.1)}, clamp(land_at(land.slope, n, x, z)/0.2, 0, 1))*shade
+						case .Log:  col = math.lerp(paint.from_colour, paint.to_colour, clamp((math.log10(v) - paint.lo)/(paint.hi - paint.lo), 0, 1))*shade
+						case .Ramp: col = math.lerp(paint.from_colour, paint.to_colour, clamp((v - paint.lo)/(paint.hi - paint.lo), 0, 1))*shade
+						}
+					} else {
+						// Green at the sea, tan at 200 m, brown at 500 and pale only near 1,000, so that
+						// the height of a high island still reads.
+						t := math.sqrt(clamp(h/1000, 0, 1))
+						col = math.lerp(math.lerp([3]f32{0.42, 0.60, 0.30}, [3]f32{0.66, 0.58, 0.38}, clamp(t*2.2, 0, 1)), [3]f32{0.52, 0.42, 0.34}, clamp(t*3.3 - 1.45, 0, 1))
+						col = math.lerp(col, [3]f32{0.90, 0.89, 0.86}, clamp(t*4 - 3, 0, 1))*shade
+						// Rock shows where the ground is too steep to hold soil, as on the ground.
+						if bare := smoothstep(0.85, 1.15, land_at(land.slope, n, x, z)/SOIL_HOLDS); bare > 0 {
+							bed := rock(x, f64(h) - 0.5, z, 8)
+							col = math.lerp(col, map_colour(bed)*shade, 0.8*bare)
+						}
+						// A slide's debris is tinted ochre and its scar pale.
+						if s := land_at_nonzero(land.slid, n, x, z); abs(s) > 0.5 do col = math.lerp(col, ([3]f32{0.80, 0.50, 0.20} if s > 0 else {0.90, 0.88, 0.84})*shade, f32(0.5))
+						// Colour the wet ground by the community that took it.
+						if k := land.community[land_cell(x, z)]; k != 255 && Community_Kind(k) in WETLANDS do col = math.lerp(col, COMMUNITIES[Community_Kind(k)].colour*shade, f32(0.6))
+					}
+					if r, near := river_near(f32(x), f32(z)); near && r.d < max(r.half, 4) do col = {0.10, 0.30, 0.75}
+					else if near && r.d < r.bed do col = [3]f32{0.78, 0.76, 0.70}*shade   // the bed of stones round the water
+					if lake := lake_near(x, z); lake != nil && h < lake.level do col = {0.10, 0.30, 0.75}
+					if trail_near(x, z) < 4.5 do col = {0.65, 0.10, 0.05}
+					if k := trails.ford[land_cell(x, z)]; k > 0 && math.hypot(x - region.features[k - 1].at.x, z - region.features[k - 1].at.y) < 14 do col = {1, 1, 1}
+				}
+				// The shore as the ground has it (waters_edge, gen.odin): sand, stones and the rock
+				// platform in their own colours where they stand over the sea, and the stacks.
+				if paint == nil {
+					_, fan := fan_at(x, z)
+					if fan > 0 || land_at_nonzero(land.surf, n, x, z) > 0.01 {
+						p := point_at(x, z, 8)
+						row := surface_row(&p)
+						if w := SURFACES[row].host; p.h > 0 && len(w) > 0 && (w[0].field == .Beach || w[0].field == .Surf || w[0].field == .Fan) || p.steep == 3 {
+							if !has_shade {
+								gx, gz: f32
+								if len(heights) > 0 {
+									gx = heights[hrow + px + 2] - heights[hrow + px]
+									gz = heights[hrow + (SIZE + 2) + px + 1] - heights[hrow - (SIZE + 2) + px + 1]
+								} else {
+									gx = land_at(land.z[0], n, x + 8, z) - land_at(land.z[0], n, x - 8, z)
+									gz = land_at(land.z[0], n, x, z + 8) - land_at(land.z[0], n, x, z - 8)
+								}
+								shade = clamp(0.75 + 0.9*(-gx - gz)/16, 0.25, 1.3)
+							}
+							m := SURFACES[row].brings
+							if row == len(SURFACES) - 1 {
+								k, _ := community_at(x, z, 8)
+								m = COMMUNITIES[k].cover
+							}
+							if m == .Air do m = p.cover if p.cover != .Air else block_rock(p.h - 0.5, p.under, rock_level(8))
+							if m == .Sand || m == .Shingle {
+								source := p.under
+								if source.narrow do source.roof = NO_ROOF
+								m = shore_of(m, rock_in(p.h - p.laid - 0.5, source, rock_level(8)))
+							}
+							if m == .Gravel && len(land.pebble) > 0 do if k := land.pebble[land_cell(x, z)]; k != .Air do m = FORMS[k].gravel
+							col = map_colour(m)*shade
+						}
+					}
+				}
+				off := (py*SIZE + px)*4
+				pixels[off]     = u8(clamp(col[0], 0, 1)*255)
+				pixels[off + 1] = u8(clamp(col[1], 0, 1)*255)
+				pixels[off + 2] = u8(clamp(col[2], 0, 1)*255)
+			}
+		}
+	})
 	// A key to a field painted on a ramp, its name and span from one colour to the other, and the wind.
 	if paint != nil && (paint.paint == .Ramp || paint.paint == .Log) {
 		for py in SIZE - 36..<SIZE - 24 do for px in 20..<276 {

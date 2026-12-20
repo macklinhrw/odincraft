@@ -78,7 +78,7 @@ sound :: proc(a, b: [2]f64, low: [2]f32) -> (s: Strait) {
 	s.gap = f32(l/1000)
 	for k in 0..<n {
 		p := a + (b - a)*(f64(k) + 0.5)/f64(n)
-		d := world_at(p.x, p.y).depth
+		d := known_depth_at(known_point(p.x, p.y))
 		s.deepest = max(s.deepest, d)
 		for r, j in low do if d > r do s.open[j] += s.gap/f32(n)
 	}
@@ -101,8 +101,15 @@ arrivals_make :: proc() {
 	coast, straits := make([]Strait, n, context.temp_allocator), make([]Strait, n*n, context.temp_allocator)
 	for i in 0..<n {
 		o, near := middle(i), continent.coast[0]
-		for c in continent.coast[:len(continent.coast) - 1] do if math.hypot(c.x - o.x, c.y - o.y) < math.hypot(near.x - o.x, near.y - o.y) do near = c
-		l := math.hypot(near.x - o.x, near.y - o.y)
+		best_d2 := (near.x - o.x)*(near.x - o.x) + (near.y - o.y)*(near.y - o.y)
+		best_d := math.hypot(near.x - o.x, near.y - o.y)
+		for c in continent.coast[1:len(continent.coast) - 1] {
+			dx, dy := c.x - o.x, c.y - o.y
+			if d2 := dx*dx + dy*dy; d2 <= best_d2 {
+				if d := math.hypot(dx, dy); d < best_d do near, best_d, best_d2 = c, d, d2
+			}
+		}
+		l := best_d
 		coast[i] = sound(o + (near - o)*min(ASHORE*archipelago[i].size/l, 1), near, {low[i], low[i]})
 		for j in i + 1..<n {
 			d := math.hypot(middle(j).x - o.x, middle(j).y - o.y)

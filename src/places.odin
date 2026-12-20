@@ -88,14 +88,42 @@ places_make :: proc() {
 	rock_at :: proc(c: int, y: f32) -> Mat { return rock_in(y, grid_under(land.grid, c), ROCK_SIM) }
 
 	// The survey: each community, rock and soil, its share of the land and the squares it is in.
-	for ci in g.order {
-		c := int(ci)
-		sq := u64(1) << uint(min(c/n*int(g.d)/1024, 7)*8 + min(c%n*int(g.d)/1024, 7))   // 8 km of squares; a larger region folds its edge in
-		p := Point{x = middle_of(g, c).x, z = middle_of(g, c).y, cell = LAND_CELL}
-		soil, _ := soil_at(&p)
-		for t in ([]^Tally{&survey.plants[Community_Kind(land.community[c])], &survey.rocks[rock_at(c, g.z[c] - 0.5)], &survey.soils[soil]}) do t.cells, t.squares = t.cells + 1, t.squares | sq
-		survey.middle += middle_of(g, c)/f64(len(g.order))
-		if g.z[c] > g.z[survey.top] do survey.top = c
+	dm := fast_div_make(n)
+	soils_surf := make([]u8, len(g.order), context.temp_allocator)
+	rocks_surf := make([]Mat, len(g.order), context.temp_allocator)
+	Surv_Ctx :: struct { g: ^Grid, dm: Fast_Div, soils: []u8, rocks: []Mat }
+	sctx := Surv_Ctx{g = g, dm = dm, soils = soils_surf, rocks = rocks_surf}
+	shared(len(g.order), 2048, &sctx, proc(sc: ^Surv_Ctx, lo, hi: int) {
+		g, dm := sc.g, sc.dm
+		d64, half := f64(g.d), region.size/2
+		z_raw := raw_data(g.z)
+		#no_bounds_check for i in lo..<hi {
+			c := int(g.order[i])
+			cx, cy := fast_divmod(c, dm)
+			p := Point{x = (f64(cx) + 0.5)*d64 - half, z = (f64(cy) + 0.5)*d64 - half, cell = LAND_CELL}
+			soil, _ := soil_at(&p)
+			sc.soils[i] = u8(soil)
+			sc.rocks[i] = rock_in(z_raw[c] - 0.5, grid_under(g, c), ROCK_SIM)
+		}
+	})
+	{
+		gd_i := int(g.d)
+		d64, half := f64(g.d), region.size/2
+		inv_ord := 1.0/f64(len(g.order))
+		#no_bounds_check for ci, i in g.order {
+			c := int(ci)
+			cx, cy := fast_divmod(c, dm)
+			sq := u64(1) << uint(min(cy*gd_i/1024, 7)*8 + min(cx*gd_i/1024, 7))   // 8 km of squares; a larger region folds its edge in
+			pt := &survey.plants[Community_Kind(land.community[c])]
+			rt := &survey.rocks[rocks_surf[i]]
+			st := &survey.soils[soils_surf[i]]
+			pt.cells, pt.squares = pt.cells + 1, pt.squares | sq
+			rt.cells, rt.squares = rt.cells + 1, rt.squares | sq
+			st.cells, st.squares = st.cells + 1, st.squares | sq
+			at := [2]f64{(f64(cx) + 0.5)*d64 - half, (f64(cy) + 0.5)*d64 - half}
+			survey.middle += at*inv_ord
+			if g.z[c] > g.z[survey.top] do survey.top = c
+		}
 	}
 	for y in 0..<8 do for x in 0..<8 {
 		cells := 0
@@ -156,15 +184,26 @@ places_make :: proc() {
 		if drop[c] >= 25 do append(&tops, ci)
 	}
 	faces := make([dynamic]int, context.temp_allocator)
-	for len(faces) < 16 {
+	face_pos := make([dynamic][2]f64, context.temp_allocator)
+	d64_f, half_f := f64(g.d), region.size/2
+	#no_bounds_check for len(faces) < 16 {
 		best := -1
+		best_drop := f32(-1)
 		next: for t in tops {
 			c := int(t)
-			for f in faces do if math.hypot(middle_of(g, f).x - middle_of(g, c).x, middle_of(g, f).y - middle_of(g, c).y) < 400 do continue next
-			if best < 0 || drop[c] > drop[best] do best = c
+			dc := drop[c]
+			if dc <= best_drop do continue
+			cx, cy := fast_divmod(c, dm)
+			px, pz := (f64(cx) + 0.5)*d64_f - half_f, (f64(cy) + 0.5)*d64_f - half_f
+			for fp in face_pos {
+				dx, dz := fp.x - px, fp.y - pz
+				if dx*dx + dz*dz < 400*400 do continue next
+			}
+			best, best_drop = c, dc
 		}
 		if best < 0 do break
 		append(&faces, best)
+		append(&face_pos, middle_of(g, best))
 		mid := (g.z[best] + g.z[foot[best]])/2
 		add(.Face, (middle_of(g, best) + middle_of(g, int(foot[best])))/2, mid, drop[best], drop[best], -1, rock_at(best, mid),
 			fmt.aprintf("a face %.0f m tall, from %.0f m down to %.0f m", drop[best], g.z[best], g.z[foot[best]]))
@@ -198,11 +237,13 @@ places_make :: proc() {
 	// Headlands, by their height and how open they are to the swell, 600 m apart; and the oldest wood.
 	heads := make([dynamic]int, context.temp_allocator)
 	oldest := -1
-	for ci in g.order {
+	inland_raw := raw_data(land.inland)
+	#no_bounds_check for ci in g.order {
 		c := int(ci)
 		k := Community_Kind(land.community[c])
 		if (k == .Valley || k == .Slope) && (oldest < 0 || land.age[c] > land.age[oldest]) do oldest = c
-		if headland(c) < 0.55 do continue
+		// More than 48 m inland, at least 29 of 49 cells in the 7x7 square are land, so headland(c) <= 20/49 < 0.55.
+		if inland_raw[c] > 48 || headland(c) < 0.55 do continue
 		for &h in heads do if math.hypot(middle_of(g, h).x - middle_of(g, c).x, middle_of(g, h).y - middle_of(g, c).y) < 600 {
 			if g.z[c]*(1 + 2*land.swell[c]) > g.z[h]*(1 + 2*land.swell[h]) do h = c
 			c = -1
@@ -234,48 +275,68 @@ places_make :: proc() {
 	}
 	slice.sort_by(candidates[:], proc(a, b: Candidate) -> bool { return a.score > b.score })
 	builtin.resize(candidates, min(len(candidates), 48))
-	screen :: proc(x, z: f64) -> f32 {
-		c := land_cell(x, z)
-		if land.lake[c] > 0 do return region.features[land.lake[c] - 1].level
-		return max(land.z[0][c], 0) + (15*COMMUNITIES[Community_Kind(land.community[c])].density if land.community[c] != 255 && land.slope[c] < SOIL_HOLDS else 0)
+	Vis_Ctx :: struct {
+		cands:  []Candidate,
+		sin_t:  [24]f64,
+		cos_t:  [24]f64,
 	}
-	sight :: proc(e, t: [3]f64, own: f64, skyline: bool) -> (clear: f64) {   // the least the line clears by, under 3 m if it does not
-		d := t - e
-		long := math.hypot(d.x, d.z)
-		clear = 1e9
-		for s := f64(LAND_CELL); ; s += LAND_CELL {
-			if s > long - own && s < long + 32 do continue   // the place itself
-			if s >= long + 32 && !skyline do return
-			q := e + d*s/long
-			if max(abs(q.x), abs(q.z)) > region.size/2 - LAND_CELL do return
-			clear = min(clear, q.y - f64(screen(q.x, q.z)))
-			if clear < 3 do return
-		}
+	vctx := Vis_Ctx{cands = candidates[:]}
+	for a in 0..<24 {
+		bearing := f64(a)*math.PI/12
+		vctx.sin_t[a] = math.sin(bearing)
+		vctx.cos_t[a] = math.cos(bearing)
 	}
-	for &c in candidates {
-		row := PLACE_ROWS[c.kind]
-		if c.kind in ON_TOP do c.top = max(c.top, screen(c.at.x, c.at.y) + 2)
-		t := [3]f64{c.at.x, f64(c.top), c.at.y}
-		best := f64(1e9)   // none yet
-		for a in 0..<24 do for r in 0..<5 {
-			bearing, d := f64(a)*math.PI/12, 1000 + 250*f64(r)
-			x, z := c.at.x + d*math.sin(bearing), c.at.y - d*math.cos(bearing)
-			if max(abs(x), abs(z)) > region.size/2 - 64 do continue
-			e := [3]f64{x, f64(max(land.z[0][land_cell(x, z)], 0) + row.eye), z}
-			clear := sight(e, t, f64(max(row.own, c.size/2)), row.skyline)
-			if clear < 3 do continue
-			c.seen += 1.0/120
-			if v := min(clear, 100) - abs(d - 1500)/25; clear >= 15 && land.slope[land_cell(x, z)] < 0.3 && (v > best || best == 1e9) do c.view, best = e, v
+	shared(len(candidates), 1, &vctx, proc(vc: ^Vis_Ctx, lo, hi: int) {
+		screen :: #force_inline proc(x, z: f64) -> f32 #no_bounds_check {
+			c := land_cell(x, z)
+			if land.lake[c] > 0 do return region.features[land.lake[c] - 1].level
+			return max(land.z[0][c], 0) + (15*COMMUNITIES[Community_Kind(land.community[c])].density if land.community[c] != 255 && land.slope[c] < SOIL_HOLDS else 0)
 		}
-		// A place no far viewpoint sees clear, as one in a gorge, is looked at from near by: from the
-		// lowest ground 150 m off, which is down its valley, at the tree tops.
-		if best == 1e9 do for a in 0..<24 {
-			bearing := f64(a)*math.PI/12
-			x, z := c.at.x + 150*math.sin(bearing), c.at.y - 150*math.cos(bearing)
-			if h := f64(max(land.z[0][land_cell(x, z)], 0)); h < best do c.view, best = {x, h + 30, z}, h
+		sight :: proc(e, t: [3]f64, own: f64, skyline: bool) -> (clear: f64) #no_bounds_check {   // the least the line clears by, under 3 m if it does not
+			d := t - e
+			long := math.hypot(d.x, d.z)
+			rim := region.size/2 - LAND_CELL
+			clear = 1e9
+			for s := f64(LAND_CELL); ; s += LAND_CELL {
+				if s > long - own && s < long + 32 do continue   // the place itself
+				if s >= long + 32 && !skyline do return
+				q := e + d*s/long
+				if max(abs(q.x), abs(q.z)) > rim do return
+				clear = min(clear, q.y - f64(screen(q.x, q.z)))
+				if clear < 3 do return
+			}
 		}
-		if c.kind not_in ON_FOOT do c.score *= min(0.3 + 1.4*c.seen, 1)*min(c.size/SEEN_SIZE, 1)
-	}
+		rim64 := region.size/2 - 64
+		for i in lo..<hi {
+			c := &vc.cands[i]
+			row := PLACE_ROWS[c.kind]
+			if c.kind in ON_TOP do c.top = max(c.top, screen(c.at.x, c.at.y) + 2)
+			t := [3]f64{c.at.x, f64(c.top), c.at.y}
+			best := f64(1e9)   // none yet
+			own := f64(max(row.own, c.size/2))
+			for a in 0..<24 {
+				sa, ca := vc.sin_t[a], vc.cos_t[a]
+				for r in 0..<5 {
+					d := 1000 + 250*f64(r)
+					x, z := c.at.x + d*sa, c.at.y - d*ca
+					if max(abs(x), abs(z)) > rim64 do continue
+					ec := land_cell(x, z)
+					e := [3]f64{x, f64(max(land.z[0][ec], 0) + row.eye), z}
+					clear := sight(e, t, own, row.skyline)
+					if clear < 3 do continue
+					c.seen += 1.0/120
+					if v := min(clear, 100) - abs(d - 1500)/25; clear >= 15 && land.slope[ec] < 0.3 && (v > best || best == 1e9) do c.view, best = e, v
+				}
+			}
+			// A place no far viewpoint sees clear, as one in a gorge, is looked at from near by: from the
+			// lowest ground 150 m off, which is down its valley, at the tree tops.
+			if best == 1e9 do for a in 0..<24 {
+				x, z := c.at.x + 150*vc.sin_t[a], c.at.y - 150*vc.cos_t[a]
+				if h := f64(max(land.z[0][land_cell(x, z)], 0)); h < best do c.view, best = {x, h + 30, z}, h
+			}
+			if c.kind not_in ON_FOOT do c.score *= min(0.3 + 1.4*c.seen, 1)*min(c.size/SEEN_SIZE, 1)
+		}
+	})
 	slice.sort_by(candidates[:], proc(a, b: Candidate) -> bool { return a.score > b.score })
 
 	// The places: best first, each at least APART from the last, taking in what lies within GATHER.

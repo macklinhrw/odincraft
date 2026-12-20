@@ -2,9 +2,9 @@ package main
 
 import "core:math"
 import "core:os"
+import "core:slice"
 import "core:sync"
 import "core:thread"
-import sdl "vendor:sdl3"
 
 // The world the player is standing in: rings of chunks around the camera, one ring per
 // level of detail. A chunk at level L has cells of 2^L metres, so each ring reaches twice
@@ -24,19 +24,47 @@ Chunk :: struct {
 	key:                Key,
 	ready:              bool,          // has a mesh, possibly empty
 	building, dirty:    bool,
-	buffer:             ^sdl.GPUBuffer,
-	ranges:             [6][4][2]u32,  // first quad and count for each facing (+X to -Z) and part (by_face, mesh.odin)
+	child_mask:         u8,            // quarters not covered by a ready finer chunk (1 for level 0)
+	ready_idx:          int,           // index in World.ready_list / cull_list, or -1
+	l0_idx:             int,           // index in World.l0_list (level 0 only), or -1
+	quad_span:          Page_Span,     // pages in Gpu.terrain_arena
+	ranges:             [4][6][2]u32,  // first quad and count for each part and facing (+X to -Z) (by_face, mesh.odin)
+	leaf_first:         u32,           // contiguous start of outer + inner leaves (parts 1 & 2, level 0)
+	leaf_count:         u32,           // total leaf quads (parts 1 & 2, level 0)
 	y_base, y_lo, y_hi: i32,           // mesh origin and vertical extent, metres
 	blocks:             []Mat,         // level 0 only: the block volume, for collision and edits
 	h:                  i32,           // layers in blocks
 	under:              []Under,       // level 0 only: what lies under each column, for the rock below the layers kept (under_rock)
-	water:              ^sdl.GPUBuffer, // level 0 only: the water surface, built in water.odin
+	water_span:         Page_Span,     // level 0 only: pages in Gpu.water_arena
 	water_count:        u32,
 	calm:               bool,          // level 0 only: its water is calm open sea, drawn as one quad (water_calm)
 	plants:             []Quad,        // level 0 only: the ground plants (plants.odin), all of them
-	plant_buf:          ^sdl.GPUBuffer, // and those drawn: all but any the water has drowned
+	plant_span:         Page_Span,     // pages in Gpu.plant_arena for undrowned plants
 	plant_count:        u32,
 	drowned:            int,
+	cap_span:           Page_Span,     // level 0 only: pages in Gpu.cap_arena for cut cap faces
+	cap_count:          u32,
+	cap_level:          i32,           // cut level last built for this chunk (min(i32) = unbuilt)
+	cap_bare:           bool,
+	cap_ver, cap_built: int,           // incremented whenever blocks change, so caps rebuild incrementally
+}
+
+// Compact cache-line-packed culling metadata kept in lockstep with World.ready_list (32 bytes).
+Cull_Entry :: struct {
+	wx, wz:     i32,   // world origin in metres
+	size:       i32,   // chunk width in metres (CHUNK << level)
+	y_lo, y_hi: i32,   // vertical bounds in metres
+	quad_base:  u32,   // base quad index in Gpu.terrain_arena
+	quad_count: u32,   // number of arena pages (>0 means has geometry)
+	level:      u8,
+	child_mask: u8,
+	_pad:       u16,
+}
+
+Shadow_Dirty_Box :: struct {
+	cx, cy, cz: f64,   // centre of changed chunk in world metres
+	half_xz:    f64,   // half-extent in X and Z (and generous diagonal radius)
+	half_y:     f64,
 }
 
 Job :: struct { key: Key, edits: []Edit, urgent: bool, flood: f32 }
@@ -44,7 +72,7 @@ Job :: struct { key: Key, edits: []Edit, urgent: bool, flood: f32 }
 Built :: struct {
 	key:                Key,
 	quads, plants:      []Quad,
-	ranges:             [6][4][2]u32,
+	ranges:             [4][6][2]u32,
 	y_base, y_lo, y_hi: i32,
 	blocks:             []Mat,
 	h:                  i32,
@@ -55,8 +83,14 @@ Built :: struct {
 
 World :: struct {
 	flood: f32, // fraction of seasonal rise on the selected day
-	chunks:  map[Key]^Chunk,
-	edits:   map[Key][dynamic]Edit,   // by level-0 chunk
+	chunks:       map[Key]^Chunk,
+	ready_list:   [dynamic]^Chunk,          // dense list of ready chunks (for fast render iteration)
+	cull_list:    [dynamic]Cull_Entry,      // 32-byte cache-packed mirror of ready_list
+	l0_list:      [dynamic]^Chunk,          // dense list of ready level-0 chunks (for caps/water/plants)
+	shadow_dirty: [dynamic]Shadow_Dirty_Box, // world boxes changed since last shadow check
+	volume_hi:    i32,                      // upper bound on y_hi across loaded level-0 chunks
+	all_formed:   bool,                     // true once every island in `formed` is ready
+	edits:      map[Key][dynamic]Edit,   // by level-0 chunk
 	dirty:   [dynamic]Key,
 	center:  [LEVELS][2]i32,          // chunk under the camera at each level
 	finest:  i32,                     // the finest level any ground is near enough to need
@@ -83,6 +117,7 @@ World :: struct {
 }
 
 world_init :: proc(w: ^World) {
+	w.volume_hi = min(i32)
 	// Leave the efficiency cores and the frame thread alone.
 	for _ in 0..<max(2, os.get_processor_core_count()*5/8) {
 		append(&w.threads, thread.create_and_start_with_poly_data(w, worker))
@@ -101,6 +136,8 @@ world_destroy :: proc(w: ^World) {
 
 worker :: proc(w: ^World) {
 	bind(home)   // so a chunk at the open sea has an island to ask, which answers nothing there
+	cols := new(Columns)
+	defer free(cols)
 	for {
 		sync.lock(&w.mutex)
 		for len(w.pending) == 0 && !w.quit do sync.cond_wait(&w.wake, &w.mutex)
@@ -108,20 +145,13 @@ worker :: proc(w: ^World) {
 			sync.unlock(&w.mutex)
 			return
 		}
-		// Nearest first, measured in chunks, so every level fills outward together. Edits jump the queue.
-		best, best_cost := 0, max(i32)
-		for job, i in w.pending {
-			f := w.focus[job.key.level]
-			cost := max(abs(job.key.x - f.x), abs(job.key.z - f.y))*LEVELS - job.key.level
-			if job.urgent do cost = -1
-			if cost < best_cost do best, best_cost = i, cost
-		}
-		job := w.pending[best]
-		unordered_remove(&w.pending, best)
+		// Pending jobs are kept sorted descending by cost, with urgent edits at the back,
+		// so popping the nearest job is O(1) under the lock.
+		job := pop(&w.pending)
 		w.active += 1
 		sync.unlock(&w.mutex)
 
-		built := build(job)
+		built := build(job, cols)
 
 		sync.lock(&w.mutex)
 		append(&w.done, built)
@@ -130,12 +160,11 @@ worker :: proc(w: ^World) {
 	}
 }
 
-build :: proc(job: Job) -> (b: Built) {
+build :: proc(job: Job, c: ^Columns) -> (b: Built) {
 	defer delete(job.edits)
 	b.key = job.key
 	if open_sea(job.key) do return   // no faces to make
-	c := new(Columns)
-	defer free(c)
+	c^ = {}
 	defer free_all(context.temp_allocator)
 	gen_columns(job.key.level, job.key.x, job.key.z, c, job.flood)
 
@@ -197,22 +226,116 @@ in_ring :: proc(w: ^World, key: Key, radius: i32) -> bool {
 	return abs(key.x - c.x) <= radius && abs(key.z - c.y) <= radius
 }
 
+// Coarse height lookup directly from the formed land mip pyramid for clearance checks.
+clearance_height :: proc(wx, wz: f64, mip: int) -> f32 {
+	f := island_at(wx, wz)
+	if f == nil || !is_formed(f) do return SEA_BED
+	m := f.land.n >> uint(mip)
+	d := f.region.size/f64(m)
+	ix := clamp(int((wx - f64(f.region.origin.x) + f.region.size/2)/d), 0, m - 1)
+	iz := clamp(int((wz - f64(f.region.origin.y) + f.region.size/2)/d), 0, m - 1)
+	return f.land.z[mip][iz*m + ix]
+}
+
 // How far it is from a point to the nearest ground or sea, crowns and all: the land tried at eighty-one
 // points round it at each of five spacings, the wider ones allowed more relief between points.
 clearance :: proc(p: [3]f64) -> (clear: f64) {
+	top0 := f64(max(clearance_height(p.x, p.z, 2), SEA_SURFACE)) + 30 + 16
+	if p.y <= top0 + f64(RADIUS*CHUNK) do return max(p.y - top0, 0)
 	clear = max(f64)
 	for l in 0..<5 {
 		step := f64(i32(CHUNK*2) << u32(l))
+		mip := min(l + 2, len(Land{}.z) - 1)
 		for j in -4..=4 do for i in -4..=4 {
 			d := [2]f64{f64(i), f64(j)}*step
-			top := f64(max(height_in_world(p.x + d.x, p.z + d.y, step), SEA_SURFACE)) + 30 + step/4
-			clear = min(clear, math.sqrt(d.x*d.x + d.y*d.y + math.pow(max(p.y - top, 0), 2)))
+			top := f64(max(clearance_height(p.x + d.x, p.z + d.y, mip), SEA_SURFACE)) + 30 + step/4
+			dy := max(p.y - top, 0)
+			clear = min(clear, math.sqrt(d.x*d.x + d.y*d.y + dy*dy))
 		}
 	}
 	return
 }
 
-world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
+// Sort pending jobs descending by cost (nearest and urgent edits at the back for O(1) pop).
+pending_sort :: proc(w: ^World) {
+	if len(w.pending) <= 1 do return
+	// Store focus in a thread-local for the comparator.
+	@(thread_local) sort_focus: [LEVELS][2]i32
+	sort_focus = w.focus
+	cost_of :: proc(job: Job) -> i32 {
+		if job.urgent do return -1
+		f := sort_focus[job.key.level]
+		return max(abs(job.key.x - f.x), abs(job.key.z - f.y))*LEVELS - job.key.level
+	}
+	slice.sort_by(w.pending[:], proc(a, b: Job) -> bool { return cost_of(a) > cost_of(b) })
+}
+
+chunk_cull_entry :: #force_inline proc(c: ^Chunk) -> Cull_Entry {
+	s := i32(1) << u32(c.key.level)
+	size := CHUNK*s
+	return {
+		wx = c.key.x*size, wz = c.key.z*size, size = size,
+		y_lo = c.y_lo, y_hi = c.y_hi,
+		quad_base = c.quad_span.start*QUAD_PAGE,
+		quad_count = c.quad_span.count,
+		level = u8(c.key.level),
+		child_mask = c.child_mask,
+	}
+}
+
+shadow_mark_chunk :: #force_inline proc(w: ^World, c: ^Chunk) {
+	s := i32(1) << u32(c.key.level)
+	size := f64(CHUNK*s)
+	half := size*0.5
+	cy := 0.5*f64(c.y_lo + c.y_hi)
+	hy := 0.5*f64(c.y_hi - c.y_lo)
+	append(&w.shadow_dirty, Shadow_Dirty_Box{
+		cx = f64(c.key.x)*size + half, cy = cy, cz = f64(c.key.z)*size + half,
+		half_xz = half, half_y = max(hy, 1),
+	})
+}
+
+// Keep a parent's child_mask synchronized when a finer chunk becomes ready or is evicted.
+parent_mask_update :: proc(w: ^World, key: Key, covered: bool) {
+	if key.level >= LEVELS - 1 do return
+	if parent := w.chunks[Key{key.level + 1, key.x >> 1, key.z >> 1}] or_else nil; parent != nil {
+		bit := u8(1) << uint((key.x & 1) | ((key.z & 1) << 1))
+		if covered do parent.child_mask &~= bit
+		else do parent.child_mask |= bit
+		if parent.ready_idx >= 0 {
+			w.cull_list[parent.ready_idx].child_mask = parent.child_mask
+			shadow_mark_chunk(w, parent)
+		}
+	}
+}
+
+ready_list_remove :: proc(w: ^World, c: ^Chunk) {
+	idx := c.ready_idx
+	if idx >= 0 {
+		last := len(w.ready_list) - 1
+		if idx != last {
+			moved := w.ready_list[last]
+			w.ready_list[idx] = moved
+			w.cull_list[idx] = w.cull_list[last]
+			moved.ready_idx = idx
+		}
+		pop(&w.ready_list)
+		pop(&w.cull_list)
+		c.ready_idx = -1
+	}
+	if l0 := c.l0_idx; l0 >= 0 {
+		last := len(w.l0_list) - 1
+		if l0 != last {
+			moved := w.l0_list[last]
+			w.l0_list[l0] = moved
+			moved.l0_idx = l0
+		}
+		pop(&w.l0_list)
+		c.l0_idx = -1
+	}
+}
+
+world_update :: proc(w: ^World, g: ^Gpu, cam: [3]f64) {
 	moved := !w.started || w.behind
 	// A level's ring reaches RADIUS chunks from the camera, and beyond that the next level is fine
 	// enough. From high in the air no ground is that near, so the level is not built or drawn at all;
@@ -232,8 +355,12 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 		if c != w.center[l] do moved = true
 		w.center[l] = c
 	}
-	islands := 0
-	for &f in formed do islands += int(is_formed(&f))
+	islands := w.islands
+	if !w.all_formed {
+		islands = 0
+		for &f in formed do islands += int(is_formed(&f))
+		if islands == len(formed) do w.all_formed = true
+	}
 	if islands != w.islands do moved = true
 	w.islands = islands
 
@@ -243,18 +370,64 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 		// across a boundary costs nothing.
 		gone := make([dynamic]Key, context.temp_allocator)
 		for key in w.chunks do if !in_ring(w, key, RADIUS + 1) || key.level < w.finest do append(&gone, key)
+		vol_evicted := false
 		for key in gone {
 			c := w.chunks[key]
-			if c.buffer != nil do sdl.ReleaseGPUBuffer(dev, c.buffer)
-			if key.level == 0 do water_unload(&w.water, dev, c)
-			if c.plant_buf != nil do sdl.ReleaseGPUBuffer(dev, c.plant_buf)
+			if c.ready {
+				if c.quad_span.count > 0 || c.cap_count > 0 do shadow_mark_chunk(w, c)
+				ready_list_remove(w, c)
+				parent_mask_update(w, key, false)
+			}
+			arena_free(&g.terrain_arena, c.quad_span)
+			if key.level == 0 {
+				water_unload(&w.water, g, c)
+				arena_free(&g.plant_arena, c.plant_span)
+				arena_free(&g.cap_arena, c.cap_span)
+			}
 			delete(c.plants)
 			delete(c.blocks)
 			delete(c.under)
-			if key.level == 0 do w.volume += 1
+			if key.level == 0 {
+				w.volume += 1
+				if c.y_hi >= w.volume_hi do vol_evicted = true
+			}
 			free(c)
 			delete_key(&w.chunks, key)
 			w.meshes += 1
+		}
+		if vol_evicted {
+			hi := min(i32)
+			for c in w.l0_list do hi = max(hi, c.y_hi)
+			w.volume_hi = hi
+		}
+
+		// Prepare new jobs outside the mutex so workers are never stalled during map lookups.
+		new_jobs := make([dynamic]Job, context.temp_allocator)
+		for l in w.finest..<i32(LEVELS) {
+			for dz in -i32(RADIUS)..=RADIUS {
+				for dx in -i32(RADIUS)..=RADIUS {
+					key := Key{l, w.center[l].x + dx, w.center[l].y + dz}
+					if key in w.chunks || (!w.all_formed && waits(key)) do continue
+					c := new(Chunk)
+					c.key = key
+					c.building = true
+					c.ready_idx = -1
+					c.l0_idx = -1
+					c.cap_level = min(i32)
+					if l == 0 {
+						c.child_mask = 1
+					} else {
+						mask: u8
+						for q in 0..<4 {
+							child := w.chunks[Key{l - 1, key.x*2 + i32(q & 1), key.z*2 + i32(q >> 1)}] or_else nil
+							if child == nil || !child.ready do mask |= 1 << uint(q)
+						}
+						c.child_mask = mask
+					}
+					w.chunks[key] = c
+					append(&new_jobs, Job{key = key, flood = w.flood, edits = edits_near(w, key)})
+				}
+			}
 		}
 
 		// The queue: what has left the rings leaves it, and what has come into them joins it.
@@ -266,21 +439,19 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 					unordered_remove(&w.pending, i)
 				}
 			}
-			for l in w.finest..<i32(LEVELS) {
-				for dz in -i32(RADIUS)..=RADIUS {
-					for dx in -i32(RADIUS)..=RADIUS {
-						key := Key{l, w.center[l].x + dx, w.center[l].y + dz}
-						if key in w.chunks || waits(key) do continue
-						c := new(Chunk)
-						c.key = key
-						c.building = true
-						w.chunks[key] = c
-						append(&w.pending, Job{key = key, flood = w.flood, edits = edits_near(w, key)})
-					}
-				}
-			}
+			append(&w.pending, ..new_jobs[:])
+			pending_sort(w)
 			sync.unlock(&w.mutex)
 			sync.cond_broadcast(&w.wake)
+		} else {
+			// Roll back chunks we couldn't enqueue yet; they will be picked up next frame.
+			for job in new_jobs {
+				delete(job.edits)
+				if c, ok := w.chunks[job.key]; ok {
+					free(c)
+					delete_key(&w.chunks, job.key)
+				}
+			}
 		}
 	}
 
@@ -303,35 +474,18 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 	batch := make([dynamic]Built, context.temp_allocator)
 	bytes := 0
 	if !sync.try_lock(&w.mutex) do return
-	for len(w.done) > 0 && bytes < UPLOAD_BUDGET {
-		b := w.done[0]
-		ordered_remove(&w.done, 0)
+	taken := 0
+	for taken < len(w.done) && bytes < UPLOAD_BUDGET {
+		b := w.done[taken]
+		taken += 1
 		append(&batch, b)
 		bytes += (len(b.quads) + len(b.plants))*size_of(Quad)
 	}
+	if taken > 0 do remove_range(&w.done, 0, taken)
 	sync.unlock(&w.mutex)
 	if len(batch) == 0 do return
 
-	cmd := sdl.AcquireGPUCommandBuffer(dev)
-	staging: ^sdl.GPUTransferBuffer
-	mapped: [^]u8
-	if bytes > 0 {
-		staging = sdl.CreateGPUTransferBuffer(dev, {usage = .UPLOAD, size = u32(bytes)})
-		mapped = cast([^]u8)sdl.MapGPUTransferBuffer(dev, staging, false)
-		at := 0
-		for b in batch {
-			for list in ([2][]Quad{b.quads, b.plants}) {
-				n := len(list)*size_of(Quad)
-				if n > 0 do copy(mapped[at:at + n], (cast([^]u8)raw_data(list))[:n])
-				at += n
-			}
-		}
-		sdl.UnmapGPUTransferBuffer(dev, staging)
-	}
-	pass := sdl.BeginGPUCopyPass(cmd)
-	at := u32(0)
 	for &b in batch {
-		n, plants := u32(len(b.quads)*size_of(Quad)), u32(len(b.plants)*size_of(Quad))
 		c := w.chunks[b.key] or_else nil
 		defer {
 			delete(b.floor)
@@ -339,45 +493,64 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 			delete(b.sea)
 			delete(b.still)
 			delete(b.roof)
+			delete(b.quads)
 		}
 		if c == nil {   // left the ring while it was being built
 			delete(b.blocks)
 			delete(b.under)
 			delete(b.plants)
-		} else {
-			if c.buffer != nil do sdl.ReleaseGPUBuffer(dev, c.buffer)
-			delete(c.blocks)
-			delete(c.under)
-			c.under = b.under
-			if b.key.level == 0 do w.volume += 1
-			c.buffer = nil
-			if n > 0 {
-				c.buffer = sdl.CreateGPUBuffer(dev, {usage = {.VERTEX}, size = n})
-				sdl.UploadToGPUBuffer(pass, {staging, at}, {c.buffer, 0, n}, false)
-			}
-			c.ranges, c.y_base, c.y_lo, c.y_hi = b.ranges, b.y_base, b.y_lo, b.y_hi
-			c.blocks, c.h = b.blocks, b.h
-			c.ready, c.building = true, false
-			w.meshes += 1
+			continue
+		}
+		arena_free(&g.terrain_arena, c.quad_span)
+		delete(c.blocks)
+		delete(c.under)
+		c.under = b.under
+		if b.key.level == 0 {
+			w.volume += 1
+			c.cap_ver += 1
+		}
+		s := i32(1) << u32(b.key.level)
+		c.quad_span = {}
+		if len(b.quads) > 0 {
+			c.quad_span = arena_upload(&g.terrain_arena, g.dev, &g.uploads, raw_data(b.quads), u32(len(b.quads)), {b.key.x*CHUNK*s, b.y_base, b.key.z*CHUNK*s, s})
+		}
+		c.ranges, c.y_base, c.y_lo, c.y_hi = b.ranges, b.y_base, b.y_lo, b.y_hi
+		c.leaf_first = c.quad_span.start*QUAD_PAGE + c.ranges[1][0][0]
+		leaf_n: u32
+		if b.key.level == 0 {
+			for p in 1..=2 do for f in 0..<6 do leaf_n += c.ranges[p][f][1]
+		}
+		c.leaf_count = leaf_n
+		c.blocks, c.h = b.blocks, b.h
+		was_ready := c.ready
+		c.ready, c.building = true, false
+		if !was_ready {
+			c.ready_idx = len(w.ready_list)
+			append(&w.ready_list, c)
+			append(&w.cull_list, chunk_cull_entry(c))
 			if b.key.level == 0 {
-				// All its plants, as the generator left them clear of its water. If the simulated water
-				// has risen over any, the next rebuild of its surface takes them out (plants_drowned).
-				water_load(&w.water, c, &b)
-				if c.plant_buf != nil do sdl.ReleaseGPUBuffer(dev, c.plant_buf)
-				delete(c.plants)
-				c.plants, c.plant_buf, c.plant_count, c.drowned = b.plants, nil, u32(len(b.plants)), 0
-				if plants > 0 {
-					c.plant_buf = sdl.CreateGPUBuffer(dev, {usage = {.VERTEX}, size = plants})
-					sdl.UploadToGPUBuffer(pass, {staging, at + n}, {c.plant_buf, 0, plants}, false)
-				}
+				c.l0_idx = len(w.l0_list)
+				append(&w.l0_list, c)
+			}
+			parent_mask_update(w, b.key, true)
+		} else {
+			w.cull_list[c.ready_idx] = chunk_cull_entry(c)
+		}
+		if c.quad_span.count > 0 || b.key.level == 0 do shadow_mark_chunk(w, c)
+		if b.key.level == 0 {
+			w.volume_hi = max(w.volume_hi, c.y_hi)
+			// All its plants, as the generator left them clear of its water. If the simulated water
+			// has risen over any, the next rebuild of its surface takes them out (plants_drowned).
+			water_load(&w.water, c, &b)
+			arena_free(&g.plant_arena, c.plant_span)
+			delete(c.plants)
+			c.plants, c.plant_span, c.plant_count, c.drowned = b.plants, {}, u32(len(b.plants)), 0
+			if len(b.plants) > 0 {
+				c.plant_span = arena_upload(&g.plant_arena, g.dev, &g.uploads, raw_data(b.plants), u32(len(b.plants)), {b.key.x*CHUNK, b.y_base, b.key.z*CHUNK, 1})
 			}
 		}
-		at += n + plants
-		delete(b.quads)
+		w.meshes += 1
 	}
-	sdl.EndGPUCopyPass(pass)
-	_ = sdl.SubmitGPUCommandBuffer(cmd)
-	if staging != nil do sdl.ReleaseGPUTransferBuffer(dev, staging)
 }
 
 // Whether a chunk, with its border and the trees reaching into it, lies over an island not yet
@@ -439,6 +612,8 @@ world_set :: proc(w: ^World, x, y, z: i32, m: Mat) {
 		if ly := y - c.y_base; ly >= 0 && ly < c.h {
 			c.blocks[int(x & (CHUNK - 1) + 1) + int(z & (CHUNK - 1) + 1)*P + int(ly)*P*P] = m
 			w.volume += 1
+			c.cap_ver += 1
+			shadow_mark_chunk(w, c)
 			water_refloor(&w.water, x, z)
 		}
 	}

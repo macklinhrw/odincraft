@@ -131,25 +131,50 @@ land_rain :: proc() {
 	n := land.n >> 2
 	delete(land.rain)
 	land.rain = make([]f32, n*n)
-	Sweep :: struct { n: int, wind: [2]f32, weights: []f32 }
+	steps := int(3*RAIN_FALL/64) + 1
+	Sweep :: struct { n: int, all: f32, weights, wx, wy: []f32 }
 	bearing := math.to_radians(f32(region.shape.swell))
-	s := Sweep{n = n, wind = {math.sin(bearing), -math.cos(bearing)}, weights = make([]f32, int(3*RAIN_FALL/64) + 1, context.temp_allocator)}   // toward where the wind comes from
-	for &w, k in s.weights do w = math.exp(-f32(k)*64/RAIN_FALL)
-	shared(n, rows(n), &s, proc(s: ^Sweep, lo, hi: int) {
-		n, z := s.n, land.z[2]
-		for c in lo*n..<hi*n {
-			up, all: f32
-			for w, k in s.weights {
-				i, j := int(math.floor(f32(c%n) + 0.5 + s.wind.x*f32(k))), int(math.floor(f32(c/n) + 0.5 + s.wind.y*f32(k)))
-				if i >= 0 && j >= 0 && i < n && j < n do up += w*max(z[j*n + i], 0)   // past the region's rim, the open sea
-				all += w
+	wind := [2]f32{math.sin(bearing), -math.cos(bearing)}   // toward where the wind comes from
+	s := Sweep{
+		n       = n,
+		weights = make([]f32, steps, context.temp_allocator),
+		wx      = make([]f32, steps, context.temp_allocator),
+		wy      = make([]f32, steps, context.temp_allocator),
+	}
+	for k in 0..<steps {
+		w := math.exp(-f32(k)*64/RAIN_FALL)
+		s.weights[k] = w
+		s.wx[k] = wind.x*f32(k)
+		s.wy[k] = wind.y*f32(k)
+		s.all += w
+	}
+	shared(n, max(n/16, 4), &s, proc(s: ^Sweep, lo, hi: int) {
+		n := s.n
+		z := raw_data(land.z[2])
+		rain := raw_data(land.rain)
+		weights := s.weights
+		wx, wy := raw_data(s.wx), raw_data(s.wy)
+		all := s.all
+		base_rain := region.climate.rain
+		#no_bounds_check for y in lo..<hi {
+			row := y*n
+			fy := f32(y) + 0.5
+			for x in 0..<n {
+				c := row + x
+				fx := f32(x) + 0.5
+				up: f32
+				for w, k in weights {
+					i, j := int(math.floor(fx + wx[k])), int(math.floor(fy + wy[k]))
+					if i < 0 || j < 0 || i >= n || j >= n do break   // monotonic ray past the region's rim stays in open sea
+					if zv := z[j*n + i]; zv > 0 do up += w*zv
+				}
+				h := max(z[c], 0)
+				rain[c] = base_rain*max(RAIN_LEAST, 1 + RAIN_RISE*min(h, RAIN_TOP)/1000 + RAIN_LEE*(h - up/all)/1000)
 			}
-			h := max(z[c], 0)
-			land.rain[c] = region.climate.rain*max(RAIN_LEAST, 1 + RAIN_RISE*min(h, RAIN_TOP)/1000 + RAIN_LEE*(h - up/all)/1000)
 		}
 	})
 	sum, cells: f32
-	for v, c in land.rain do if land.z[2][c] > 0 { sum += v; cells += 1 }
+	#no_bounds_check for v, c in land.rain do if land.z[2][c] > 0 { sum += v; cells += 1 }
 	land.rained = sum/max(cells, 1)
 }
 

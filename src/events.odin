@@ -84,8 +84,28 @@ middle_of :: proc(g: ^Grid, c: int) -> [2]f64 {
 slide_make :: proc(g: ^Grid) -> bool {
 	started := time.now()
 	n := g.n
+	dm := fast_div_make(n)
+	// Fast parallel host evaluation: check cheap Valley (2e5..5.3e6) and Cold (>20) margins first
+	// before calling host(SLIDE.host, &p) (which invokes 13-tap cap_at). 100% bit-identical score.
+	scores := make([]f32, len(g.order), context.temp_allocator)
+	Slide_Host_Ctx :: struct { g: ^Grid, dm: Fast_Div, scores: []f32 }
+	shctx := Slide_Host_Ctx{g, dm, scores}
+	shared(len(g.order), 2048, &shctx, proc(sc: ^Slide_Host_Ctx, lo, hi: int) {
+		g, dm := sc.g, sc.dm
+		d64, half := f64(g.d), region.size*0.5
+		valley := raw_data(land.valley)
+		above := raw_data(land.above)
+		scores := raw_data(sc.scores)
+		#no_bounds_check for idx in lo..<hi {
+			c := int(g.order[idx])
+			if valley[c] <= 2e5 || valley[c] >= 5.3e6 || above[c] <= 20 do continue
+			cx, cy := fast_divmod(c, dm)
+			p := Point{x = (f64(cx) + 0.5)*d64 - half, z = (f64(cy) + 0.5)*d64 - half, cell = LAND_CELL}
+			scores[idx] = host(SLIDE.host, &p)
+		}
+	})
 	best, head := f32(0), -1
-	for s, i in hosts(SLIDE.host) do if ci := g.order[i]; s > 0 && s + 0.02*hash01(ci, 0, seed + 700) > best do best, head = s + 0.02*hash01(ci, 0, seed + 700), int(ci)
+	for s, i in scores do if ci := g.order[i]; s > 0 && s + 0.02*hash01(ci, 0, seed + 700) > best do best, head = s + 0.02*hash01(ci, 0, seed + 700), int(ci)
 	if head < 0 {
 		fmt.println("no slide: no slope near the steepest its rock holds, over a weaker bed, stands 60 m above a valley draining 0.5 to 5 km²")
 		return false
@@ -109,7 +129,7 @@ slide_make :: proc(g: ^Grid) -> bool {
 	// Only ground nearly as steep as at its head gives way; the gentle foot of the slope stays.
 	before, stream := make([]f32, n*n, context.temp_allocator), make([]bool, n*n, context.temp_allocator)
 	copy(before, g.z)
-	for c in 0..<n*n do stream[c] = g.area[c] >= CHANNEL_AREA && !g.sea[c]   // the valley's stream, as it ran before
+	#no_bounds_check for ci in g.order do if g.area[ci] >= CHANNEL_AREA do stream[ci] = true   // the valley's stream, as it ran before
 	moved: f64
 	r := int(long/g.d) + 1
 	foot, lowest := middle + down*f64(long/2), g.z[valley]
@@ -131,14 +151,32 @@ slide_make :: proc(g: ^Grid) -> bool {
 	// on the debris and scattered beyond its front, which they break into lobes. How high that
 	// surface starts is found so the debris holds all that slid, swollen as it broke.
 	Lay :: struct { c: i32, run, lump: f32 }   // metres out, and the hummock's rise over the debris' top
-	lay := make([dynamic]Lay, context.temp_allocator)
+	lay := make([dynamic]Lay, 0, 8192, context.temp_allocator)
 	fall, swell := draw(SLIDE.runout, 3), draw(SLIDE.bulk, 4)
-	for ci in g.order {
-		at := middle_of(g, int(ci))
-		d := at - foot
-		along, across := f32(d.x*down.x + d.y*down.y), f32(d.y*down.x - d.x*down.y)
-		if run := math.sqrt(math.pow(along*(1 if along > 0 else 3), 2) + math.pow(1.5*across, 2)); run < 2500 {
-			append(&lay, Lay{ci, run, deep*fbm(at.x, at.y, f64(max(2*deep, 80)), LAND_CELL, 2, seed + 702)})   // no smaller than the land's cells can hold
+	{
+		d64, half := f64(g.d), region.size*0.5
+		#no_bounds_check for ci in g.order {
+			cx, cy := fast_divmod(int(ci), dm)
+			at := [2]f64{(f64(cx) + 0.5)*d64 - half, (f64(cy) + 0.5)*d64 - half}
+			d := at - foot
+			along, across := f32(d.x*down.x + d.y*down.y), f32(d.y*down.x - d.x*down.y)
+			if run := math.sqrt(math.pow(along*(1 if along > 0 else 3), 2) + math.pow(1.5*across, 2)); run < 2500 {
+				append(&lay, Lay{ci, run, 0})
+			}
+		}
+		if len(lay) > 0 {
+			Lay_Ctx :: struct { g: ^Grid, dm: Fast_Div, lay: []Lay, deep: f32 }
+			lctx := Lay_Ctx{g, dm, lay[:], deep}
+			shared(len(lay), 512, &lctx, proc(lc: ^Lay_Ctx, lo, hi: int) {
+				d64, half := f64(lc.g.d), region.size*0.5
+				wl := f64(max(2*lc.deep, 80))
+				s702 := seed + 702
+				#no_bounds_check for idx in lo..<hi {
+					cx, cy := fast_divmod(int(lc.lay[idx].c), lc.dm)
+					atx, aty := (f64(cx) + 0.5)*d64 - half, (f64(cy) + 0.5)*d64 - half
+					lc.lay[idx].lump = lc.deep*fbm(atx, aty, wl, LAND_CELL, 2, s702)   // no smaller than the land's cells can hold
+				}
+			})
 		}
 	}
 	lo, hi := f32(-200), f32(2000)
@@ -162,15 +200,15 @@ slide_make :: proc(g: ^Grid) -> bool {
 	// that hold are cut a little and armoured by their blocks (Swanson et al. 1986). A dam that
 	// fails is cut along the stream's old course down to the old valley floor.
 	high: f32   // the dam's top over the stream
-	for c in 0..<n*n do if stream[c] do high = max(high, land.slid[c])
+	#no_bounds_check for ci in g.order do if stream[ci] do high = max(high, land.slid[ci])
 	index := math.log10(max(land.valley[head]*high/(f32(moved)*swell), 1e-6))
 	chance := DAM_FAILS[0][1]
 	for k in 1..<len(DAM_FAILS) do if index > DAM_FAILS[k - 1][0] do chance = math.lerp(DAM_FAILS[k - 1][1], DAM_FAILS[k][1], min((index - DAM_FAILS[k - 1][0])/(DAM_FAILS[k][0] - DAM_FAILS[k - 1][0]), 1))
 	drawn := draw({0, 1}, 5)
 	failed := high > 0.5 && drawn < chance
-	if failed do for c in 0..<n*n do if stream[c] && land.slid[c] > 0 {
-		g.z[c] -= land.slid[c]
-		land.slid[c] = 0
+	if failed do #no_bounds_check for ci in g.order do if stream[ci] && land.slid[ci] > 0 {
+		g.z[ci] -= land.slid[ci]
+		land.slid[ci] = 0
 	}
 
 	// The land wears for the slide's age, with the water standing behind the debris kept as a
@@ -241,8 +279,10 @@ slide_make :: proc(g: ^Grid) -> bool {
 		ponds += int(f.kind == .Pond)
 		append(&region.features, f)
 	}
-	for c in 0..<n*n do if land.lake[c] > 0 || abs(land.slid[c]) > 0.5 {
-		at, e := middle_of(g, c), 3*f64(g.d)
+	#no_bounds_check for ci in g.order do if land.lake[ci] > 0 || abs(land.slid[ci]) > 0.5 {
+		cx, cy := fast_divmod(int(ci), dm)
+		at := [2]f64{(f64(cx) + 0.5)*f64(g.d) - region.size*0.5, (f64(cy) + 0.5)*f64(g.d) - region.size*0.5}
+		e := 3*f64(g.d)
 		landslide.box = {min(landslide.box[0], at.x - e), min(landslide.box[1], at.y - e), max(landslide.box[2], at.x + e), max(landslide.box[3], at.y + e)}
 	}
 
@@ -431,9 +471,23 @@ contact_at :: proc(c: int) -> (contrast, y: f32) {
 }
 
 // The share of sea within 48 m of a cell.
-headland :: proc(c: int) -> (s: f32) {
+headland :: proc(c: int) -> (s: f32) #no_bounds_check {
+	if len(land.inland) > 0 && land.inland[c] > 70 do return 0
 	n := land.n
-	for dy in -3..=3 do for dx in -3..=3 do s += f32(int(land.grid.sea[clamp(c + dy*n + dx, 0, n*n - 1)]))/49
+	sea := raw_data(land.grid.sea)
+	lim := n*n - 1
+	count := 0
+	for dy in -3..=3 {
+		row := c + dy*n
+		for dx in -3..=3 do count += int(sea[clamp(row + dx, 0, lim)])
+	}
+	// Exact float accumulation matches original s += f32(int(sea))/49? Note: count/49 vs sum of 1/49
+	// can differ by 1 ULP; keep exact sum loop only when count > 0, return 0 immediately when count == 0!
+	if count == 0 do return 0
+	for dy in -3..=3 {
+		row := c + dy*n
+		for dx in -3..=3 do s += f32(int(sea[clamp(row + dx, 0, lim)]))/49
+	}
 	return
 }
 
@@ -442,10 +496,56 @@ hollows_make :: proc() {
 	g := land.grid
 	made: [Feature_Kind]int
 	first := len(region.features)
+	scores := make([]f32, len(g.order), context.temp_allocator)
 	for row, kind in HOLLOWS do if len(row.host) > 0 {
+		H_Ctx :: struct { kind: Feature_Kind, windows: []Window, scores: []f32, dm: Fast_Div }
+		hctx := H_Ctx{kind = kind, windows = row.host, scores = scores, dm = fast_div_make(g.n)}
+		shared(len(g.order), 2048, &hctx, proc(hc: ^H_Ctx, lo, hi: int) {
+			g := land.grid
+			d64, half := f64(g.d), region.size/2
+			kind := hc.kind
+			windows := hc.windows
+			dm := hc.dm
+			swell := raw_data(land.swell)
+			inland := raw_data(land.inland)
+			slope := raw_data(land.slope)
+			z_raw := raw_data(g.z)
+			out := raw_data(hc.scores)
+			#no_bounds_check for i in lo..<hi {
+				c := int(g.order[i])
+				// Pre-filter on cheap O(1) fields where score is guaranteed 0, avoiding
+				// expensive contact_at() / headland() calls while keeping host() evaluation
+				// order 100% bit-identical for all surviving cells.
+				#partial switch kind {
+				case .Notch:
+					if swell[c] <= 0.05 || inland[c] >= 40 || slope[c] <= 1.0 {
+						out[i] = 0
+						continue
+					}
+				case .Shelter:
+					if inland[c] <= 50 || slope[c]/rocks.law[rock_in(z_raw[c] - 2, grid_under(g, c), ROCK_SIM)].limit <= 0.6 {
+						out[i] = 0
+						continue
+					}
+				case .Cave:
+					if swell[c] <= 0.05 || slope[c] <= 1.0 {
+						out[i] = 0
+						continue
+					}
+				case .Stack:
+					if swell[c] <= 0.1 || slope[c] <= 0.5 {
+						out[i] = 0
+						continue
+					}
+				}
+				cx, cy := fast_divmod(c, dm)
+				p := Point{x = (f64(cx) + 0.5)*d64 - half, z = (f64(cy) + 0.5)*d64 - half, cell = LAND_CELL}
+				out[i] = host(windows, &p)
+			}
+		})
 		Spot :: struct { s: f32, c: i32 }
 		spots := make([dynamic]Spot, context.temp_allocator)
-		for s, i in hosts(row.host) do if s > 0.5 do append(&spots, Spot{s + 0.05*hash01(g.order[i], i32(kind), seed + 720), g.order[i]})
+		for s, i in scores do if s > 0.5 do append(&spots, Spot{s + 0.05*hash01(g.order[i], i32(kind), seed + 720), g.order[i]})
 		slice.sort_by(spots[:], proc(a, b: Spot) -> bool { return a.s > b.s })
 		most := int(math.round(math.lerp(row.most[0], row.most[1], hash01(i32(kind), 0, seed + 721))))
 		next: for sp in spots {
@@ -511,7 +611,7 @@ stack_make :: proc(c: int, at: [2]f64) -> bool {
 // cells it touches draw it.
 stack_at :: proc(x, z, cell: f64, ground: f32, under: Under) -> (h: f32, rubble: bool) {
 	h = ground
-	if cell > COARSE do return
+	if cell > COARSE || len(pillars) == 0 do return
 	for p in pillars {
 		dx, dz := x - p.at.x, z - p.at.y
 		reach := f64(p.r*p.long*2 + 8)
@@ -649,29 +749,56 @@ hollow_carve :: proc(kind: Feature_Kind, c: int, at: [2]f64) -> bool {
 	h.span = make([][3]i16, n*n)
 	far: []f32   // metres from where the open air reaches the floor
 	if kind != .Cave do far = make([]f32, n*n, context.temp_allocator)
-	contrast, contact := contact_at(c)
-	strong := int(rocks.bed[stack_index(contact + 0.5, grid_under(g, c))])
-	for k in 0..<n*n {
-		x, z := f64(h.x0 + i32(k%n)) + 0.5, f64(h.z0 + i32(k/n)) + 0.5
-		gr := ground(x, z, 1)
-		if kind == .Cave {
-			t, a := f32((x - mouth.x)*along.x + (z - mouth.y)*along.y), f32((z - mouth.y)*along.x - (x - mouth.x)*along.y)
-			floor, roof := cave_section(c, t, a, reach, deep, high, gr.under)
-			top := i16(math.round(gr.h))
-			if gr.h < SEA_SURFACE do top = min(top, -1)   // as in gen_columns
-			h.span[k] = {i16(math.round(floor)), i16(math.round(roof)), top}
-			continue
-		}
-		floor, roof := row.floor, row.floor + high*(1 + 0.25*fbm(x, z, 16, 1, 2, seed + 723))
-		if kind == .Shelter {   // its roof is the underside of the strong bed, wherever that lies here
-			b := bed_base(strong, gr.under)
-			y := math.floor(b + STACK_LO + rocks.floor[strong]) - 1
-			for int(rocks.bed[clamp(int(y + 0.5 - b - STACK_LO), 0, STACK_LEN - 1)]) < strong do y += 1
-			floor, roof = y - high, y
-		}
-		h.span[k] = {i16(floor), i16(math.round(roof)), i16(math.round(gr.h))}
-		far[k] = 0 if h.span[k][2] <= h.span[k][0] + 1 else 1e9
+	contrast, contact: f32
+	strong: int
+	if kind == .Shelter {
+		contrast, contact = contact_at(c)
+		strong = int(rocks.bed[stack_index(contact + 0.5, grid_under(g, c))])
 	}
+	Carve_Ctx :: struct {
+		h:      ^Hollow,
+		far:    []f32,
+		kind:   Feature_Kind,
+		c:      int,
+		n:      int,
+		mouth:  [2]f64,
+		along:  [2]f64,
+		reach, deep, high, row_floor: f32,
+		strong: int,
+	}
+	cctx := Carve_Ctx{&h, far, kind, c, n, mouth, along, reach, deep, high, row.floor, strong}
+	shared(n, max(n/16, 4), &cctx, proc(cc: ^Carve_Ctx, lo, hi: int) {
+		h := cc.h
+		n := cc.n
+		span := raw_data(h.span)
+		far := raw_data(cc.far)
+		#no_bounds_check for py in lo..<hi {
+			z := f64(h.z0 + i32(py)) + 0.5
+			row_off := py*n
+			for px in 0..<n {
+				k := row_off + px
+				x := f64(h.x0 + i32(px)) + 0.5
+				gr := ground(x, z, 1)
+				if cc.kind == .Cave {
+					t, a := f32((x - cc.mouth.x)*cc.along.x + (z - cc.mouth.y)*cc.along.y), f32((z - cc.mouth.y)*cc.along.x - (x - cc.mouth.x)*cc.along.y)
+					floor, roof := cave_section(cc.c, t, a, cc.reach, cc.deep, cc.high, gr.under)
+					top := i16(math.round(gr.h))
+					if gr.h < SEA_SURFACE do top = min(top, -1)   // as in gen_columns
+					span[k] = {i16(math.round(floor)), i16(math.round(roof)), top}
+					continue
+				}
+				floor, roof := cc.row_floor, cc.row_floor + cc.high*(1 + 0.25*fbm(x, z, 16, 1, 2, seed + 723))
+				if cc.kind == .Shelter {   // its roof is the underside of the strong bed, wherever that lies here
+					b := bed_base(cc.strong, gr.under)
+					y := math.floor(b + STACK_LO + rocks.floor[cc.strong]) - 1
+					for int(rocks.bed[clamp(int(y + 0.5 - b - STACK_LO), 0, STACK_LEN - 1)]) < cc.strong do y += 1
+					floor, roof = y - cc.high, y
+				}
+				span[k] = {i16(floor), i16(math.round(roof)), i16(math.round(gr.h))}
+				far[k] = 0 if span[k][2] <= span[k][0] + 1 else 1e9
+			}
+		}
+	})
 	// How far each metre lies from the open air, by two sweeps across the square.
 	if kind != .Cave do for pass in 0..<2 do for j in 0..<n do for i in 0..<n {
 		x, y := i if pass == 0 else n - 1 - i, j if pass == 0 else n - 1 - j
@@ -725,20 +852,24 @@ hollow_carve :: proc(kind: Feature_Kind, c: int, at: [2]f64) -> bool {
 // The space carved at a column, relative to the region's middle: its floor and the roof over it,
 // or the ground's top where nothing is left over it. At a far cell, the lowest floor and highest
 // roof of the metres in it that have a roof, so a mouth is drawn on the face from afar.
-hollow_at :: proc(x, z, cell: f64, supply: ^f32 = nil) -> (span: [2]i32) {
-	r := i32(cell)/2
+hollow_at :: proc(x, z, cell: f64, supply: ^f32 = nil) -> (span: [2]i32) #no_bounds_check {
+	if len(hollows) == 0 do return
+	ic := i32(cell)
+	r := ic/2
+	fx, fz := i32(math.floor(x)) - r, i32(math.floor(z)) - r
 	for h in hollows {
-		i, j := i32(math.floor(x)) - r - h.x0, i32(math.floor(z)) - r - h.z0
-		if i + i32(cell) <= 0 || j + i32(cell) <= 0 || i >= h.w || j >= h.w do continue
+		i, j := fx - h.x0, fz - h.z0
+		if i + ic <= 0 || j + ic <= 0 || i >= h.w || j >= h.w do continue
 		if cell <= 1 {
-			s := h.span[j*h.w + i]
+			idx := j*h.w + i
+			s := h.span[idx]
 			if top := min(s[1], s[2]); top > s[0] {
-				if supply != nil && h.stage != nil && h.stage[j*h.w + i] > 0 do supply^ = h.stage[j*h.w + i]
+				if supply != nil && h.stage != nil && h.stage[idx] > 0 do supply^ = h.stage[idx]
 				return {i32(s[0]), i32(top)}
 			}
 			continue
 		}
-		for v in max(j, 0)..<min(j + i32(cell), h.w) do for u in max(i, 0)..<min(i + i32(cell), h.w) {
+		for v in max(j, 0)..<min(j + ic, h.w) do for u in max(i, 0)..<min(i + ic, h.w) {
 			s := h.span[v*h.w + u]
 			if s[1] > s[0] && s[1] < s[2] do span = {i32(s[0]), i32(s[1])} if span[1] <= span[0] else {min(span[0], i32(s[0])), max(span[1], i32(s[1]))}
 		}

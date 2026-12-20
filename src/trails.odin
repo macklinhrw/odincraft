@@ -32,14 +32,21 @@ DEER := Animal{"sika deer",
 GOING := [Community_Kind]f32{.Valley = 1.3, .Slope = 1.2, .Ridge = 2, .Windy = 3, .Coast = 1.5, .Fresh = 2.5, .Alder = 2.5, .Young = 1.8, .Marsh = 3, .Swamp = 2.7, .Fen = 2.4, .Bog = 3.2, .Tidal = 3}
 
 Trail_Segment :: struct { a, b: [2]f32, route: i32, worn: u16 }   // the first route along it, and how many
+Trail_Entry :: struct {
+	min_x, max_x, min_z, max_z: f32,
+	ax, az, abx, abz, denom:    f32,
+	id:                         i32,
+}
 Trails :: struct {
-	segments:   [dynamic]Trail_Segment,
-	buckets:    [][dynamic]i32,   // as the rivers' (rivers.side to a side)
-	wade, cost: []f32,            // on each land cell: seconds to wade its stream, or 0; the tracer's seconds to reach it
-	worn:       []u16,            // routes through it
-	first, ford, back: []i32,     // the first route through it (a feature) or -1; 1 + its ford, or 0; where the tracer came from
-	seen:       []u32, stamp: u32,   // when the tracer reached it, and the tracer's count
-	going:      []Going,          // on each land cell, while the trails are laid
+	segments:     [dynamic]Trail_Segment,
+	buckets:      [][dynamic]i32,   // as the rivers' (rivers.side to a side)
+	fast_off:     []i32,
+	fast_entries: []Trail_Entry,
+	wade, cost:   []f32,            // on each land cell: seconds to wade its stream, or 0; the tracer's seconds to reach it
+	worn:         []u16,            // routes through it
+	first, ford, back: []i32,       // the first route through it (a feature) or -1; 1 + its ford, or 0; where the tracer came from
+	seen:         []u32, stamp: u32,   // when the tracer reached it, and the tracer's count
+	going:        []Going,          // on each land cell, while the trails are laid
 }
 TRAIL_REACH :: 4   // metres from a trail's line within which anything asks about it
 
@@ -54,13 +61,13 @@ risen :: proc() -> f32 {
 // steep: Tobler's hiking function, 0.6 s on the flat (6 km/h) and slower by e^3.5 for each unit of
 // grade (Tobler 1993), a wall past 45° (`walking`), slower again on the wettest valley floors and in
 // standing water, and by the plants in the way, which a worn trail has trodden down (`going`).
-pace :: proc(c: int, way: f32, at: Going) -> f32 {
+pace :: #force_inline proc(c: int, way: f32, at: Going) -> f32 #no_bounds_check {
 	s := way*at.wet*(30 if land.lake[c] > 0 else 1)
 	if land.community[c] == 255 do return s
 	return s*(0.7 if trails.worn[c] > 0 else at.plants)
 }
 
-walking :: proc(grade, steep: f32) -> f32 { return 0.6*math.exp(3.5*grade)*(1 + 99*smoothstep(0.84, 1, steep)) }
+walking :: #force_inline proc(grade, steep: f32) -> f32 { return 0.6*math.exp(3.5*grade)*(1 + 99*smoothstep(0.84, 1, steep)) }
 
 // What a cell's wetness and its plants, unworn, make of the pace on it, which the tracer reads for
 // each cell once (`trails.going`) rather than at every step.
@@ -74,33 +81,55 @@ going :: proc(c: int) -> Going {
 // The cheapest route from a cell to the first it wants, within the animal's limit: the cell
 // reached, or -1, with `back` leading home.
 End :: enum u8 { Drink, Feed, Bed }
-trace :: proc(from, to: int, want: End, feeds: []bool) -> int {
+trace :: proc(from, to: int, want: End, feeds: []bool, walk_edges: [][8]f32, dm: Fast_Div) -> int #no_bounds_check {
 	g, n := land.grid, land.n
 	trails.stamp += 1
+	stamp := trails.stamp
 	heap_clear(&g.heap)
-	trails.cost[from], trails.back[from], trails.seen[from] = 0, -1, trails.stamp
+	cost_raw := raw_data(trails.cost)
+	back_raw := raw_data(trails.back)
+	seen_raw := raw_data(trails.seen)
+	wade_raw := raw_data(trails.wade)
+	worn_raw := raw_data(trails.worn)
+	going_raw := raw_data(trails.going)
+	sea_raw := raw_data(g.sea)
+	lake_raw := raw_data(land.lake)
+	comm_raw := raw_data(land.community)
+	feeds_raw := raw_data(feeds)
+	edges_raw := raw_data(walk_edges)
+	d_orth, d_diag := g.d, g.d*math.SQRT_TWO
+	ahead := [8]int{1, -1, n, -n, n + 1, -n + 1, n - 1, -n - 1}
+	offsets := OFFSETS
+	cost_raw[from], back_raw[from], seen_raw[from] = 0, -1, stamp
 	heap_push(&g.heap, {0, i32(from)})
 	for g.heap.n > 0 {
 		top := heap_pop(&g.heap)
 		c := int(top.c)
-		if top.h > trails.cost[c] do continue
+		if top.h > cost_raw[c] do continue
 		if top.h > DEER.limit do break
-		if want == .Drink && (trails.wade[c] > 0 || land.lake[c] > 0) || want == .Feed && feeds[c] || c == to do return c
-		for o, k in OFFSETS {
-			x, y := c%n + o.x, c/n + o.y
-			b := y*n + x
-			if x < 1 || y < 1 || x >= n - 1 || y >= n - 1 || g.sea[b] do continue
-			if trails.seen[b] == trails.stamp && trails.cost[b] <= top.h do continue   // reached already for no more than a step from here could cost
-			step, wade, steep := g.d, trails.wade[b], max(land.slope[c], land.slope[b])
-			if k >= 4 {   // a diagonal step also crosses its two corners: a cliff there, or a stream it must step into
-				if trails.wade[c + o.x] > 0 && trails.wade[c + o.y*n] > 0 do continue
-				step *= math.SQRT_TWO
-				steep = max(steep, land.slope[c + o.x], land.slope[c + o.y*n])
-			}
-			way := walking(abs(g.z[b] - g.z[c])/step, steep)
-			t := top.h + step*(pace(c, way, trails.going[c]) + pace(b, way, trails.going[b]))/2 + wade
-			if trails.seen[b] != trails.stamp || t < trails.cost[b] {
-				trails.cost[b], trails.back[b], trails.seen[b] = t, i32(c), trails.stamp
+		if (want == .Drink && (wade_raw[c] > 0 || lake_raw[c] > 0)) || (want == .Feed && feeds_raw[c]) || c == to do return c
+		cx, cy := fast_divmod(c, dm)
+		gc := going_raw[c]
+		pc_mul := gc.wet*(30 if lake_raw[c] > 0 else 1)
+		if comm_raw[c] != 255 do pc_mul *= 0.7 if worn_raw[c] > 0 else gc.plants
+		ec := edges_raw[c]
+		for k in 0..<8 {
+			way := ec[k]
+			if way < 0 do continue
+			o := offsets[k]
+			x, y := cx + o.x, cy + o.y
+			if x < 1 || y < 1 || x >= n - 1 || y >= n - 1 do continue
+			b := c + ahead[k]
+			if sea_raw[b] do continue
+			if seen_raw[b] == stamp && cost_raw[b] <= top.h do continue
+			step := d_orth if k < 4 else d_diag
+			gb := going_raw[b]
+			pc := way*pc_mul
+			pb := way*gb.wet*(30 if lake_raw[b] > 0 else 1)
+			if comm_raw[b] != 255 do pb *= 0.7 if worn_raw[b] > 0 else gb.plants
+			t := top.h + step*(pc + pb)/2 + wade_raw[b]
+			if seen_raw[b] != stamp || t < cost_raw[b] {
+				cost_raw[b], back_raw[b], seen_raw[b] = t, i32(c), stamp
 				heap_push(&g.heap, {t, i32(b)})
 			}
 		}
@@ -138,16 +167,34 @@ trails_make :: proc() {
 	}
 
 	// A bed in each square where its host holds best, the seed breaking ties; feeding ground wherever its host holds.
+	dm := fast_div_make(n)
 	side := int(region.size/DEER.across) + 1
 	beds, best := make([]int, side*side, context.temp_allocator), make([]f32, side*side, context.temp_allocator)
 	feeds := make([]bool, n*n, context.temp_allocator)
+	bed_scores := make([]f32, len(g.order), context.temp_allocator)
+	bed_bins := make([]i32, len(g.order), context.temp_allocator)
 	slice.fill(beds, -1)
-	for ci in g.order {
-		c := int(ci)
-		p := Point{x = middle_of(g, c).x, z = middle_of(g, c).y, cell = LAND_CELL}
-		feeds[c] = host(DEER.feed, &p) > 0
-		k := int((p.z + region.size/2)/DEER.across)*side + int((p.x + region.size/2)/DEER.across)
-		if s := host(DEER.bed, &p)*(0.8 + 0.4*hash01(i32(c), 0, seed + 800)); s > 0.3 && s > best[k] do beds[k], best[k] = c, s
+	Deer_Ctx :: struct { g: ^Grid, dm: Fast_Div, feeds: []bool, scores: []f32, bins: []i32, side: int }
+	dctx := Deer_Ctx{g = g, dm = dm, feeds = feeds, scores = bed_scores, bins = bed_bins, side = side}
+	shared(len(g.order), 2048, &dctx, proc(dc: ^Deer_Ctx, lo, hi: int) {
+		g, dm, side := dc.g, dc.dm, dc.side
+		d64, half := f64(g.d), region.size/2
+		s800 := seed + 800
+		#no_bounds_check for i in lo..<hi {
+			c := int(g.order[i])
+			cx, cy := fast_divmod(c, dm)
+			px, pz := (f64(cx) + 0.5)*d64 - half, (f64(cy) + 0.5)*d64 - half
+			p := Point{x = px, z = pz, cell = LAND_CELL}
+			dc.feeds[c] = host(DEER.feed, &p) > 0
+			dc.bins[i] = i32(int((pz + half)/DEER.across)*side + int((px + half)/DEER.across))
+			dc.scores[i] = host(DEER.bed, &p)*(0.8 + 0.4*hash01(i32(c), 0, s800))
+		}
+	})
+	#no_bounds_check for ci, i in g.order {
+		if s := bed_scores[i]; s > 0.3 {
+			k := int(bed_bins[i])
+			if s > best[k] do beds[k], best[k] = int(ci), s
+		}
 	}
 	// Reached is not kept: the island must hold a herd.
 	lie, feed, water := 0, 0, 0
@@ -167,7 +214,47 @@ trails_make :: proc() {
 	// way is a ford.
 	trails.going = make([]Going, n*n, context.temp_allocator)
 	defer trails.going = nil
-	shared(len(g.order), 2048, g, proc(g: ^Grid, lo, hi: int) { for c in g.order[lo:hi] do trails.going[c] = going(int(c)) })
+	walk_edges := make([][8]f32, n*n, context.temp_allocator)
+	Walk_Ctx :: struct { g: ^Grid, dm: Fast_Div, edges: [][8]f32 }
+	wctx := Walk_Ctx{g = g, dm = dm, edges = walk_edges}
+	shared(len(g.order), 2048, &wctx, proc(wc: ^Walk_Ctx, lo, hi: int) {
+		g, n, dm := wc.g, wc.g.n, wc.dm
+		d_orth, d_diag := g.d, g.d*math.SQRT_TWO
+		z_raw := raw_data(g.z)
+		sea_raw := raw_data(g.sea)
+		slope_raw := raw_data(land.slope)
+		wade_raw := raw_data(trails.wade)
+		edges := raw_data(wc.edges)
+		offsets := OFFSETS
+		#no_bounds_check for ci in g.order[lo:hi] {
+			c := int(ci)
+			trails.going[c] = going(c)
+			cx, cy := fast_divmod(c, dm)
+			zc, sc := z_raw[c], slope_raw[c]
+			for o, k in offsets {
+				x, y := cx + o.x, cy + o.y
+				if x < 1 || y < 1 || x >= n - 1 || y >= n - 1 {
+					edges[c][k] = -1
+					continue
+				}
+				b := y*n + x
+				if sea_raw[b] {
+					edges[c][k] = -1
+					continue
+				}
+				step, steep := d_orth, max(sc, slope_raw[b])
+				if k >= 4 {
+					if wade_raw[c + o.x] > 0 && wade_raw[c + o.y*n] > 0 {
+						edges[c][k] = -1
+						continue
+					}
+					step = d_diag
+					steep = max(steep, slope_raw[c + o.x], slope_raw[c + o.y*n])
+				}
+				edges[c][k] = walking(abs(z_raw[b] - zc)/step, steep)
+			}
+		}
+	})
 	links := make([]u8, n*n, context.temp_allocator)   // bit k: a trail runs to the neighbour OFFSETS[k]
 	path := make([dynamic]int, context.temp_allocator)
 	age := region.history[len(region.history) - 1].steps*region.history[len(region.history) - 1].years   // since the sea last moved: a guess
@@ -180,7 +267,7 @@ trails_make :: proc() {
 			if x >= side || y >= side || beds[y*side + x] < 0 do continue
 			to = beds[y*side + x]
 		}
-		end := trace(b, to, want, feeds)
+		end := trace(b, to, want, feeds, walk_edges, dm)
 		if end < 0 do continue
 		clear(&path)
 		for c := end; c >= 0; c = int(trails.back[c]) do append(&path, c)
@@ -251,22 +338,79 @@ trails_make :: proc() {
 			}
 		}
 	}
+	// Pack trail bucket segments into a contiguous CSR table for fast AABB/squared-distance queries.
+	nb := len(trails.buckets)
+	trails.fast_off = make([]i32, nb + 1)
+	total := 0
+	for b, i in trails.buckets {
+		trails.fast_off[i] = i32(total)
+		total += len(b)
+	}
+	trails.fast_off[nb] = i32(total)
+	trails.fast_entries = make([]Trail_Entry, total)
+	pos := 0
+	for b in trails.buckets {
+		for id in b {
+			s := trails.segments[id]
+			ab := s.b - s.a
+			trails.fast_entries[pos] = {
+				min_x = min(s.a.x, s.b.x) - 1e-3,
+				max_x = max(s.a.x, s.b.x) + 1e-3,
+				min_z = min(s.a.y, s.b.y) - 1e-3,
+				max_z = max(s.a.y, s.b.y) + 1e-3,
+				ax    = s.a.x,
+				az    = s.a.y,
+				abx   = ab.x,
+				abz   = ab.y,
+				denom = max(ab.x*ab.x + ab.y*ab.y, 1e-6),
+				id    = id,
+			}
+			pos += 1
+		}
+	}
 	fmt.printfln("%s: %d routes from %d beds traced in %.0f ms, %.1f km of trail, %.0f m in each km² of land, %d fords", DEER.name, routes, len(beds) - slice.count(beds, -1),
 		time.duration_milliseconds(time.since(started)), length/1000, length/(f32(len(g.order))*g.d*g.d/1e6), fords)
 }
 
 // Metres to the middle of the nearest trail, if one is within reach, and its segment.
-trail_near :: proc(x, z: f64, seg: ^i32 = nil) -> (d: f32) {
+trail_near :: proc(x, z: f64, seg: ^i32 = nil) -> (d: f32) #no_bounds_check {
 	d = ANY
-	rim := region.size/2
-	bx, bz := int(x + rim)/BUCKET, int(z + rim)/BUCKET
-	if len(trails.segments) == 0 || x < -rim || z < -rim || bx >= rivers.side || bz >= rivers.side do return
-	p := [2]f32{f32(x), f32(z)}
-	for id in trails.buckets[bz*rivers.side + bx] {
-		ab, ap := trails.segments[id].b - trails.segments[id].a, p - trails.segments[id].a
-		if e := linalg.length(ap - ab*clamp(linalg.dot(ap, ab)/max(linalg.dot(ab, ab), 1e-6), 0, 1)); e < d {
-			d = e
-			if seg != nil do seg^ = id
+	if len(trails.segments) == 0 do return
+	rim := region.size*0.5
+	if x < -rim || z < -rim do return
+	bx, bz := int(x + rim) >> 6, int(z + rim) >> 6
+	if bx >= rivers.side || bz >= rivers.side do return
+	px, pz := f32(x), f32(z)
+	bidx := bz*rivers.side + bx
+	best_d2 := f32(1e30)
+	if len(trails.fast_off) > bidx + 1 {
+		lo, hi := int(trails.fast_off[bidx]), int(trails.fast_off[bidx + 1])
+		entries := raw_data(trails.fast_entries)
+		for ei in lo..<hi {
+			e := entries[ei]
+			if d < ANY && (px < e.min_x - d || px > e.max_x + d || pz < e.min_z - d || pz > e.max_z + d) do continue
+			apx, apz := px - e.ax, pz - e.az
+			t := clamp((apx*e.abx + apz*e.abz)/e.denom, 0, 1)
+			dx, dz := apx - e.abx*t, apz - e.abz*t
+			if e2 := dx*dx + dz*dz; e2 < best_d2 {
+				if dist := math.sqrt(e2); dist < d {
+					best_d2, d = e2, dist
+					if seg != nil do seg^ = e.id
+				}
+			}
+		}
+		return
+	}
+	p := [2]f32{px, pz}
+	for id in trails.buckets[bidx] {
+		s := trails.segments[id]
+		ab, ap := s.b - s.a, p - s.a
+		dv := ap - ab*clamp(linalg.dot(ap, ab)/max(linalg.dot(ab, ab), 1e-6), 0, 1)
+		if e2 := dv.x*dv.x + dv.y*dv.y; e2 < best_d2 {
+			if dist := math.sqrt(e2); dist < d {
+				best_d2, d = e2, dist
+				if seg != nil do seg^ = id
+			}
 		}
 	}
 	return

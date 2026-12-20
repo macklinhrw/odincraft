@@ -78,7 +78,7 @@ Options :: struct {
 	hour, day:     f32,
 	has_day:       bool,
 	weather:       [2]f32,
-	fly, show:     bool,
+	fly, show, uncapped: bool,
 	width, height: i32,
 	shot:          string,
 	video:         string,
@@ -203,6 +203,7 @@ options :: proc(args: []string) -> Options {
 		case "survey": o.survey = true
 		case "place": ok = numbers(value, ",", v[:1]); o.place = int(v.x)
 		case "show":  o.show = true
+		case "uncapped": o.uncapped = true
 		case:         ok = false
 		}
 		if !ok {

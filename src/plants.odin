@@ -2,7 +2,6 @@ package main
 
 import "core:fmt"
 import "core:math"
-import sdl "vendor:sdl3"
 
 // The ground plants: what stands on the ground between the trees, drawn as two pictures crossed
 // in an X on top of a column, as other block games draw grass and ferns. They exist only near the
@@ -77,20 +76,46 @@ WET_FLOOR := #partial [Community_Kind][Plant_Kind][]Window{
 
 // The plant standing on a column, if one does, and the chance each row had there. `m` is what
 // covers the ground and `com` the community growing on it.
-plant_at :: proc(p: ^Point, m: Mat, com: Maybe(Community_Kind), chances: ^[Plant_Kind]f32 = nil) -> (kind: Plant_Kind, ok: bool) {
+plant_at :: proc(p: ^Point, m: Mat, com: Maybe(Community_Kind), chances: ^[Plant_Kind]f32 = nil, nc: ^[Plant_Kind][2]Noise_Cache = nil, nc_init: ^bit_set[Plant_Kind] = nil) -> (kind: Plant_Kind, ok: bool) {
 	k, grows := com.?
-	cx, cz := i32(math.floor(p.x)), i32(math.floor(p.z))
+	in_forest := grows && k in FORESTS
+	cx, _ := fast_floor_i32(p.x)
+	cz, _ := fast_floor_i32(p.z)
+	no_ow := .Over_Water in p.cached && p.over_water_val >= 1e20
 	for row, i in GROUND_PLANTS {
 		if !is(m, row.on) || card(row.within) > 0 && (!grows || k not_in row.within) do continue
+		site := row.host
+		if grows && len(WET_FLOOR[k][i]) != 0 {
+			site = WET_FLOOR[k][i]
+		} else if no_ow && (i == .Reed || i == .Sedge) {
+			continue
+		}
 		u := hash01(cx, cz, seed + 800 + u32(i))
 		if u >= 1.6*row.share && chances == nil do continue   // it could not come up here, however well it is hosted
+		h := host(site, p)
+		if h == 0 do continue
+		wf := f32(1)
+		if in_forest && len(WOOD_FLOOR[i]) != 0 {
+			wf = host(WOOD_FLOOR[i], p)
+			if wf == 0 do continue
+		}
+		// Clumps is at most 1.6: reject before running 2-octave fbm if even 1.6 cannot beat u.
+		if chances == nil && u >= min(row.share*1.6*h, 1)*wf do continue
 		// Clumps: smooth noise on the scale of the row's clumps, so it stands thick in some
 		// patches and is missing from others, as plants spreading by runners and seed do.
-		clumps := 1.6*smoothstep(0.3, 0.7, 0.5 + fbm(p.x, p.z, f64(row.clump), 1, 2, seed + 820 + u32(i)))
-		site := row.host
-		if grows && len(WET_FLOOR[k][i]) != 0 do site = WET_FLOOR[k][i]
-		chance := min(row.share*clumps*host(site, p), 1)
-		if grows && k in FORESTS do chance *= host(WOOD_FLOOR[i], p)
+		cn: f32
+		if nc != nil && nc_init != nil {
+			if i not_in nc_init^ {
+				noise_cache_init(&nc[i][0])
+				noise_cache_init(&nc[i][1])
+				nc_init^ += {i}
+			}
+			cn = fbm2_cached(&nc[i], p.x, p.z, f64(row.clump), 1, seed + 820 + u32(i))
+		} else {
+			cn = fbm(p.x, p.z, f64(row.clump), 1, 2, seed + 820 + u32(i))
+		}
+		clumps := 1.6*smoothstep(0.3, 0.7, 0.5 + cn)
+		chance := min(row.share*clumps*h, 1)*wf
 		if chances != nil do chances[i] = chance
 		if u < chance && chances == nil do return i, true
 		if u < chance && !ok do kind, ok = i, true
@@ -104,7 +129,7 @@ canopy_at :: proc(x, z: f64) -> f32 {
 	k, c := community_at(x, z, 1)
 	if land.community[c] == 255 do return 0
 	spacing, _, old := stand(land.age[c])
-	if gap, _, ago := gap_at(x, z, old, land.age[c]); gap do return cover(k, c, spacing)*ago/STANDS.refill
+	if gap, ago, _, _ := gap_check(x, z, old, land.age[c]); gap do return cover(k, c, spacing)*ago/STANDS.refill
 	return cover(k, c, spacing)
 }
 
@@ -112,12 +137,20 @@ canopy_at :: proc(x, z: f64) -> f32 {
 // within 8 m: one on ground gentler than 1 in 5, as a stream runs over a valley floor or a plain.
 over_water :: proc(p: ^Point) -> f32 {
 	if lake := lake_near(p.x, p.z); lake != nil do return p.h - lake.level
-	slope := land_at(land.slope, land.n, p.x, p.z)
-	if r, ok := river_near(f32(p.x), f32(p.z)); ok && r.d - r.half <= 8 && slope <= 0.2 do return p.h - (r.bank - FREEBOARD)
+	slope := point_slope(p) if p.cell != LAND_CELL else land_at(land.slope, land.n, p.x, p.z)
+	if slope <= 0.2 {
+		if r, ok := river_near_within8(f32(p.x), f32(p.z)); ok && r.d - r.half <= 8 do return p.h - (r.bank - FREEBOARD)
+	}
 	// The sea where a stream comes into a sheltered bay, which its water freshens.
-	if f, _ := fan_at(p.x, p.z); f != nil && land_at(land.surf, land.n, p.x, p.z) < SHELTER do return p.h - SEA_SURFACE
+	if f, _ := point_fan(p); f != nil {
+		surf := point_surf(p) if p.cell != LAND_CELL else land_at(land.surf, land.n, p.x, p.z)
+		if surf < SHELTER do return p.h - SEA_SURFACE
+	}
 	// On a flat, the water in the ground stands at the stream or shore it drains to.
-	if slope <= MARSH_FLAT do if t := land_at(land.table, land.n, p.x, p.z); t < 10 do return p.h - land_at(land.z[0], land.n, p.x, p.z) + t
+	if slope <= MARSH_FLAT do if t := land_at(land.table, land.n, p.x, p.z); t < 10 {
+		lz := point_land_z(p) if p.cell != LAND_CELL else land_at(land.z[0], land.n, p.x, p.z)
+		return p.h - lz + t
+	}
 	return ANY
 }
 
@@ -147,26 +180,16 @@ plants_drowned :: proc(wt: ^Water, c: ^Chunk) -> (n: int) {
 
 // Upload a chunk's plants, leaving out any standing in more water than its row can, so a plant
 // the simulated water has flooded goes. Returns how many were left out.
-plants_upload :: proc(dev: ^sdl.GPUDevice, c: ^Chunk, wt: ^Water) -> (drowned: int) {
+plants_upload :: proc(g: ^Gpu, c: ^Chunk, wt: ^Water) -> (drowned: int) {
 	kept := make([dynamic]Quad, 0, len(c.plants), context.temp_allocator)
 	for q in c.plants {
 		if plant_drowned(wt, c, q) do drowned += 1
 		else do append(&kept, q)
 	}
-	if c.plant_buf != nil do sdl.ReleaseGPUBuffer(dev, c.plant_buf)
-	c.plant_buf, c.plant_count = nil, u32(len(kept))
+	arena_free(&g.plant_arena, c.plant_span)
+	c.plant_span, c.plant_count = {}, u32(len(kept))
 	if len(kept) == 0 do return
-	n := u32(len(kept)*size_of(Quad))
-	c.plant_buf = sdl.CreateGPUBuffer(dev, {usage = {.VERTEX}, size = n})
-	staging := sdl.CreateGPUTransferBuffer(dev, {usage = .UPLOAD, size = n})
-	copy((cast([^]u8)sdl.MapGPUTransferBuffer(dev, staging, false))[:n], (cast([^]u8)raw_data(kept))[:n])
-	sdl.UnmapGPUTransferBuffer(dev, staging)
-	cmd := sdl.AcquireGPUCommandBuffer(dev)
-	pass := sdl.BeginGPUCopyPass(cmd)
-	sdl.UploadToGPUBuffer(pass, {staging, 0}, {c.plant_buf, 0, n}, false)
-	sdl.EndGPUCopyPass(pass)
-	_ = sdl.SubmitGPUCommandBuffer(cmd)
-	sdl.ReleaseGPUTransferBuffer(dev, staging)
+	c.plant_span = arena_upload(&g.plant_arena, g.dev, &g.uploads, raw_data(kept), u32(len(kept)), {c.key.x*CHUNK, c.y_base, c.key.z*CHUNK, 1})
 	return
 }
 

@@ -59,25 +59,58 @@ spring_site :: proc(g: ^Grid, c: int) -> (at: [2]f64, over, under: Mat, ok: bool
 // Use the local drainage direction as the first approximation of the
 // hydraulic gradient. Keep subterranean and channel water separate even
 // at the last cell so a coastal seep cannot be counted at a river mouth.
-land_flow :: proc(g: ^Grid) {
+land_flow :: proc(g: ^Grid) #no_bounds_check {
 	land.hydro = make([]Hydrology, g.n*g.n)
 	land.flow = make([]f32, g.n*g.n)
-	dry := make([]f32, g.n*g.n)
-	defer delete(dry)
-	for ci in g.order {
-		c := int(ci)
-		at := middle_of(g, c)
-		p := Point{x = at.x, z = at.y, cell = LAND_CELL}
-		runoff, recharge, _ := yield_at(&p)
-		// A drier catchment gets less direct flow between rain events.
-		contrast := clamp(0.40 + 0.50*dryness(temperature_at(&p), region.climate.swing, max(rain_at(&p), 1)), 0.4, 0.95)
-		days := f32(180) if recharge > runoff else 35
-		store, _, delayed := season_store(recharge, days, contrast)
-		scale := g.d*g.d/(1000*YEAR_SECONDS)
-		h := &land.hydro[c]
-		h.recharge, h.store, h.through = recharge, store, recharge*scale
-		h.low, dry[c], land.flow[c] = runoff*(1 - contrast)*scale, delayed*scale, runoff*scale
+	dry := make([]f32, g.n*g.n, context.temp_allocator)
+	Flow_Ctx :: struct {
+		g:     ^Grid,
+		dm:    Fast_Div,
+		dry:   []f32,
+		e180:  f32,
+		e35:   f32,
+		scale: f32,
 	}
+	fctx := Flow_Ctx{
+		g     = g,
+		dm    = fast_div_make(g.n),
+		dry   = dry,
+		e180  = math.exp(-SEASON_DAYS/f32(180)),
+		e35   = math.exp(-SEASON_DAYS/f32(35)),
+		scale = g.d*g.d/(1000*YEAR_SECONDS),
+	}
+	shared(len(g.order), 2048, &fctx, proc(fc: ^Flow_Ctx, lo, hi: int) {
+		g, dm := fc.g, fc.dm
+		d64, half := f64(g.d), region.size/2
+		rn := land.n >> 2
+		cmean, cswing := region.climate.mean, region.climate.swing
+		e180, e35, scale := fc.e180, fc.e35, fc.scale
+		z_raw := raw_data(g.z)
+		hydro_raw := raw_data(land.hydro)
+		flow_raw := raw_data(land.flow)
+		dry_raw := raw_data(fc.dry)
+		#no_bounds_check for ci in g.order[lo:hi] {
+			c := int(ci)
+			cx, cy := fast_divmod(c, dm)
+			ax, az := (f64(cx) + 0.5)*d64 - half, (f64(cy) + 0.5)*d64 - half
+			rain := land_at(land.rain, rn, ax, az)
+			temp := cmean - LAPSE*max(z_raw[c], 0)
+			m := rock_in(z_raw[c] - 0.5, grid_under(g, c), ROCK_SIM)
+			runs := 1 - SOAKS if is(m, SINKS) else 0.48 if is(m, PASSES) else f32(0.91)
+			runoff, recharge, _ := water_yield(rain, temp, runs)
+			// A drier catchment gets less direct flow between rain events.
+			contrast := clamp(0.40 + 0.50*dryness(temp, cswing, max(rain, 1)), 0.4, 0.95)
+			days := f32(180) if recharge > runoff else f32(35)
+			e := e180 if recharge > runoff else e35
+			mean := recharge*days/(2*SEASON_DAYS)
+			rise := mean*contrast*(1 - e)/(1 + e)
+			high, low := mean + rise, mean - rise
+			delayed := recharge*(1 - contrast) + 2*(high - low)
+			h := &hydro_raw[c]
+			h.recharge, h.store, h.through = recharge, high, recharge*scale
+			h.low, dry_raw[c], flow_raw[c] = runoff*(1 - contrast)*scale, delayed*scale, runoff*scale
+		}
+	})
 	seep, returned, direct: f64
 	#reverse for ci in g.order {
 		c, r := int(ci), g.next[ci]
@@ -114,32 +147,39 @@ land_flow :: proc(g: ^Grid) {
 // Look for a connected spill, not just low ground near the river. A flood
 // loses head as it spreads. Do not relay it across a divide or over a cliff.
 // The heap orders nonnegative floats, so take inverse head for highest first.
-spread_flood :: proc(g: ^Grid, h: []Hydrology, streams: []bool, lakes: []u8) {
+spread_flood :: proc(g: ^Grid, h: []Hydrology, streams: []bool, lakes: []u8) #no_bounds_check {
+	n := g.n
+	dm := fast_div_make(n)
 	heap_clear(&g.heap)
-	for c in g.order do if h[c].flood > 0 do heap_push(&g.heap, {1/(1 + g.z[c] + h[c].flood), c})
+	z_raw := raw_data(g.z)
+	sea_raw := raw_data(g.sea)
+	h_raw := raw_data(h)
+	s_raw := raw_data(streams)
+	l_raw := raw_data(lakes)
+	for c in g.order do if h_raw[c].flood > 0 do heap_push(&g.heap, {1/(1 + z_raw[c] + h_raw[c].flood), c})
 	for g.heap.n > 0 {
 		item := heap_pop(&g.heap)
 		c := int(item.c)
-		head := g.z[c] + h[c].flood
+		head := z_raw[c] + h_raw[c].flood
 		if item.h > 1/(1 + head) do continue
+		cx, cz := fast_divmod(c, dm)
 		for o in SIDES_OF_CELL {
-			x, z := c%g.n + o.x, c/g.n + o.y
-			if x < 0 || z < 0 || x >= g.n || z >= g.n do continue
-			j := z*g.n + x
-			if g.sea[j] || lakes[j] > 0 || streams[j] do continue
-			depth := head - 0.12 - g.z[j]
-			if depth <= h[j].flood || depth > 2.5 do continue
-			h[j].flood = depth
-			heap_push(&g.heap, {1/(1 + g.z[j] + depth), i32(j)})
+			x, z := cx + o.x, cz + o.y
+			if x < 0 || z < 0 || x >= n || z >= n do continue
+			j := z*n + x
+			if sea_raw[j] || l_raw[j] > 0 || s_raw[j] do continue
+			depth := head - 0.12 - z_raw[j]
+			if depth <= h_raw[j].flood || depth > 2.5 do continue
+			h_raw[j].flood = depth
+			heap_push(&g.heap, {1/(1 + z_raw[j] + depth), i32(j)})
 		}
 	}
 }
 
 // A high tide can reach a low flat only from open sea, through other
 // low cells. Use a relative index. Fresh river flow dilutes it.
-tidal_reach :: proc(g: ^Grid, sea: []f32) {
-	q := make([dynamic]i32)
-	defer delete(q)
+tidal_reach :: proc(g: ^Grid, sea: []f32) #no_bounds_check {
+	q := make([dynamic]i32, context.temp_allocator)
 	for c in g.order do if g.z[c] < 1.6 && land.inland[c] <= g.d && land.lake[c] == 0 {
 		for o in SIDES_OF_CELL do if sea[int(c) + o.x + o.y*g.n] > 0 {
 			land.hydro[c].salt = 1
@@ -165,9 +205,8 @@ tidal_reach :: proc(g: ^Grid, sea: []f32) {
 // g.load belongs to a different step, before coast retreat and slides.
 // Keep gravels and fines separate, in m³ over a representative century.
 Sediment :: struct { supplied, stored, exported: [2]f64 }
-alluvium :: proc(g: ^Grid) {
-	load := make([][2]f32, g.n*g.n)
-	defer delete(load)
+alluvium :: proc(g: ^Grid) #no_bounds_check {
+	load := make([][2]f32, g.n*g.n, context.temp_allocator)
 	a := g.d*g.d
 	b := &land.sediment
 	#reverse for ci in g.order {
@@ -218,7 +257,7 @@ alluvium :: proc(g: ^Grid) {
 // Form a wet and a dry root-zone estimate separately from cold-air relief.
 // These trial depths and durations are indices for the habitat rules.
 // A perched rain-fed wetland can stand well above the river below it.
-floodplains :: proc(g: ^Grid, sea: []f32) {
+floodplains :: proc(g: ^Grid, sea: []f32) #no_bounds_check {
 	tidal_reach(g, sea)
 	for c in g.order {
 		h := &land.hydro[c]
@@ -245,28 +284,44 @@ floodplains :: proc(g: ^Grid, sea: []f32) {
 			}
 		}
 	}
-	for ci in g.order {
-		c := int(ci)
-		h := &land.hydro[c]
-		land.soil[c] = min(6, land.soil[c] + h.deposit)
-		if land.table[c] >= SANK || land.slope[c] > 0.16 || land.lake[c] > 0 do continue
-		at := middle_of(g, c)
-		p := Point{x = at.x, z = at.y, cell = LAND_CELL}
-		excess := rain_at(&p) - max(0, 376 + 31.4*temperature_at(&p))
-		flat := smoothstep(0.11, 0.012, land.slope[c])
-		// Raised peat lawns need rainfall, a gentle surface and a slow
-		// outlet. A highly permeable outcrop drains too quickly.
-		sealed := !is(rock_in(g.z[c] - 0.5, grid_under(g, c), ROCK_SIM), PASSES)
-		rainfed := flat*smoothstep(1100, 2300, excess)*smoothstep(0.6, 1.7, land.soil[c]) if sealed else f32(0)
-		reach := smoothstep(1.8, 0, max(0, land.table[c]))
-		wet := max(0.74*flat*reach, rainfed, 0.94*h.seep, 0.88*h.salt, flat*min(0.88, 0.31 + 0.52*h.flood)*smoothstep(0, 0.12, h.flood))
-		h.saturation = wet
-		if wet > 0.18 do land.table[c] = min(max(0, land.table[c]), 1.1*(1 - wet))
-		if wet > 0.76 && h.flood < 0.12 && h.salt < 0.05 {
-			last := region.history[len(region.history)-1]
-			years := min(f32(6000), last.years*last.steps)
-			if abs(land.slid[c]) > 0.5 do years = min(years, region.features[landslide.feature].age)
-			h.peat = 0.00052*years*smoothstep(0.76, 0.99, wet)
+	Flood_Ctx :: struct { g: ^Grid, dm: Fast_Div, last_years: f32 }
+	last := region.history[len(region.history) - 1]
+	fctx := Flood_Ctx{g = g, dm = fast_div_make(g.n), last_years = min(f32(6000), last.years*last.steps)}
+	shared(len(g.order), 2048, &fctx, proc(fc: ^Flood_Ctx, lo, hi: int) {
+		g, dm, last_years := fc.g, fc.dm, fc.last_years
+		d64, half := f64(g.d), region.size/2
+		rn := land.n >> 2
+		cmean := region.climate.mean
+		z_raw := raw_data(g.z)
+		hydro_raw := raw_data(land.hydro)
+		soil_raw := raw_data(land.soil)
+		table_raw := raw_data(land.table)
+		slope_raw := raw_data(land.slope)
+		lake_raw := raw_data(land.lake)
+		slid_raw := raw_data(land.slid)
+		#no_bounds_check for ci in g.order[lo:hi] {
+			c := int(ci)
+			h := &hydro_raw[c]
+			soil_raw[c] = min(6, soil_raw[c] + h.deposit)
+			if table_raw[c] >= SANK || slope_raw[c] > 0.16 || lake_raw[c] > 0 do continue
+			cx, cy := fast_divmod(c, dm)
+			ax, az := (f64(cx) + 0.5)*d64 - half, (f64(cy) + 0.5)*d64 - half
+			temp := cmean - LAPSE*max(z_raw[c], 0)
+			excess := land_at(land.rain, rn, ax, az) - max(0, 376 + 31.4*temp)
+			flat := smoothstep(0.11, 0.012, slope_raw[c])
+			// Raised peat lawns need rainfall, a gentle surface and a slow
+			// outlet. A highly permeable outcrop drains too quickly.
+			sealed := !is(rock_in(z_raw[c] - 0.5, grid_under(g, c), ROCK_SIM), PASSES)
+			rainfed := flat*smoothstep(1100, 2300, excess)*smoothstep(0.6, 1.7, soil_raw[c]) if sealed else f32(0)
+			reach := smoothstep(1.8, 0, max(0, table_raw[c]))
+			wet := max(0.74*flat*reach, rainfed, 0.94*h.seep, 0.88*h.salt, flat*min(0.88, 0.31 + 0.52*h.flood)*smoothstep(0, 0.12, h.flood))
+			h.saturation = wet
+			if wet > 0.18 do table_raw[c] = min(max(0, table_raw[c]), 1.1*(1 - wet))
+			if wet > 0.76 && h.flood < 0.12 && h.salt < 0.05 {
+				years := last_years
+				if abs(slid_raw[c]) > 0.5 do years = min(years, region.features[landslide.feature].age)
+				h.peat = 0.00052*years*smoothstep(0.76, 0.99, wet)
+			}
 		}
-	}
+	})
 }

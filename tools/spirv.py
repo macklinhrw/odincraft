@@ -42,7 +42,7 @@ def shader(shared, structs, stage, result, name, args, body):
     vertex = stage == "vertex"
     # GLSL disallows derivatives in a vertex module, even in unused functions.
     if vertex:
-        shared = re.sub(r"^static \w+ outlined\(.*?^}", "", shared, flags=re.M | re.S)
+        shared = re.sub(r"^static \w+ (?:outlined|water_shade)\(.*?^}", "", shared, flags=re.M | re.S)
     code = ["#version 450", "#define saturate(x) clamp((x), 0.0, 1.0)", translate(shared)]
     inputs = []
     outputs = []
@@ -75,8 +75,19 @@ def shader(shared, structs, stage, result, name, args, body):
                 location += 1
         return f"{typename}({', '.join(values)})"
 
-    # Vertex uniforms use set 1, fragment textures and uniforms sets 2 and 3.
+    # Vertex storage buffers use set 0, vertex uniforms set 1, fragment textures/storage set 2, fragment uniforms set 3.
+    storage_slot = 0
     for arg in args.split(",") if args else []:
+        s_arg = arg.strip()
+        if "device " in s_arg:
+            m = re.fullmatch(r"(?:const\s+)?device\s+(\w+)\s*\*\s*(\w+)\s*\[\[buffer\((\d+)\)\]\]", s_arg)
+            if not m:
+                raise ValueError(arg)
+            typ, var, _ = m.groups()
+            var = translate(var)
+            code.append(f"layout(std430,set={0 if vertex else 2},binding={storage_slot}) readonly buffer S{storage_slot} {{ {translate(typ)} {var}[]; }};")
+            storage_slot += 1
+            continue
         typ, var, tag = arg.replace("constant ", "").replace("&", "").split()
         var = translate(var)
         if tag == "[[stage_in]]":
