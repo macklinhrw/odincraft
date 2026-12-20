@@ -4,7 +4,6 @@ import "core:fmt"
 import "core:math"
 import "core:os"
 import "core:slice"
-import "core:sys/posix"
 import sdl "vendor:sdl3"
 
 // The game: start-up, the frame loop and its input, and the bench report. Command-line options are
@@ -184,7 +183,7 @@ main :: proc() {
 	unseen := filming || (opt.shot != "" || opt.bench > 0) && !opt.show
 	// A window is opened only for a person: one asked for by --show, or a run started from a terminal.
 	// A script or an agent that forgets --shot or --bench is told so, and nothing appears on the owner's screen.
-	if !unseen && !opt.show && !posix.isatty(posix.STDIN_FILENO) {
+	if !unseen && !opt.show && !os.is_tty(os.stdin) {
 		fmt.eprintln("no terminal: this run would open the game's window. Add --shot=file or --bench=seconds to draw unseen, or --show if the owner asked to watch")
 		os.exit(2)
 	}

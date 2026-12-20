@@ -123,7 +123,11 @@ load_b8_mask :: #force_inline proc(s: []bool, idx: int) -> U8 {
 
 @(private="file")
 mask8_bits :: #force_inline proc(m: U8) -> u32 {
-	return u32(transmute(u8)simd.extract_msbs(m))
+	when ODIN_ARCH == .arm64 {
+		return simd.reduce_add_bisect(simd.bit_and(m, U8{1, 2, 4, 8, 16, 32, 64, 128}))
+	} else {
+		return u32(transmute(u8)simd.extract_msbs(m))
+	}
 }
 
 water_init :: proc(wt: ^Water, dev: ^sdl.GPUDevice) {
@@ -1361,7 +1365,13 @@ water_surface_rows :: proc(wt: ^Water, c: ^Chunk, shown_row, calm_row: [CHUNK]u3
 			top4 := F4{p0.top, p1.top, p2.top, p3.top}
 			lo := simd.reduce_min(simd.select(wet4, top4, wall4))
 			hi := simd.reduce_max(simd.select(wet4, top4, nwall4))
-			ni := intrinsics.count_ones(u32(transmute(u8)simd.extract_msbs(wet4)))
+			ni: u32
+			when ODIN_ARCH == .arm64 {
+				I4 :: #simd[4]i32
+				ni = u32(-simd.reduce_add_bisect(transmute(I4)wet4))
+			} else {
+				ni = intrinsics.count_ones(u32(transmute(u8)simd.extract_msbs(wet4)))
+			}
 			inv_n := INV_N[ni]
 			sum := (p0.top + p1.top) + (p2.top + p3.top)
 			depth := (p0.depth + p1.depth) + (p2.depth + p3.depth)

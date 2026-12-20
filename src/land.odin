@@ -5,23 +5,23 @@ import "core:fmt"
 import fnv "core:hash"
 import "core:math"
 import "core:mem"
+import "core:mem/virtual"
 import "core:os"
 import "core:simd"
 import "core:slice"
-import "core:sys/posix"
 import "core:time"
 
 sparse_make :: proc($T: typeid, count: int) -> []T {
 	if count <= 0 do return nil
 	bytes := uint(count) * size_of(T)
-	ptr := posix.mmap(nil, bytes, {.READ, .WRITE}, {.PRIVATE, .ANONYMOUS}, -1, 0)
-	if ptr == posix.MAP_FAILED do return make([]T, count)
-	return slice.from_ptr((^T)(ptr), count)
+	data, err := virtual.reserve_and_commit(bytes)
+	if err != nil do panic("sparse_make: virtual memory allocation failed")
+	return slice.from_ptr((^T)(raw_data(data)), count)
 }
 
 sparse_free :: proc(s: []$T) {
 	if len(s) == 0 do return
-	posix.munmap(raw_data(s), uint(len(s)) * size_of(T))
+	virtual.release(raw_data(s), uint(len(s)) * size_of(T))
 }
 
 shrink_dyn :: proc(a: ^[dynamic]$T) {
@@ -46,6 +46,14 @@ when ODIN_OS == .Linux {
 		_malloc_trim :: proc(pad: uint) -> i32 ---
 	}
 	heap_trim :: proc() { _ = _malloc_trim(0) }
+} else when ODIN_OS == .Darwin {
+	foreign import libsys_trim "system:System"
+	@(default_calling_convention="c")
+	foreign libsys_trim {
+		@(link_name="malloc_zone_pressure_relief")
+		_malloc_zone_pressure_relief :: proc(zone: rawptr, goal: uint) -> uint ---
+	}
+	heap_trim :: proc() { _ = _malloc_zone_pressure_relief(nil, 0) }
 } else {
 	heap_trim :: proc() {}
 }
@@ -813,7 +821,7 @@ shore_cached :: #force_inline proc(sh_nc: ^[4]Noise_Cache, x, z: f64, positive_o
 // cache lines further into a page than the one before. Arrays made alone begin a whole number of
 // pages apart, which puts a cell's values in all of them into one set of the cache, which holds
 // eight, and a step of the forming reads a dozen for each cell.
-room :: proc(n: int, $T: typeid) -> int { return (n*n*size_of(T) + 63)/64*64 + 1280 }
+room :: proc(n: int, $T: typeid) -> int { return ((n*n*size_of(T) + 127) &~ 127) + 1280 }
 carve :: proc(block: []u8, at: ^int, n: int, $T: typeid) -> []T {
 	defer at^ += room(n, T)
 	return slice.from_ptr((^T)(&block[at^]), n*n)

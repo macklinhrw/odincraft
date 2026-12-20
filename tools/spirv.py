@@ -36,8 +36,7 @@ def translate(s):
              .replace("any(local > size + 0.001)", "any(greaterThan(local, size + 0.001))")
              .replace("all(abs(away) < 16)", "all(lessThan(abs(away), ivec2(16)))")
              .replace("simulated.read(uvec2(chunk & 31))", "texelFetch(simulated, chunk & 31, 0)")
-             .replace("discard_fragment()", "discard")
-             .replace(" / 255.0, 2.2)", " / 255.0, vec3(2.2))"))
+             .replace("discard_fragment()", "discard"))
 
 
 def shader(shared, structs, stage, result, name, args, body, early_z=False):
@@ -47,7 +46,7 @@ def shader(shared, structs, stage, result, name, args, body, early_z=False):
         shared = re.sub(r"^static \w+ (?:outlined|water_shade)\(.*?^}", "", shared, flags=re.M | re.S)
     uses_frame = "constant Frame &f" in args
     if uses_frame:
-        # Read Frame directly from the uniform block instead of copying the 528-byte struct
+        # Read Frame directly from the uniform block instead of copying the 624-byte struct
         # by value into every helper function (which causes dynamic-index register spills).
         shared = re.sub(r",\s*constant Frame &f\b", "", shared)
         shared = re.sub(r",\s*f(?=[,\)])", "", shared)
@@ -157,9 +156,10 @@ def main():
         spv.unlink(missing_ok=True)
         path.write_text(code)
         subprocess.run(["glslangValidator", "-V", "-o", spv, path], check=True)
-    for spv in dest.glob("*.spv"):
-        if spv.stem not in {stage[3] for stage in stages}:
-            spv.unlink()
+    valid = {stage[3] for stage in stages}
+    for old in (*dest.glob("*.spv"), *dest.glob("*.vert"), *dest.glob("*.frag")):
+        if old.stem not in valid:
+            old.unlink()
 
 
 if __name__ == "__main__":

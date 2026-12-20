@@ -10,6 +10,7 @@ import "core:math"
 import "core:math/linalg"
 import "core:os"
 import "core:strings"
+import "core:time"
 import sdl "vendor:sdl3"
 
 // Drawing. A frame is: four sun shadow maps, the cloud layer at half size, then terrain, sky (where no terrain is) and water
@@ -241,7 +242,6 @@ Gpu :: struct {
 	dev:            ^sdl.GPUDevice,
 	window:         ^sdl.Window,
 	format:         sdl.GPUTextureFormat,
-	source:         cstring,
 	w, h:           u32,
 	color, depth:   ^sdl.GPUTexture,   // multisampled
 	scene:          ^sdl.GPUTexture,   // resolved frame
@@ -259,7 +259,7 @@ Gpu :: struct {
 	leaf, leaf_nocut:         ^sdl.GPUGraphicsPipeline,
 	plant, plant_nocut:       ^sdl.GPUGraphicsPipeline,
 	shadow_pipe, shadow_nocut: ^sdl.GPUGraphicsPipeline,
-	sky, water, river, pool, present, cloud_pipe, cloud_map_pipe, box: ^sdl.GPUGraphicsPipeline,
+	sky, water, river, pool, present, crosshair, cloud_pipe, cloud_map_pipe, box: ^sdl.GPUGraphicsPipeline,
 	uploads:        Upload_Batch,
 	terrain_arena:  Gpu_Arena,
 	plant_arena:    Gpu_Arena,
@@ -569,7 +569,6 @@ fatal :: proc(what: string) -> ! {
 Pipeline :: struct {
 	vs, fs:                                           cstring,
 	vs_uniforms, vs_storage, fs_uniforms, fs_samplers: u32,
-	quads:                                bool,   // takes Quad instances
 	indexed_quads:                        bool,   // triangle-list indexed vertex-pulled quads
 	ribbon:                               bool,   // takes plain positions
 	pool:                                 bool,   // takes Water_Quad instances
@@ -579,37 +578,55 @@ Pipeline :: struct {
 	samples:                              sdl.GPUSampleCount,
 	depth, depth_write:                   bool,
 	compare:                              sdl.GPUCompareOp,       // .INVALID for no depth test
-	blend, clamp_depth, no_color_write:   bool,
+	blend, invert, clamp_depth, no_color_write: bool,
 	coverage:                             bool,   // alpha to coverage, for cut-out pictures
 	depth_format:                         sdl.GPUTextureFormat, // defaults to D32_FLOAT
 }
 
-make_pipeline :: proc(g: ^Gpu, p: Pipeline) -> ^sdl.GPUGraphicsPipeline {
-	shader :: proc(g: ^Gpu, entry: cstring, stage: sdl.GPUShaderStage, uniforms, storage, samplers: u32) -> ^sdl.GPUShader {
-		// Linux uses one compiled module per entry (tools/spirv.py).
+Shader_Key :: struct {
+	entry:    cstring,
+	stage:    sdl.GPUShaderStage,
+	uniforms: u32,
+	storage:  u32,
+	samplers: u32,
+}
+
+Shader_Cache :: struct {
+	shaders:  map[Shader_Key]^sdl.GPUShader,
+	source:   cstring,
+	metallib: []u8,
+}
+
+make_pipeline :: proc(g: ^Gpu, cache: ^Shader_Cache, p: Pipeline) -> ^sdl.GPUGraphicsPipeline {
+	shader :: proc(g: ^Gpu, cache: ^Shader_Cache, entry: cstring, stage: sdl.GPUShaderStage, uniforms, storage, samplers: u32) -> ^sdl.GPUShader {
+		key := Shader_Key{entry, stage, uniforms, storage, samplers}
+		if cached, ok := cache.shaders[key]; ok do return cached
+		// Linux uses one compiled SPIR-V module per entry (tools/spirv.py).
+		// macOS uses precompiled build/shaders.metallib when present and fresh, falling back to embedded MSL.
 		info := sdl.GPUShaderCreateInfo{
 			entrypoint = entry, format = {.MSL},
 			stage = stage, num_samplers = samplers, num_storage_buffers = storage, num_uniform_buffers = uniforms,
 		}
-		if ODIN_OS == .Linux {
+		if ODIN_OS != .Darwin {
 			path := fmt.tprintf("%s/spirv/%s.spv", os.dir(os.args[0]), entry)
 			code, err := os.read_entire_file(path, context.temp_allocator)
 			if err != nil do panic(fmt.tprintf("cannot load %s, rebuild with tools/linux.sh", path))
 			info.code_size, info.code, info.entrypoint, info.format = len(code), raw_data(code), "main", {.SPIRV}
+		} else if len(cache.metallib) > 0 {
+			info.code_size, info.code, info.format = len(cache.metallib), raw_data(cache.metallib), {.METALLIB}
 		} else {
-			info.code_size, info.code = len(g.source), cast([^]u8)g.source
+			info.code_size, info.code = len(cache.source), cast([^]u8)cache.source
 		}
 		s := sdl.CreateGPUShader(g.dev, info)
 		if s == nil do fatal(string(entry))
+		cache.shaders[key] = s
 		return s
 	}
-	vs := shader(g, p.vs, .VERTEX, p.vs_uniforms, p.vs_storage, 0)
-	fs := shader(g, p.fs, .FRAGMENT, p.fs_uniforms, 0, p.fs_samplers)
-	defer sdl.ReleaseGPUShader(g.dev, vs)
-	defer sdl.ReleaseGPUShader(g.dev, fs)
+	vs := shader(g, cache, p.vs, .VERTEX, p.vs_uniforms, p.vs_storage, 0)
+	fs := shader(g, cache, p.fs, .FRAGMENT, p.fs_uniforms, 0, p.fs_samplers)
 
-	buffers := [1]sdl.GPUVertexBufferDescription{{slot = 0, pitch = size_of(Quad), input_rate = .INSTANCE}}
-	attributes := [8]sdl.GPUVertexAttribute{0 = {location = 0, format = .SHORT4, offset = 0}, 1 = {location = 1, format = .USHORT4, offset = 8}, 2 = {location = 2, format = .USHORT2, offset = 16}}
+	buffers: [1]sdl.GPUVertexBufferDescription
+	attributes: [8]sdl.GPUVertexAttribute
 	targets := [1]sdl.GPUColorTargetDescription{{format = p.color}}
 	if p.no_color_write {
 		targets[0].blend_state.enable_color_write_mask = true
@@ -620,6 +637,13 @@ make_pipeline :: proc(g: ^Gpu, p: Pipeline) -> ^sdl.GPUGraphicsPipeline {
 			enable_blend = true,
 			src_color_blendfactor = .SRC_ALPHA, dst_color_blendfactor = .ONE_MINUS_SRC_ALPHA, color_blend_op = .ADD,
 			src_alpha_blendfactor = .ONE, dst_alpha_blendfactor = .ONE_MINUS_SRC_ALPHA, alpha_blend_op = .ADD,
+		}
+	}
+	if p.invert {
+		targets[0].blend_state = {
+			enable_blend = true,
+			src_color_blendfactor = .ONE_MINUS_DST_COLOR, dst_color_blendfactor = .ZERO, color_blend_op = .ADD,
+			src_alpha_blendfactor = .ZERO, dst_alpha_blendfactor = .ONE, alpha_blend_op = .ADD,
 		}
 	}
 	info := sdl.GPUGraphicsPipelineCreateInfo {
@@ -636,7 +660,6 @@ make_pipeline :: proc(g: ^Gpu, p: Pipeline) -> ^sdl.GPUGraphicsPipeline {
 			depth_stencil_format = p.depth_format if p.depth_format != .INVALID else .D32_FLOAT, has_depth_stencil_target = p.depth,
 		},
 	}
-	if p.quads do info.vertex_input_state = {raw_data(&buffers), 1, raw_data(&attributes), 3}
 	if p.ribbon {
 		buffers[0] = {slot = 0, pitch = size_of([4]f32), input_rate = .VERTEX}
 		attributes[0] = {location = 0, format = .FLOAT4, offset = 0}
@@ -694,18 +717,44 @@ atlas_layers :: proc(g: ^Gpu, file: []u8, rows: int, wrong: string) -> (tex: ^sd
 
 gpu_init :: proc(g: ^Gpu, window: ^sdl.Window) {
 	g.window = window
+	cache: Shader_Cache
+	defer {
+		for _, s in cache.shaders do sdl.ReleaseGPUShader(g.dev, s)
+		delete(cache.shaders)
+		delete(cache.source)
+		delete(cache.metallib)
+	}
 	if ODIN_OS == .Linux {
 		// An offscreen Vulkan device needs no presentation surface or swapchain.
 		g.dev = sdl.CreateGPUDevice({.SPIRV}, false, "vulkan")
 		if g.dev == nil do fatal("Vulkan device")
 		g.format = .R8G8B8A8_UNORM
 		fmt.println("offscreen Vulkan on", sdl.GetStringProperty(sdl.GetGPUDeviceProperties(g.dev), sdl.PROP_GPU_DEVICE_NAME_STRING, "unknown GPU"))
-	} else {
-		g.dev = sdl.CreateGPUDevice({.MSL}, false, nil)
+	} else if ODIN_OS == .Darwin {
+		g.dev = sdl.CreateGPUDevice({.METALLIB, .MSL}, false, nil)
 		if g.dev == nil || !sdl.ClaimWindowForGPUDevice(g.dev, window) do fatal("GPU device")
 		_ = sdl.SetGPUSwapchainParameters(g.dev, window, .SDR, .VSYNC)
 		g.format = sdl.GetGPUSwapchainTextureFormat(g.dev, window)
-		g.source = strings.clone_to_cstring(SHADERS)
+		lib_path := fmt.tprintf("%s/shaders.metallib", os.dir(os.args[0]))
+		if lib_time, lerr := os.modification_time_by_path(lib_path); lerr == nil {
+			fresh := true
+			if src_time, serr := os.modification_time_by_path("src/shaders.metal"); serr == nil {
+				fresh = time.diff(src_time, lib_time) >= 0
+			}
+			if fresh {
+				if data, rerr := os.read_entire_file(lib_path, context.allocator); rerr == nil {
+					cache.metallib = data
+				}
+			}
+		}
+		if len(cache.metallib) == 0 {
+			cache.source = strings.clone_to_cstring(SHADERS)
+		}
+	} else {
+		g.dev = sdl.CreateGPUDevice({.SPIRV}, false, nil)
+		if g.dev == nil || !sdl.ClaimWindowForGPUDevice(g.dev, window) do fatal("GPU device")
+		_ = sdl.SetGPUSwapchainParameters(g.dev, window, .SDR, .VSYNC)
+		g.format = sdl.GetGPUSwapchainTextureFormat(g.dev, window)
 	}
 
 	g.shadow = sdl.CreateGPUTexture(g.dev, {
@@ -738,75 +787,79 @@ gpu_init :: proc(g: ^Gpu, window: ^sdl.Window) {
 
 	// Depth runs from 1 at the near plane to 0 at infinity, which keeps precision at long range.
 	// Opaque terrain is drawn front-to-back in 32 distance bins for hardware Early-Z in a single pass.
-	g.terrain = make_pipeline(g, {
+	g.terrain = make_pipeline(g, &cache, {
 		vs = "vs_terrain", fs = "fs_terrain", vs_uniforms = 1, vs_storage = 2, fs_uniforms = 1, fs_samplers = 5, indexed_quads = true,
 		cull = .BACK, color = g.format, samples = ._4, depth = true, depth_write = true, compare = .GREATER,
 	})
-	g.terrain_nocut = make_pipeline(g, {
+	g.terrain_nocut = make_pipeline(g, &cache, {
 		vs = "vs_terrain_nocut", fs = "fs_terrain", vs_uniforms = 1, vs_storage = 2, fs_uniforms = 1, fs_samplers = 5, indexed_quads = true,
 		cull = .BACK, color = g.format, samples = ._4, depth = true, depth_write = true, compare = .GREATER,
 	})
 	// Opaque-core leaf depth prepass: fills reversed-Z for front-facing outer leaf opaque cores
 	// (cut >= 0.99) before terrain and leaf shading so hidden canopy layers and ground under crowns never shade.
-	g.leaf_pre = make_pipeline(g, {
+	g.leaf_pre = make_pipeline(g, &cache, {
 		vs = "vs_leaf_depth", fs = "fs_leaf_depth", vs_uniforms = 1, vs_storage = 2, fs_uniforms = 1, fs_samplers = 1, indexed_quads = true,
 		cull = .BACK, color = g.format, no_color_write = true, samples = ._4, depth = true, depth_write = true, compare = .GREATER,
 	})
-	g.leaf_pre_nocut = make_pipeline(g, {
+	g.leaf_pre_nocut = make_pipeline(g, &cache, {
 		vs = "vs_leaf_depth_nocut", fs = "fs_leaf_depth", vs_uniforms = 1, vs_storage = 2, fs_uniforms = 1, fs_samplers = 1, indexed_quads = true,
 		cull = .BACK, color = g.format, no_color_write = true, samples = ._4, depth = true, depth_write = true, compare = .GREATER,
 	})
 	// Leaves near by: the terrain's faces with the gaps in their tiles cut out by alpha to coverage, seen from both sides.
-	g.leaf = make_pipeline(g, {
+	g.leaf = make_pipeline(g, &cache, {
 		vs = "vs_terrain", fs = "fs_leaf", vs_uniforms = 1, vs_storage = 2, fs_uniforms = 1, fs_samplers = 5, indexed_quads = true,
 		cull = .NONE, color = g.format, samples = ._4, depth = true, depth_write = true, compare = .GREATER_OR_EQUAL, coverage = true,
 	})
-	g.leaf_nocut = make_pipeline(g, {
+	g.leaf_nocut = make_pipeline(g, &cache, {
 		vs = "vs_terrain_nocut", fs = "fs_leaf", vs_uniforms = 1, vs_storage = 2, fs_uniforms = 1, fs_samplers = 5, indexed_quads = true,
 		cull = .NONE, color = g.format, samples = ._4, depth = true, depth_write = true, compare = .GREATER_OR_EQUAL, coverage = true,
 	})
 	// Ground plants: crossed pictures cut out by alpha to coverage, seen from both sides, casting no shadow.
-	g.plant = make_pipeline(g, {
+	g.plant = make_pipeline(g, &cache, {
 		vs = "vs_plant", fs = "fs_plant", vs_uniforms = 1, vs_storage = 2, fs_uniforms = 1, fs_samplers = 5, indexed_quads = true,
 		cull = .NONE, color = g.format, samples = ._4, depth = true, depth_write = true, compare = .GREATER, coverage = true,
 	})
-	g.plant_nocut = make_pipeline(g, {
+	g.plant_nocut = make_pipeline(g, &cache, {
 		vs = "vs_plant_nocut", fs = "fs_plant", vs_uniforms = 1, vs_storage = 2, fs_uniforms = 1, fs_samplers = 5, indexed_quads = true,
 		cull = .NONE, color = g.format, samples = ._4, depth = true, depth_write = true, compare = .GREATER, coverage = true,
 	})
 	// Creatures: boxes, each a strip of fourteen corners, seen from any side, casting no shadow.
-	g.box = make_pipeline(g, {
+	g.box = make_pipeline(g, &cache, {
 		vs = "vs_box", fs = "fs_box", vs_uniforms = 1, fs_uniforms = 1, fs_samplers = 4, boxes = true,
 		cull = .NONE, color = g.format, samples = ._4, depth = true, depth_write = true, compare = .GREATER,
 	})
 	g.boxes = sdl.CreateGPUBuffer(g.dev, {usage = {.VERTEX}, size = BOX_MAX*size_of(Box)})
-	g.shadow_pipe = make_pipeline(g, {
+	g.shadow_pipe = make_pipeline(g, &cache, {
 		vs = "vs_shadow", fs = "fs_shadow", vs_uniforms = 1, vs_storage = 2, indexed_quads = true,
 		cull = .BACK, depth = true, depth_write = true, compare = .LESS, clamp_depth = true, depth_format = .D16_UNORM,
 	})
-	g.shadow_nocut = make_pipeline(g, {
+	g.shadow_nocut = make_pipeline(g, &cache, {
 		vs = "vs_shadow_nocut", fs = "fs_shadow", vs_uniforms = 1, vs_storage = 2, indexed_quads = true,
 		cull = .BACK, depth = true, depth_write = true, compare = .LESS, clamp_depth = true, depth_format = .D16_UNORM,
 	})
-	g.sky = make_pipeline(g, {vs = "vs_screen", fs = "fs_sky", fs_uniforms = 1, fs_samplers = 1, color = g.format, samples = ._4, depth = true, compare = .GREATER_OR_EQUAL})   // drawn where the terrain left the depth cleared
-	g.water = make_pipeline(g, {
+	g.sky = make_pipeline(g, &cache, {vs = "vs_screen", fs = "fs_sky", fs_uniforms = 1, fs_samplers = 1, color = g.format, samples = ._4, depth = true, compare = .GREATER_OR_EQUAL})   // drawn where the terrain left the depth cleared
+	g.water = make_pipeline(g, &cache, {
 		vs = "vs_water", fs = "fs_sea", vs_uniforms = 1, fs_uniforms = 1, fs_samplers = 5,
 		color = g.format, samples = ._4, depth = true, compare = .GREATER, blend = true,
 	})
 	// Simulated water writes depth, so a sheet of falling water is not seen through the pool in front of it.
-	g.pool = make_pipeline(g, {
+	g.pool = make_pipeline(g, &cache, {
 		vs = "vs_pool", fs = "fs_pool", vs_uniforms = 1, vs_storage = 1, fs_uniforms = 1, fs_samplers = 5, pool = true,
 		color = g.format, samples = ._4, depth = true, depth_write = true, compare = .GREATER, blend = true,
 	})
-	g.present = make_pipeline(g, {vs = "vs_screen", fs = "fs_present", fs_uniforms = 1, fs_samplers = 1, color = g.format})
-	g.cloud_pipe = make_pipeline(g, {vs = "vs_screen", fs = "fs_clouds", fs_uniforms = 1, fs_samplers = 1, color = .R16G16B16A16_FLOAT})
-	g.cloud_map_pipe = make_pipeline(g, {vs = "vs_screen", fs = "fs_cloud_map", fs_uniforms = 1, fs_samplers = 1, color = .R16_FLOAT})
+	g.present = make_pipeline(g, &cache, {vs = "vs_screen", fs = "fs_present", fs_uniforms = 1, fs_samplers = 1, color = g.format})
+	g.crosshair = make_pipeline(g, &cache, {
+		vs = "vs_crosshair", fs = "fs_crosshair", vs_uniforms = 1, indexed_quads = true,
+		cull = .NONE, color = g.format, samples = ._4, depth = true, invert = true,
+	})
+	g.cloud_pipe = make_pipeline(g, &cache, {vs = "vs_screen", fs = "fs_clouds", fs_uniforms = 1, fs_samplers = 1, color = .R16G16B16A16_FLOAT})
+	g.cloud_map_pipe = make_pipeline(g, &cache, {vs = "vs_screen", fs = "fs_cloud_map", fs_uniforms = 1, fs_samplers = 1, color = .R16_FLOAT})
 	g.cloud_map = sdl.CreateGPUTexture(g.dev, {
 		type = .D2, format = .R16_FLOAT, usage = {.COLOR_TARGET, .SAMPLER},
 		width = CLOUD_MAP_RES, height = CLOUD_MAP_RES, layer_count_or_depth = 1, num_levels = 1,
 	})
 	// River water writes depth, so where two reaches meet the water is drawn once.
-	g.river = make_pipeline(g, {
+	g.river = make_pipeline(g, &cache, {
 		vs = "vs_river", fs = "fs_water", vs_uniforms = 2, fs_uniforms = 1, fs_samplers = 5, ribbon = true,
 		color = g.format, samples = ._4, depth = true, depth_write = true, compare = .GREATER, blend = true,
 	})
@@ -1182,7 +1235,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	swap: ^sdl.GPUTexture
 	sw, sh: u32
 	wait_from := sdl.GetPerformanceCounter()
-	if ODIN_OS != .Linux && video == nil && !sdl.WaitAndAcquireGPUSwapchainTexture(cmd, g.window, &swap, &sw, &sh) do swap = nil
+	if ODIN_OS != .Linux && !g.unseen && video == nil && !sdl.WaitAndAcquireGPUSwapchainTexture(cmd, g.window, &swap, &sw, &sh) do swap = nil
 	g.waited = f64(sdl.GetPerformanceCounter() - wait_from)/f64(sdl.GetPerformanceFrequency())
 	if swap == nil {   // window hidden or minimised
 		if shot == "" && !g.unseen {
@@ -1869,9 +1922,12 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 		}
 	}
 
-	// The scene.
+	// The scene. During interactive play without readback, resolve 4x MSAA directly into the
+	// swapchain and draw the inverted crosshair in-pass, avoiding a full-screen present pass.
+	direct_swap := swap != nil && shot == "" && video == nil
 	color := sdl.GPUColorTargetInfo {
-		texture = g.color, load_op = .DONT_CARE, store_op = .RESOLVE, resolve_texture = g.scene,
+		texture = g.color, load_op = .DONT_CARE, store_op = .RESOLVE,
+		resolve_texture = swap if direct_swap else g.scene,
 	}
 	depth := sdl.GPUDepthStencilTargetInfo {
 		texture = g.depth, clear_depth = 0, load_op = .CLEAR, store_op = .DONT_CARE,
@@ -1986,9 +2042,13 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 		sdl.BindGPUFragmentSamplers(pass, 0, &water_bindings[0], 5)
 		sdl.DrawGPUPrimitives(pass, 4, SEA_GRID*SEA_GRID, 0, 0)
 	}
+	if direct_swap && v.crosshair {
+		sdl.BindGPUGraphicsPipeline(pass, g.crosshair)
+		sdl.DrawGPUPrimitives(pass, 18, 1, 0, 0)
+	}
 	sdl.EndGPURenderPass(pass)
 
-	if swap != nil {
+	if swap != nil && !direct_swap {
 		to_window := sdl.GPUColorTargetInfo{texture = swap, load_op = .DONT_CARE, store_op = .STORE}
 		pass = sdl.BeginGPURenderPass(cmd, &to_window, 1, nil)
 		sdl.BindGPUGraphicsPipeline(pass, g.present)

@@ -72,8 +72,6 @@ static float vnoise(float2 p) {
     return mix(row.x, row.y, t.y);
 }
 
-static float daylight(float3 sun) { return smoothstep(-0.12, 0.2, sun.y); }
-
 // Sky radiance in direction d. Directions below the horizon return the horizon, which is
 // also what distant terrain fades into. Under cloud it greys.
 static float3 sky_color(float3 d, constant Frame &f) {
@@ -157,8 +155,8 @@ static float cloud_top(float2 rel, constant Frame &f, texture2d<float> lifted, s
     return cloud_top_uv((rel + f.cloud.zw) / f.weather.w, (rel + f.cloud.xy) / 1200.0, f, lifted, smp, fine, need);
 }
 
-// Fast 2D lookup of cloud_top(fine=0) from the pre-baked 1024x1024 R16F cloud_map texture (32 m/texel
-// across a 32.8 km window around the camera). Keeping cloud_top out of terrain/leaf/sea fragment
+// Fast 2D lookup of cloud_top(fine=0) from the pre-baked 512x512 R16F cloud_map texture (48 m/texel
+// across a 24.6 km window around the camera). Keeping cloud_top out of terrain/leaf/sea fragment
 // shaders avoids inlining vnoise into their register budgets.
 static float cloud_top_2d(float2 p, constant Frame &f, texture2d<float> cmap, sampler smp) {
     float2 uv = (p + f.cloud_map.xy) * f.cloud_map.z + 0.5;
@@ -271,9 +269,9 @@ static float4 finish(float3 c, float2 pixel, float alpha) {
 // ---- terrain ----------------------------------------------------------------------------
 
 struct QuadIn {
-    short4  a [[attribute(0)]];   // origin x, y, z and extent along U
-    ushort4 b [[attribute(1)]];   // extent along V, corner occlusion, face | flip | sky, ground slope
-    ushort2 m [[attribute(2)]];   // material, then growth on near faces or the floor beneath a distant canopy
+    short4  a;   // origin x, y, z and extent along U
+    ushort4 b;   // extent along V, corner occlusion, face | flip | sky, ground slope
+    ushort2 m;   // material, then growth on near faces or the floor beneath a distant canopy
 };
 
 // Direct component addition along U/V without FACE_U/FACE_V array gather.
@@ -482,7 +480,7 @@ vertex LeafDepthV_NoCut vs_leaf_depth_nocut(uint vid [[vertex_id]],
     return o;
 }
 
-fragment void fs_leaf_depth(LeafDepthV in [[stage_in]], constant Frame &f [[buffer(0)]],
+fragment void fs_leaf_depth(LeafDepthV_NoCut in [[stage_in]], constant Frame &f [[buffer(0)]],
                             texture2d_array<float> blocks [[texture(0)]], sampler block_smp [[sampler(0)]]) {
     float dist_sq = dot(in.rel, in.rel);
     if (dist_sq >= LEAF_FAR * LEAF_FAR) return;   // cut == 1.0 >= 0.99 unconditionally
@@ -593,7 +591,7 @@ static float3 outlined(float3 col, float3 rel, float3 N, float4 box, float3 size
     float3 local = rel - N * 0.5 - box.xyz;
     if (any(local < -0.001) || any(local > size + 0.001)) return col;
     float3 p = rel - box.xyz, e = min(p, size - p);   // how far from the box's sides
-    float3 w = max(1.5 * fwidth(p), 0.03);
+    float3 w = max(1.5 * fwidth(p), float3(0.03));
     float3 near = 1.0 - smoothstep(0.6 * w, w, e);
     float edge = abs(N.x) > 0.5 ? max(near.y, near.z) : abs(N.y) > 0.5 ? max(near.x, near.z) : max(near.x, near.y);
     return mix(col, line, max(tint, 0.85 * edge));
@@ -608,7 +606,7 @@ static float open_sky(float sky, uint shelter, float3 rel, constant Frame &f) {
     return sky * (1.0 - 0.065 * float(shelter) * near);
 }
 
-fragment float4 fs_terrain(TerrainV in [[stage_in]], constant Frame &f [[buffer(0)]],
+fragment float4 fs_terrain(TerrainV_NoCut in [[stage_in]], constant Frame &f [[buffer(0)]],
                            depth2d_array<float> shadow_map [[texture(0)]], sampler shadow_smp [[sampler(0)]],
                            texture2d_array<float> blocks [[texture(1)]], sampler block_smp [[sampler(1)]],
                            texture2d<float> lifted [[texture(2)]], sampler smp [[sampler(2)]], texture2d<float> seen [[texture(3)]],
@@ -728,7 +726,7 @@ fragment float4 fs_terrain(TerrainV in [[stage_in]], constant Frame &f [[buffer(
 }
 
 // Near leaves: alpha-to-coverage with early discard of clear gaps before noise, shadows, and fog.
-fragment float4 fs_leaf(TerrainV in [[stage_in]], constant Frame &f [[buffer(0)]],
+fragment float4 fs_leaf(TerrainV_NoCut in [[stage_in]], constant Frame &f [[buffer(0)]],
                         depth2d_array<float> shadow_map [[texture(0)]], sampler shadow_smp [[sampler(0)]],
                         texture2d_array<float> blocks [[texture(1)]], sampler block_smp [[sampler(1)]],
                         texture2d<float> lifted [[texture(2)]], sampler smp [[sampler(2)]], texture2d<float> seen [[texture(3)]],
@@ -924,7 +922,7 @@ vertex PlantV_NoCut vs_plant_nocut(uint vid [[vertex_id]],
     return o;
 }
 
-fragment float4 fs_plant(PlantV in [[stage_in]], constant Frame &f [[buffer(0)]],
+fragment float4 fs_plant(PlantV_NoCut in [[stage_in]], constant Frame &f [[buffer(0)]],
                          depth2d_array<float> shadow_map [[texture(0)]], sampler shadow_smp [[sampler(0)]],
                          texture2d_array<float> pictures [[texture(1)]], sampler pic_smp [[sampler(1)]],
                          texture2d<float> lifted [[texture(2)]], sampler smp [[sampler(2)]], texture2d<float> seen [[texture(3)]],
@@ -981,9 +979,18 @@ struct BoxV {
     float clip [[clip_distance]];
 };
 
+struct BoxF {
+    float4 position [[position]];
+    float3 rel;
+    float3 local;
+    float3 upper [[flat]];
+    float3 under [[flat]];
+    float wet [[flat]];
+};
+
 static float3 unpack_rgb(float c) {
     uint u = uint(c);
-    return pow(float3((u >> 16u) & 255u, (u >> 8u) & 255u, u & 255u) / 255.0, 2.2);
+    return pow(float3((u >> 16u) & 255u, (u >> 8u) & 255u, u & 255u) / 255.0, float3(2.2));
 }
 
 vertex BoxV vs_box(BoxIn b [[stage_in]], uint vid [[vertex_id]], constant Frame &f [[buffer(0)]]) {
@@ -999,7 +1006,7 @@ vertex BoxV vs_box(BoxIn b [[stage_in]], uint vid [[vertex_id]], constant Frame 
     return o;
 }
 
-fragment float4 fs_box(BoxV in [[stage_in]], constant Frame &f [[buffer(0)]],
+fragment float4 fs_box(BoxF in [[stage_in]], constant Frame &f [[buffer(0)]],
                        depth2d_array<float> shadow_map [[texture(0)]], sampler shadow_smp [[sampler(0)]],
                        texture2d<float> lifted [[texture(1)]], sampler smp [[sampler(1)]], texture2d<float> seen [[texture(2)]],
                        texture2d<float> cmap [[texture(3)]]) {
@@ -1067,6 +1074,15 @@ struct WaterV {
     float3 kind;    // x: -1 sea or lake, 0 river, 1 local, y: 0..1 churn, 2..3 impact foam, 4+ discharge per metre, z: depth or lip half-width
     float roof;     // the share of it under a roof of rock
     float clip [[clip_distance]];
+};
+
+struct WaterF {
+    float4 position [[position]];
+    float3 rel;
+    float2 river;
+    float2 flow;
+    float3 kind;
+    float roof;
 };
 
 // The sea beyond the simulated water: a sheet at sea level round the eye, as a grid of SEA_GRID
@@ -1143,10 +1159,10 @@ static float2 ripples(float2 p) {
                   vnoise(p + float2(0.0, e)) - vnoise(p - float2(0.0, e))) / (2.0 * e);
 }
 
-static float4 water_shade(WaterV in, constant Frame &f, texture2d<float> lifted, sampler smp, texture2d<float> seen,
+static float4 water_shade(WaterF in, constant Frame &f, texture2d<float> lifted, sampler smp, texture2d<float> seen,
                           depth2d_array<float> shadow_map, sampler shadow_smp, texture2d<float> cmap) {
     float dist = length(in.rel);
-    float3 rd = in.rel / dist;
+    float3 rd = in.rel / max(dist, 1e-4);
     float2 w = in.rel.xz + f.cam.xz;
     float t = f.sun.w;
 
@@ -1249,8 +1265,8 @@ static float4 water_shade(WaterV in, constant Frame &f, texture2d<float> lifted,
 }
 
 // Simulated water and falls: no mask discard, so hardware Early-Z remains enabled.
-fragment float4 fs_pool(WaterV in [[stage_in]], constant Frame &f [[buffer(0)]],
-                        texture2d<float> simulated [[texture(0)]], sampler unused [[sampler(0)]],
+fragment float4 fs_pool(WaterF in [[stage_in]], constant Frame &f [[buffer(0)]],
+                        texture2d<float> simulated [[texture(0)]],
                         texture2d<float> lifted [[texture(1)]], sampler smp [[sampler(1)]], texture2d<float> seen [[texture(2)]],
                         depth2d_array<float> shadow_map [[texture(3)]], sampler shadow_smp [[sampler(3)]],
                         texture2d<float> cmap [[texture(4)]]) {
@@ -1261,21 +1277,22 @@ fragment float4 fs_pool(WaterV in [[stage_in]], constant Frame &f [[buffer(0)]],
 // occluded pixels behind terrain before running wave/reflection/fog math, while still
 // discarding the inner 512 m patch handled by simulated water.
 [[early_fragment_tests]]
-fragment float4 fs_sea(WaterV in [[stage_in]], constant Frame &f [[buffer(0)]],
-                       texture2d<float> simulated [[texture(0)]], sampler unused [[sampler(0)]],
+fragment float4 fs_sea(WaterF in [[stage_in]], constant Frame &f [[buffer(0)]],
+                       texture2d<float> simulated [[texture(0)]],
                        texture2d<float> lifted [[texture(1)]], sampler smp [[sampler(1)]], texture2d<float> seen [[texture(2)]],
                        depth2d_array<float> shadow_map [[texture(3)]], sampler shadow_smp [[sampler(3)]],
                        texture2d<float> cmap [[texture(4)]]) {
     float2 w = in.rel.xz + f.cam.xz;
+    float2 fw = fwidth(w);
     float2 df = in.rel.xz - f.focus.xz;
     if (abs(df.x) < 544.0 && abs(df.y) < 544.0) {
-        float2 edge = sign(df) * min(fwidth(w) * 0.5, float2(1.0));
+        float2 edge = sign(df) * min(fw * 0.5, float2(1.0));
         int2 chunk = int2(floor((w + edge) / 32.0));
         int2 away = chunk - int2(floor((f.cam.xz + f.focus.xz) / 32.0));
         if (all(abs(away) < 16) && simulated.read(uint2(chunk & 31)).r > 0.5) discard_fragment();
     }
     float dist = length(in.rel);
-    float3 rd = in.rel / dist;
+    float3 rd = in.rel / max(dist, 1e-4);
     float t = f.sun.w;
 
     float cloud = cloud_shade(in.rel, f, cmap, smp);
@@ -1313,8 +1330,8 @@ fragment float4 fs_sea(WaterV in [[stage_in]], constant Frame &f [[buffer(0)]],
     return finish(apply_fog_d(col, in.rel, dist, in.position.xy, f, lifted, smp, seen), in.position.xy, alpha);
 }
 
-fragment float4 fs_water(WaterV in [[stage_in]], constant Frame &f [[buffer(0)]],
-                         texture2d<float> simulated [[texture(0)]], sampler unused [[sampler(0)]],
+fragment float4 fs_water(WaterF in [[stage_in]], constant Frame &f [[buffer(0)]],
+                         texture2d<float> simulated [[texture(0)]],
                          texture2d<float> lifted [[texture(1)]], sampler smp [[sampler(1)]], texture2d<float> seen [[texture(2)]],
                          depth2d_array<float> shadow_map [[texture(3)]], sampler shadow_smp [[sampler(3)]],
                          texture2d<float> cmap [[texture(4)]]) {
@@ -1335,4 +1352,29 @@ fragment float4 fs_present(ScreenV in [[stage_in]], constant Frame &f [[buffer(0
     float arm = f.screen.y / 90.0, thick = max(1.0, f.screen.y / 720.0);
     if (f.screen.z > 0.5 && ((p.x < arm && p.y < thick) || (p.y < arm && p.x < thick))) c.rgb = 1.0 - c.rgb;
     return float4(c.rgb, 1.0);
+}
+
+struct CrossV { float4 position [[position]]; };
+
+// Direct-to-swapchain crosshair: 3 non-overlapping integer-snapped screen quads inverted via
+// ONE_MINUS_DST_COLOR blending inside the scene pass, eliminating the full-screen present pass.
+vertex CrossV vs_crosshair(uint vid [[vertex_id]], constant Frame &f [[buffer(0)]]) {
+    uint box = vid / 6u;
+    uint k = vid - box * 6u;
+    uint c = k < 3u ? k : (k == 3u ? 2u : (k == 4u ? 1u : 3u));
+    float2 mid = f.screen.xy * 0.5;
+    float arm = f.screen.y / 90.0;
+    float thick = max(1.0, f.screen.y / 720.0);
+    float2 a0 = floor(mid - arm - 0.5) + 1.0, a1 = ceil(mid + arm - 0.5);
+    float2 t0 = floor(mid - thick - 0.5) + 1.0, t1 = ceil(mid + thick - 0.5);
+    float2 lo = box == 0u ? float2(a0.x, t0.y) : box == 1u ? float2(t0.x, a0.y) : float2(t0.x, t1.y);
+    float2 hi = box == 0u ? float2(a1.x, t1.y) : box == 1u ? float2(t1.x, t0.y) : float2(t1.x, a1.y);
+    float2 px = float2((c & 1u) != 0u ? hi.x : lo.x, (c >> 1u) != 0u ? hi.y : lo.y);
+    CrossV o;
+    o.position = float4(px.x / f.screen.x * 2.0 - 1.0, 1.0 - px.y / f.screen.y * 2.0, 0.0, 1.0);
+    return o;
+}
+
+fragment float4 fs_crosshair() {
+    return float4(1.0);
 }

@@ -340,8 +340,11 @@ Plate_Fix :: struct { c: i32, new_plate: u8 }
 
 // A crew of threads for the passes over every cell: always CREW logical partitions (so reductions
 // are added in exact 0..<CREW order and the history is bit-for-bit identical on any machine),
-// scheduled dynamically onto min(cores, CREW) physical threads without heavy OS barriers.
+// scheduled dynamically onto min(cores, MAX_WORKERS) physical threads without heavy OS barriers.
 CREW :: 10
+MAX_WORKERS :: 32
+CREW_WORKER_SPINS :: 4096 when ODIN_ARCH == .arm64 else 300
+CREW_MAIN_SPINS   :: 8192 when ODIN_ARCH == .arm64 else 400
 BOUND_SUB :: 4
 BOUND_PARTS :: CREW*BOUND_SUB
 DYN_PARTS :: 32
@@ -358,18 +361,36 @@ Bound_Edge_Rec :: struct {
 	pa:       u8,
 	flags:    u8,   // 1=border, 2=quiet, 4=contact, 8=slab, 16=tally+1, 32=tally-1
 }
-Bound_Sub :: struct {
+Bound_Sub :: struct #align(128) {
 	slab_age, old_margin: [MAX_PLATES]f32,
 	seeds:                [Globe_Field][dynamic]i32,
 	edges:                [dynamic]Bound_Edge_Rec,
 }
-Account :: struct {
+Account :: struct #align(128) {
 	area, cont, slab, slab_age, old_margin: [MAX_PLATES]f32,
 	centre, cont_centre, torque:            [MAX_PLATES][3]f32,
 	drag:                                   [MAX_PLATES][6]f32,   // symmetric 3x3: d00, d01, d02, d11, d12, d22
 	tally, contact, border, quiet:          [dynamic]f32,         // dense [n_alive * n_alive] pair accumulators
 	seeds:                                  [Globe_Field][dynamic]i32,
 	fixes:                                  [dynamic]Plate_Fix,   // rare accreted or smoothed plate-change cells for q_id update
+}
+Worker_Scratch :: struct #align(128) {
+	mask_dirty:     bool,
+	mask:           [][2]u64,
+	spread_visited: [dynamic]i32,
+	spread_vents:   [dynamic]i32,
+	spread_buckets: [64][dynamic]i32,
+	ocean_cache:    [OCEAN_CACHE_N]Ocean_Cache_Entry,
+}
+Dyn_Part :: struct #align(128) {
+	gaps:       [dynamic]i32,
+	sank:       [dynamic]i32,
+	fixes:      [dynamic]Plate_Fix,
+	vents:      [dynamic]i32,
+	live_arc:   [dynamic]i32,
+	cliffs:     [dynamic]i32,
+	best_score: f32,
+	best_cell:  int,
 }
 @(thread_local) crew_worker_id: int
 
@@ -379,36 +400,24 @@ crew: struct {
 	parts:             int,
 	workers:           int,
 	epoch:             u32,   // even = live batch, odd = main updating batch descriptor
-	_pad0:             [64]u8,
+	_pad0:             [128]u8,
 	state:             u64,   // (u64(epoch) << 32) | u64(next_part)
-	_pad1:             [64]u8,
+	_pad1:             [128]u8,
 	done_count:        int,
-	_pad2:             [64]u8,
+	_pad2:             [128]u8,
 	quit:              bool,
 	sleeping:          int,
 	mu:                sync.Mutex,
 	cond:              sync.Cond,
-	threads:           [CREW - 1]^thread.Thread,
+	threads:           [MAX_WORKERS - 1]^thread.Thread,
 	accounts:          [CREW]Account,
 	bound_subs:        [BOUND_PARTS]Bound_Sub,
-	worker_masks:      [CREW][][2]u64,
-	worker_mask_dirty: [CREW]bool,
-	spread_buckets:    [CREW][64][dynamic]i32,
-	spread_visited:    [CREW][dynamic]i32,
-	spread_vents:      [CREW][dynamic]i32,
-	// Dynamic-partition scratch buffers (DYN_PARTS > CREW eliminates the 10-on-8 tail on non-f32-reduction passes).
-	dyn_gaps:          [DYN_PARTS][dynamic]i32,
-	dyn_sank:          [DYN_PARTS][dynamic]i32,
-	dyn_fixes:         [DYN_PARTS][dynamic]Plate_Fix,
-	dyn_vents:         [DYN_PARTS][dynamic]i32,
-	dyn_live_arc:      [DYN_PARTS][dynamic]i32,
-	dyn_cliffs:        [DYN_PARTS][dynamic]i32,
-	dyn_best_score:    [DYN_PARTS]f32,
-	dyn_best_cell:     [DYN_PARTS]int,
+	worker:            [MAX_WORKERS]Worker_Scratch,
+	// Dynamic-partition scratch buffers (DYN_PARTS > CREW eliminates straggler tails on non-f32-reduction passes).
+	dyn:               [DYN_PARTS]Dyn_Part,
 	sea_bins:          [SEA_PARTS][SEA_BINS]f64,
 	sea_bin_lo:        [SEA_PARTS]i32,
 	sea_bin_hi:        [SEA_PARTS]i32,
-	ocean_cache:       [CREW][OCEAN_CACHE_N]Ocean_Cache_Entry,
 }
 
 @(private="file")
@@ -437,7 +446,7 @@ crew_worker_proc :: proc(wid: int) {
 			e = sync.atomic_load_explicit(&crew.epoch, .Acquire)
 			if e != seen && (e & 1) == 0 do break
 			if sync.atomic_load_explicit(&crew.quit, .Acquire) do return
-			if spins < 300 {
+			if spins < CREW_WORKER_SPINS {
 				sync.cpu_relax()
 				spins += 1
 			} else {
@@ -465,29 +474,31 @@ crew_worker_proc :: proc(wid: int) {
 
 crew_init :: proc() {
 	crew_worker_id = 0
-	crew.workers = clamp(os.get_processor_core_count(), 1, CREW)
+	crew.workers = clamp(os.get_processor_core_count(), 1, MAX_WORKERS)
 	crew.epoch = 0
 	crew.state = 0
 	crew.done_count = 0
 	crew.quit = false
 	crew.sleeping = 0
-	crew.worker_mask_dirty = {}
 	crew.sea_bins = {}
 	heap := runtime.heap_allocator()
 	for w in 0..<crew.workers {
-		crew.worker_masks[w] = make([][2]u64, 6*GLOBE_BN*GLOBE_BN, heap)
-		for &b in crew.spread_buckets[w] do b.allocator = heap
-		crew.spread_visited[w].allocator = heap
-		crew.spread_vents[w].allocator = heap
-		for &e in crew.ocean_cache[w] do e = {0xFFFFFFFF, 0}
+		ws := &crew.worker[w]
+		ws.mask_dirty = false
+		ws.mask = make([][2]u64, 6*GLOBE_BN*GLOBE_BN, heap)
+		for &b in ws.spread_buckets do b.allocator = heap
+		ws.spread_visited.allocator = heap
+		ws.spread_vents.allocator = heap
+		for &e in ws.ocean_cache do e = {0xFFFFFFFF, 0}
 	}
 	for p in 0..<DYN_PARTS {
-		crew.dyn_gaps[p].allocator = heap
-		crew.dyn_sank[p].allocator = heap
-		crew.dyn_fixes[p].allocator = heap
-		crew.dyn_vents[p].allocator = heap
-		crew.dyn_live_arc[p].allocator = heap
-		crew.dyn_cliffs[p].allocator = heap
+		d := &crew.dyn[p]
+		d.gaps.allocator = heap
+		d.sank.allocator = heap
+		d.fixes.allocator = heap
+		d.vents.allocator = heap
+		d.live_arc.allocator = heap
+		d.cliffs.allocator = heap
 	}
 	for &a in crew.accounts {
 		for f in Globe_Field do a.seeds[f].allocator = heap
@@ -518,12 +529,14 @@ crew_end :: proc() {
 		crew.threads[i - 1] = nil
 	}
 	heap := runtime.heap_allocator()
-	for w in 0..<CREW {
-		delete(crew.worker_masks[w], heap)
-		crew.worker_masks[w] = nil
-		for &b in crew.spread_buckets[w] { delete(b); b = nil }
-		delete(crew.spread_visited[w]); crew.spread_visited[w] = nil
-		delete(crew.spread_vents[w]); crew.spread_vents[w] = nil
+	for w in 0..<MAX_WORKERS {
+		ws := &crew.worker[w]
+		ws.mask_dirty = false
+		delete(ws.mask, heap)
+		ws.mask = nil
+		for &b in ws.spread_buckets { delete(b); b = nil }
+		delete(ws.spread_visited); ws.spread_visited = nil
+		delete(ws.spread_vents); ws.spread_vents = nil
 	}
 	for &a in crew.accounts {
 		for f in Globe_Field do delete(a.seeds[f])
@@ -540,12 +553,13 @@ crew_end :: proc() {
 		bs = {}
 	}
 	for p in 0..<DYN_PARTS {
-		delete(crew.dyn_gaps[p]); crew.dyn_gaps[p] = nil
-		delete(crew.dyn_sank[p]); crew.dyn_sank[p] = nil
-		delete(crew.dyn_fixes[p]); crew.dyn_fixes[p] = nil
-		delete(crew.dyn_vents[p]); crew.dyn_vents[p] = nil
-		delete(crew.dyn_live_arc[p]); crew.dyn_live_arc[p] = nil
-		delete(crew.dyn_cliffs[p]); crew.dyn_cliffs[p] = nil
+		d := &crew.dyn[p]
+		delete(d.gaps); d.gaps = nil
+		delete(d.sank); d.sank = nil
+		delete(d.fixes); d.fixes = nil
+		delete(d.vents); d.vents = nil
+		delete(d.live_arc); d.live_arc = nil
+		delete(d.cliffs); d.cliffs = nil
 	}
 	delete(spread_tasks); spread_tasks = nil
 	crew.workers = 0
@@ -573,7 +587,7 @@ crew_run_parts :: proc(parts, n: int, job: proc(id, lo, hi: int)) {
 	crew_work_epoch(next_e, job, n, parts)
 	spins := 0
 	for sync.atomic_load_explicit(&crew.done_count, .Acquire) < parts {
-		if spins < 400 {
+		if spins < CREW_MAIN_SPINS {
 			sync.cpu_relax()
 			spins += 1
 		} else {
@@ -656,6 +670,66 @@ simd_abs4 :: #force_inline proc(x: simd.f32x4) -> simd.f32x4 {
 	return transmute(simd.f32x4)(transmute(simd.u32x4)x & simd.u32x4(0x7FFFFFFF))
 }
 
+// Match Odin's matrix*vector llvm.fmuladd contraction on FMA targets (x86 FMA, ARM64)
+// while keeping separate mul+add on non-FMA targets (zero libm fmaf calls).
+fmuladd4 :: #force_inline proc(a, b, c: simd.f32x4) -> simd.f32x4 {
+	when intrinsics.has_target_feature("fma") || ODIN_ARCH == .arm64 {
+		return simd.fused_mul_add(a, b, c)
+	} else {
+		return a*b + c
+	}
+}
+
+// Portable unaligned memory helpers (avoids aligned-load LLVM UB on ARM64; identical codegen on x86-64).
+@(private="file") uload_u64    :: #force_inline proc(p: rawptr) -> u64         { return intrinsics.unaligned_load((^u64)(p)) }
+@(private="file") ustore_u64   :: #force_inline proc(p: rawptr, v: u64)        { intrinsics.unaligned_store((^u64)(p), v) }
+@(private="file") uload_u32    :: #force_inline proc(p: rawptr) -> u32         { return intrinsics.unaligned_load((^u32)(p)) }
+@(private="file") ustore_u32   :: #force_inline proc(p: rawptr, v: u32)        { intrinsics.unaligned_store((^u32)(p), v) }
+@(private="file") uload_f4     :: #force_inline proc(p: rawptr) -> simd.f32x4  { return intrinsics.unaligned_load((^simd.f32x4)(p)) }
+@(private="file") ustore_f4    :: #force_inline proc(p: rawptr, v: simd.f32x4) { intrinsics.unaligned_store((^simd.f32x4)(p), v) }
+@(private="file") uload_i4     :: #force_inline proc(p: rawptr) -> simd.i32x4  { return intrinsics.unaligned_load((^simd.i32x4)(p)) }
+@(private="file") ustore_i4    :: #force_inline proc(p: rawptr, v: simd.i32x4) { intrinsics.unaligned_store((^simd.i32x4)(p), v) }
+@(private="file") uload_u8x16  :: #force_inline proc(p: rawptr) -> simd.u8x16  { return intrinsics.unaligned_load((^simd.u8x16)(p)) }
+@(private="file") ustore_u8x16 :: #force_inline proc(p: rawptr, v: simd.u8x16) { intrinsics.unaligned_store((^simd.u8x16)(p), v) }
+
+// Portable SIMD mask predicates: single movmskps/pmovmskb on x86-64, single uminv/umaxv on ARM64 NEON.
+@(private="file")
+all4 :: #force_inline proc(m: simd.u32x4) -> bool {
+	when ODIN_ARCH == .arm64 {
+		return simd.reduce_min(m) != 0
+	} else {
+		ALL4 :: bit_set[0..=3]{0, 1, 2, 3}
+		return simd.extract_msbs(m) == ALL4
+	}
+}
+@(private="file")
+none4 :: #force_inline proc(m: simd.u32x4) -> bool {
+	when ODIN_ARCH == .arm64 {
+		return simd.reduce_max(m) == 0
+	} else {
+		NONE4 :: bit_set[0..=3]{}
+		return simd.extract_msbs(m) == NONE4
+	}
+}
+@(private="file")
+all16 :: #force_inline proc(m: simd.u8x16) -> bool {
+	when ODIN_ARCH == .arm64 {
+		return simd.reduce_min(m) != 0
+	} else {
+		ALL16 :: bit_set[0..=15]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+		return simd.extract_msbs(m) == ALL16
+	}
+}
+@(private="file")
+any16 :: #force_inline proc(m: simd.u8x16) -> bool {
+	when ODIN_ARCH == .arm64 {
+		return simd.reduce_max(m) != 0
+	} else {
+		NONE16 :: bit_set[0..=15]{}
+		return simd.extract_msbs(m) != NONE16
+	}
+}
+
 @(private="file")
 cube_cell_4_slow :: #force_no_inline proc(px, py, pz: simd.f32x4) -> simd.i32x4 {
 	pxa, pya, pza := simd.to_array(px), simd.to_array(py), simd.to_array(pz)
@@ -669,24 +743,22 @@ cube_cell_4_slow :: #force_no_inline proc(px, py, pz: simd.f32x4) -> simd.i32x4 
 
 // 4-wide SIMD cube_cell on already-rotated unit vectors (100% bit-identical to cube_cell).
 cube_cell_4_xyz :: #force_inline proc(px, py, pz: simd.f32x4) -> simd.i32x4 {
-	ALL4  :: bit_set[0..=3]{0, 1, 2, 3}
-	NONE4 :: bit_set[0..=3]{}
 	ax, ay, az := simd_abs4(px), simd_abs4(py), simd_abs4(pz)
-	x_dom := simd.extract_msbs(simd.lanes_ge(ax, ay) & simd.lanes_ge(ax, az))
-	y_dom := simd.extract_msbs(simd.lanes_ge(ay, az))
+	x_dom := simd.lanes_ge(ax, ay) & simd.lanes_ge(ax, az)
+	y_dom := simd.lanes_ge(ay, az)
 	nu, nv, den: simd.f32x4
 	f := -1
-	if x_dom == ALL4 {
-		pos := simd.extract_msbs(simd.lanes_gt(px, simd.f32x4(0)))
-		if pos == ALL4 { f = 0 } else if pos == NONE4 { f = 1 }
+	if all4(x_dom) {
+		pos := simd.lanes_gt(px, simd.f32x4(0))
+		if all4(pos) { f = 0 } else if none4(pos) { f = 1 }
 		nu, nv, den = py, pz, ax
-	} else if x_dom == NONE4 && y_dom == ALL4 {
-		pos := simd.extract_msbs(simd.lanes_gt(py, simd.f32x4(0)))
-		if pos == ALL4 { f = 2 } else if pos == NONE4 { f = 3 }
+	} else if none4(x_dom) && all4(y_dom) {
+		pos := simd.lanes_gt(py, simd.f32x4(0))
+		if all4(pos) { f = 2 } else if none4(pos) { f = 3 }
 		nu, nv, den = pz, px, ay
-	} else if x_dom == NONE4 && y_dom == NONE4 {
-		pos := simd.extract_msbs(simd.lanes_gt(pz, simd.f32x4(0)))
-		if pos == ALL4 { f = 4 } else if pos == NONE4 { f = 5 }
+	} else if none4(x_dom) && none4(y_dom) {
+		pos := simd.lanes_gt(pz, simd.f32x4(0))
+		if all4(pos) { f = 4 } else if none4(pos) { f = 5 }
 		nu, nv, den = px, py, az
 	}
 	if f >= 0 {
@@ -712,27 +784,25 @@ cube_cell_4_splat_fg :: #force_inline proc(
 	bs: ^[9]simd.f32x4,
 	vx, vy, vz: simd.f32x4,
 ) -> (f: int, gi, gj: simd.f32x4) {
-	ALL4  :: bit_set[0..=3]{0, 1, 2, 3}
-	NONE4 :: bit_set[0..=3]{}
-	px := (bs[0]*vx + bs[1]*vy) + bs[2]*vz
-	py := (bs[3]*vx + bs[4]*vy) + bs[5]*vz
-	pz := (bs[6]*vx + bs[7]*vy) + bs[8]*vz
+	px := fmuladd4(bs[2], vz, fmuladd4(bs[1], vy, bs[0]*vx))
+	py := fmuladd4(bs[5], vz, fmuladd4(bs[4], vy, bs[3]*vx))
+	pz := fmuladd4(bs[8], vz, fmuladd4(bs[7], vy, bs[6]*vx))
 	ax, ay, az := simd_abs4(px), simd_abs4(py), simd_abs4(pz)
-	x_dom := simd.extract_msbs(simd.lanes_ge(ax, ay) & simd.lanes_ge(ax, az))
-	y_dom := simd.extract_msbs(simd.lanes_ge(ay, az))
+	x_dom := simd.lanes_ge(ax, ay) & simd.lanes_ge(ax, az)
+	y_dom := simd.lanes_ge(ay, az)
 	nu, nv, den: simd.f32x4
 	f = -1
-	if x_dom == ALL4 {
-		pos := simd.extract_msbs(simd.lanes_gt(px, simd.f32x4(0)))
-		if pos == ALL4 { f = 0 } else if pos == NONE4 { f = 1 }
+	if all4(x_dom) {
+		pos := simd.lanes_gt(px, simd.f32x4(0))
+		if all4(pos) { f = 0 } else if none4(pos) { f = 1 }
 		nu, nv, den = py, pz, ax
-	} else if x_dom == NONE4 && y_dom == ALL4 {
-		pos := simd.extract_msbs(simd.lanes_gt(py, simd.f32x4(0)))
-		if pos == ALL4 { f = 2 } else if pos == NONE4 { f = 3 }
+	} else if none4(x_dom) && all4(y_dom) {
+		pos := simd.lanes_gt(py, simd.f32x4(0))
+		if all4(pos) { f = 2 } else if none4(pos) { f = 3 }
 		nu, nv, den = pz, px, ay
-	} else if x_dom == NONE4 && y_dom == NONE4 {
-		pos := simd.extract_msbs(simd.lanes_gt(pz, simd.f32x4(0)))
-		if pos == ALL4 { f = 4 } else if pos == NONE4 { f = 5 }
+	} else if none4(x_dom) && none4(y_dom) {
+		pos := simd.lanes_gt(pz, simd.f32x4(0))
+		if all4(pos) { f = 4 } else if none4(pos) { f = 5 }
 		nu, nv, den = px, py, az
 	}
 	if f >= 0 {
@@ -753,9 +823,9 @@ cube_cell_4_splat :: #force_inline proc(
 	m00, m01, m02, m10, m11, m12, m20, m21, m22: simd.f32x4,
 	vx, vy, vz: simd.f32x4,
 ) -> simd.i32x4 {
-	px := (m00*vx + m01*vy) + m02*vz
-	py := (m10*vx + m11*vy) + m12*vz
-	pz := (m20*vx + m21*vy) + m22*vz
+	px := fmuladd4(m02, vz, fmuladd4(m01, vy, m00*vx))
+	py := fmuladd4(m12, vz, fmuladd4(m11, vy, m10*vx))
+	pz := fmuladd4(m22, vz, fmuladd4(m21, vy, m20*vx))
 	return cube_cell_4_xyz(px, py, pz)
 }
 
@@ -775,27 +845,25 @@ exp_f32x4_neg :: #force_inline proc(x: simd.f32x4) -> simd.f32x4 {
 
 // 4-wide SIMD rotation + cube_block using pre-splatted rotation matrix columns (100% bit-identical).
 cube_block_4_splat :: #force_inline proc(ts: ^[9]simd.f32x4, vx, vy, vz: simd.f32x4) -> [4]int {
-	ALL4  :: bit_set[0..=3]{0, 1, 2, 3}
-	NONE4 :: bit_set[0..=3]{}
-	px := (ts[0]*vx + ts[1]*vy) + ts[2]*vz
-	py := (ts[3]*vx + ts[4]*vy) + ts[5]*vz
-	pz := (ts[6]*vx + ts[7]*vy) + ts[8]*vz
+	px := fmuladd4(ts[2], vz, fmuladd4(ts[1], vy, ts[0]*vx))
+	py := fmuladd4(ts[5], vz, fmuladd4(ts[4], vy, ts[3]*vx))
+	pz := fmuladd4(ts[8], vz, fmuladd4(ts[7], vy, ts[6]*vx))
 	ax, ay, az := simd_abs4(px), simd_abs4(py), simd_abs4(pz)
-	x_dom := simd.extract_msbs(simd.lanes_ge(ax, ay) & simd.lanes_ge(ax, az))
-	y_dom := simd.extract_msbs(simd.lanes_ge(ay, az))
+	x_dom := simd.lanes_ge(ax, ay) & simd.lanes_ge(ax, az)
+	y_dom := simd.lanes_ge(ay, az)
 	nu, nv, den: simd.f32x4
 	f := -1
-	if x_dom == ALL4 {
-		pos := simd.extract_msbs(simd.lanes_gt(px, simd.f32x4(0)))
-		if pos == ALL4 { f = 0 } else if pos == NONE4 { f = 1 }
+	if all4(x_dom) {
+		pos := simd.lanes_gt(px, simd.f32x4(0))
+		if all4(pos) { f = 0 } else if none4(pos) { f = 1 }
 		nu, nv, den = py, pz, ax
-	} else if x_dom == NONE4 && y_dom == ALL4 {
-		pos := simd.extract_msbs(simd.lanes_gt(py, simd.f32x4(0)))
-		if pos == ALL4 { f = 2 } else if pos == NONE4 { f = 3 }
+	} else if none4(x_dom) && all4(y_dom) {
+		pos := simd.lanes_gt(py, simd.f32x4(0))
+		if all4(pos) { f = 2 } else if none4(pos) { f = 3 }
 		nu, nv, den = pz, px, ay
-	} else if x_dom == NONE4 && y_dom == NONE4 {
-		pos := simd.extract_msbs(simd.lanes_gt(pz, simd.f32x4(0)))
-		if pos == ALL4 { f = 4 } else if pos == NONE4 { f = 5 }
+	} else if none4(x_dom) && none4(y_dom) {
+		pos := simd.lanes_gt(pz, simd.f32x4(0))
+		if all4(pos) { f = 4 } else if none4(pos) { f = 5 }
 		nu, nv, den = px, py, az
 	}
 	if f >= 0 {
@@ -918,26 +986,26 @@ advect_single_span :: #force_no_inline proc(g: ^Globe, gaps: ^[dynamic]i32, p, c
 		   iia[1] == iia[0] + 8 && iia[2] == iia[0] + 16 && iia[3] == iia[0] + 24 &&
 		   jja[1] == jja[0] && jja[2] == jja[0] && jja[3] == jja[0] {
 			k0 := (f*GLOBE_N + int(jja[0]))*GLOBE_N + int(iia[0])
-			if simd.extract_msbs(simd.lanes_eq((^simd.u8x16)(&plates[k0])^, up16)) == ALL16 && (^u64)(&plates[k0 + 16])^ == up8 {
-				(^simd.u8x16)(&nplates[c])^ = up16
-				(^u64)(&nplates[c + 16])^ = up8
-				(^simd.u8x16)(&nconts[c])^ = (^simd.u8x16)(&conts[k0])^
-				(^u64)(&nconts[c + 16])^ = (^u64)(&conts[k0 + 16])^
-				(^simd.f32x4)(&nthicks[c])^ = (^simd.f32x4)(&thicks[k0])^
-				(^simd.f32x4)(&nthicks[c + 4])^ = (^simd.f32x4)(&thicks[k0 + 4])^
-				(^simd.f32x4)(&nthicks[c + 8])^ = (^simd.f32x4)(&thicks[k0 + 8])^
-				(^simd.f32x4)(&nthicks[c + 12])^ = (^simd.f32x4)(&thicks[k0 + 12])^
-				(^simd.f32x4)(&nthicks[c + 16])^ = (^simd.f32x4)(&thicks[k0 + 16])^
-				(^simd.f32x4)(&nthicks[c + 20])^ = (^simd.f32x4)(&thicks[k0 + 20])^
-				(^simd.f32x4)(&nborns[c])^ = (^simd.f32x4)(&borns[k0])^
-				(^simd.f32x4)(&nborns[c + 4])^ = (^simd.f32x4)(&borns[k0 + 4])^
-				(^simd.f32x4)(&nborns[c + 8])^ = (^simd.f32x4)(&borns[k0 + 8])^
-				(^simd.f32x4)(&nborns[c + 12])^ = (^simd.f32x4)(&borns[k0 + 12])^
-				(^simd.f32x4)(&nborns[c + 16])^ = (^simd.f32x4)(&borns[k0 + 16])^
-				(^simd.f32x4)(&nborns[c + 20])^ = (^simd.f32x4)(&borns[k0 + 20])^
-				(^simd.u8x16)(&nq_ids[c])^ = (^simd.u8x16)(&q_ids[k0])^
-				(^simd.u8x16)(&nq_ids[c + 8])^ = (^simd.u8x16)(&q_ids[k0 + 8])^
-				(^simd.u8x16)(&nq_ids[c + 16])^ = (^simd.u8x16)(&q_ids[k0 + 16])^
+			if all16(simd.lanes_eq(uload_u8x16(&plates[k0]), up16)) && uload_u64(&plates[k0 + 16]) == up8 {
+				ustore_u8x16(&nplates[c], up16)
+				ustore_u64(&nplates[c + 16], up8)
+				ustore_u8x16(&nconts[c], uload_u8x16(&conts[k0]))
+				ustore_u64(&nconts[c + 16], uload_u64(&conts[k0 + 16]))
+				ustore_f4(&nthicks[c], uload_f4(&thicks[k0]))
+				ustore_f4(&nthicks[c + 4], uload_f4(&thicks[k0 + 4]))
+				ustore_f4(&nthicks[c + 8], uload_f4(&thicks[k0 + 8]))
+				ustore_f4(&nthicks[c + 12], uload_f4(&thicks[k0 + 12]))
+				ustore_f4(&nthicks[c + 16], uload_f4(&thicks[k0 + 16]))
+				ustore_f4(&nthicks[c + 20], uload_f4(&thicks[k0 + 20]))
+				ustore_f4(&nborns[c], uload_f4(&borns[k0]))
+				ustore_f4(&nborns[c + 4], uload_f4(&borns[k0 + 4]))
+				ustore_f4(&nborns[c + 8], uload_f4(&borns[k0 + 8]))
+				ustore_f4(&nborns[c + 12], uload_f4(&borns[k0 + 12]))
+				ustore_f4(&nborns[c + 16], uload_f4(&borns[k0 + 16]))
+				ustore_f4(&nborns[c + 20], uload_f4(&borns[k0 + 20]))
+				ustore_u8x16(&nq_ids[c], uload_u8x16(&q_ids[k0]))
+				ustore_u8x16(&nq_ids[c + 8], uload_u8x16(&q_ids[k0 + 8]))
+				ustore_u8x16(&nq_ids[c + 16], uload_u8x16(&q_ids[k0 + 16]))
 				if rec {
 					srcs := raw_data(g.src)
 					#unroll for q in 0..<24 do srcs[c + q] = i32(k0 + q)
@@ -951,14 +1019,14 @@ advect_single_span :: #force_no_inline proc(g: ^Globe, gaps: ^[dynamic]i32, p, c
 			cs := c + seg*8
 			if (seg in smask) && ((seg + 1) in smask) && iia[seg + 1] == iia[seg] + 8 && jja[seg + 1] == jja[seg] {
 				k0 := (f*GLOBE_N + int(jja[seg]))*GLOBE_N + int(iia[seg])
-				if (^u64)(&plates[k0])^ == up8 {
-					(^u64)(&nplates[cs])^ = up8
-					(^u64)(&nconts[cs])^ = (^u64)(&conts[k0])^
-					(^simd.f32x4)(&nthicks[cs])^ = (^simd.f32x4)(&thicks[k0])^
-					(^simd.f32x4)(&nthicks[cs + 4])^ = (^simd.f32x4)(&thicks[k0 + 4])^
-					(^simd.f32x4)(&nborns[cs])^ = (^simd.f32x4)(&borns[k0])^
-					(^simd.f32x4)(&nborns[cs + 4])^ = (^simd.f32x4)(&borns[k0 + 4])^
-					(^simd.u8x16)(&nq_ids[cs])^ = (^simd.u8x16)(&q_ids[k0])^
+				if uload_u64(&plates[k0]) == up8 {
+					ustore_u64(&nplates[cs], up8)
+					ustore_u64(&nconts[cs], uload_u64(&conts[k0]))
+					ustore_f4(&nthicks[cs], uload_f4(&thicks[k0]))
+					ustore_f4(&nthicks[cs + 4], uload_f4(&thicks[k0 + 4]))
+					ustore_f4(&nborns[cs], uload_f4(&borns[k0]))
+					ustore_f4(&nborns[cs + 4], uload_f4(&borns[k0 + 4]))
+					ustore_u8x16(&nq_ids[cs], uload_u8x16(&q_ids[k0]))
 					if rec {
 						srcs := raw_data(g.src)
 						#unroll for q in 0..<8 do srcs[cs + q] = i32(k0 + q)
@@ -970,15 +1038,15 @@ advect_single_span :: #force_no_inline proc(g: ^Globe, gaps: ^[dynamic]i32, p, c
 			for m := 0; m < 8; m += 4 {
 				cm := cs + m
 				k0, k1, k2, k3 := int(ks[m]), int(ks[m + 1]), int(ks[m + 2]), int(ks[m + 3])
-				if k1 == k0 + 1 && k2 == k0 + 2 && k3 == k0 + 3 && (^u32)(&plates[k0])^ == up4 {
-					(^u32)(&nplates[cm])^ = up4
-					(^u32)(&nconts[cm])^ = (^u32)(&conts[k0])^
-					(^simd.f32x4)(&nthicks[cm])^ = (^simd.f32x4)(&thicks[k0])^
-					(^simd.f32x4)(&nborns[cm])^ = (^simd.f32x4)(&borns[k0])^
-					(^u64)(&nq_ids[cm])^ = (^u64)(&q_ids[k0])^
+				if k1 == k0 + 1 && k2 == k0 + 2 && k3 == k0 + 3 && uload_u32(&plates[k0]) == up4 {
+					ustore_u32(&nplates[cm], up4)
+					ustore_u32(&nconts[cm], uload_u32(&conts[k0]))
+					ustore_f4(&nthicks[cm], uload_f4(&thicks[k0]))
+					ustore_f4(&nborns[cm], uload_f4(&borns[k0]))
+					ustore_u64(&nq_ids[cm], uload_u64(&q_ids[k0]))
 					if rec { srcs := raw_data(g.src); srcs[cm], srcs[cm + 1], srcs[cm + 2], srcs[cm + 3] = i32(k0), i32(k1), i32(k2), i32(k3) }
 				} else if plates[k0] == up && plates[k1] == up && plates[k2] == up && plates[k3] == up {
-					(^u32)(&nplates[cm])^ = up4
+					ustore_u32(&nplates[cm], up4)
 					nconts[cm], nconts[cm + 1], nconts[cm + 2], nconts[cm + 3] = conts[k0], conts[k1], conts[k2], conts[k3]
 					nthicks[cm], nthicks[cm + 1], nthicks[cm + 2], nthicks[cm + 3] = thicks[k0], thicks[k1], thicks[k2], thicks[k3]
 					nborns[cm], nborns[cm + 1], nborns[cm + 2], nborns[cm + 3] = borns[k0], borns[k1], borns[k2], borns[k3]
@@ -1009,26 +1077,26 @@ advect_single_span :: #force_no_inline proc(g: ^Globe, gaps: ^[dynamic]i32, p, c
 		for m := 0; m < n; {
 			cm := c + m
 			if m + 16 <= n {
-				v0 := (^simd.i32x4)(&ks[m])^
+				v0 := uload_i4(&ks[m])
 				k0 := int(simd.extract(v0, 0))
 				base := simd.i32x4(i32(k0))
 				eq_k := simd.lanes_eq(v0, base + simd.i32x4{0, 1, 2, 3}) &
-				        simd.lanes_eq((^simd.i32x4)(&ks[m + 4])^, base + simd.i32x4{4, 5, 6, 7}) &
-				        simd.lanes_eq((^simd.i32x4)(&ks[m + 8])^, base + simd.i32x4{8, 9, 10, 11}) &
-				        simd.lanes_eq((^simd.i32x4)(&ks[m + 12])^, base + simd.i32x4{12, 13, 14, 15})
-				if simd.extract_msbs(eq_k) == ALL4 && simd.extract_msbs(simd.lanes_eq((^simd.u8x16)(&plates[k0])^, up16)) == ALL16 {
-					(^simd.u8x16)(&nplates[cm])^ = up16
-					(^simd.u8x16)(&nconts[cm])^ = (^simd.u8x16)(&conts[k0])^
-					(^simd.f32x4)(&nthicks[cm])^ = (^simd.f32x4)(&thicks[k0])^
-					(^simd.f32x4)(&nthicks[cm + 4])^ = (^simd.f32x4)(&thicks[k0 + 4])^
-					(^simd.f32x4)(&nthicks[cm + 8])^ = (^simd.f32x4)(&thicks[k0 + 8])^
-					(^simd.f32x4)(&nthicks[cm + 12])^ = (^simd.f32x4)(&thicks[k0 + 12])^
-					(^simd.f32x4)(&nborns[cm])^ = (^simd.f32x4)(&borns[k0])^
-					(^simd.f32x4)(&nborns[cm + 4])^ = (^simd.f32x4)(&borns[k0 + 4])^
-					(^simd.f32x4)(&nborns[cm + 8])^ = (^simd.f32x4)(&borns[k0 + 8])^
-					(^simd.f32x4)(&nborns[cm + 12])^ = (^simd.f32x4)(&borns[k0 + 12])^
-					(^simd.u8x16)(&nq_ids[cm])^ = (^simd.u8x16)(&q_ids[k0])^
-					(^simd.u8x16)(&nq_ids[cm + 8])^ = (^simd.u8x16)(&q_ids[k0 + 8])^
+				        simd.lanes_eq(uload_i4(&ks[m + 4]), base + simd.i32x4{4, 5, 6, 7}) &
+				        simd.lanes_eq(uload_i4(&ks[m + 8]), base + simd.i32x4{8, 9, 10, 11}) &
+				        simd.lanes_eq(uload_i4(&ks[m + 12]), base + simd.i32x4{12, 13, 14, 15})
+				if all4(eq_k) && all16(simd.lanes_eq(uload_u8x16(&plates[k0]), up16)) {
+					ustore_u8x16(&nplates[cm], up16)
+					ustore_u8x16(&nconts[cm], uload_u8x16(&conts[k0]))
+					ustore_f4(&nthicks[cm], uload_f4(&thicks[k0]))
+					ustore_f4(&nthicks[cm + 4], uload_f4(&thicks[k0 + 4]))
+					ustore_f4(&nthicks[cm + 8], uload_f4(&thicks[k0 + 8]))
+					ustore_f4(&nthicks[cm + 12], uload_f4(&thicks[k0 + 12]))
+					ustore_f4(&nborns[cm], uload_f4(&borns[k0]))
+					ustore_f4(&nborns[cm + 4], uload_f4(&borns[k0 + 4]))
+					ustore_f4(&nborns[cm + 8], uload_f4(&borns[k0 + 8]))
+					ustore_f4(&nborns[cm + 12], uload_f4(&borns[k0 + 12]))
+					ustore_u8x16(&nq_ids[cm], uload_u8x16(&q_ids[k0]))
+					ustore_u8x16(&nq_ids[cm + 8], uload_u8x16(&q_ids[k0 + 8]))
 					if rec {
 						srcs := raw_data(g.src)
 						#unroll for q in 0..<16 do srcs[cm + q] = i32(k0 + q)
@@ -1038,12 +1106,12 @@ advect_single_span :: #force_no_inline proc(g: ^Globe, gaps: ^[dynamic]i32, p, c
 				}
 			}
 			k0, k1, k2, k3 := int(ks[m]), int(ks[m + 1]), int(ks[m + 2]), int(ks[m + 3])
-			if k1 == k0 + 1 && k2 == k0 + 2 && k3 == k0 + 3 && (^u32)(&plates[k0])^ == up4 {
-				(^u32)(&nplates[cm])^ = up4
-				(^u32)(&nconts[cm])^ = (^u32)(&conts[k0])^
-				(^simd.f32x4)(&nthicks[cm])^ = (^simd.f32x4)(&thicks[k0])^
-				(^simd.f32x4)(&nborns[cm])^ = (^simd.f32x4)(&borns[k0])^
-				(^u64)(&nq_ids[cm])^ = (^u64)(&q_ids[k0])^
+			if k1 == k0 + 1 && k2 == k0 + 2 && k3 == k0 + 3 && uload_u32(&plates[k0]) == up4 {
+				ustore_u32(&nplates[cm], up4)
+				ustore_u32(&nconts[cm], uload_u32(&conts[k0]))
+				ustore_f4(&nthicks[cm], uload_f4(&thicks[k0]))
+				ustore_f4(&nborns[cm], uload_f4(&borns[k0]))
+				ustore_u64(&nq_ids[cm], uload_u64(&q_ids[k0]))
 				if rec {
 					srcs := raw_data(g.src)
 					srcs[cm], srcs[cm + 1], srcs[cm + 2], srcs[cm + 3] = i32(k0), i32(k1), i32(k2), i32(k3)
@@ -1058,7 +1126,7 @@ advect_single_span :: #force_no_inline proc(g: ^Globe, gaps: ^[dynamic]i32, p, c
 					}
 				}
 				if plates[k0] == up && plates[k1] == up && plates[k2] == up && plates[k3] == up {
-					(^u32)(&nplates[cm])^ = up4
+					ustore_u32(&nplates[cm], up4)
 					nconts[cm], nconts[cm + 1], nconts[cm + 2], nconts[cm + 3] = conts[k0], conts[k1], conts[k2], conts[k3]
 					nthicks[cm], nthicks[cm + 1], nthicks[cm + 2], nthicks[cm + 3] = thicks[k0], thicks[k1], thicks[k2], thicks[k3]
 					nborns[cm], nborns[cm + 1], nborns[cm + 2], nborns[cm + 3] = borns[k0], borns[k1], borns[k2], borns[k3]
@@ -1129,7 +1197,7 @@ project_tile_32 :: #force_no_inline proc(bs: ^[9]simd.f32x4, cx_arr, cy_arr, cz_
 	m20, m21, m22 := bs[6], bs[7], bs[8]
 	for m := 0; m < n; m += 4 {
 		cm := c + m
-		(^simd.i32x4)(&out[m])^ = cube_cell_4_splat(m00, m01, m02, m10, m11, m12, m20, m21, m22, (^simd.f32x4)(&cx_arr[cm])^, (^simd.f32x4)(&cy_arr[cm])^, (^simd.f32x4)(&cz_arr[cm])^)
+		ustore_i4(&out[m], cube_cell_4_splat(m00, m01, m02, m10, m11, m12, m20, m21, m22, uload_f4(&cx_arr[cm]), uload_f4(&cy_arr[cm]), uload_f4(&cz_arr[cm])))
 	}
 	}
 }
@@ -1197,27 +1265,27 @@ advect_pair_span :: #force_no_inline proc(g: ^Globe, gaps, sank_cells: ^[dynamic
 			if lin_a && lin_b {
 				ka := (fa*GLOBE_N + int(jja[seg]))*GLOBE_N + int(iia[seg])
 				kb := (fb*GLOBE_N + int(jjb[seg]))*GLOBE_N + int(iib[seg])
-				pa8 := (^u64)(&plates[ka])^
-				pb8 := (^u64)(&plates[kb])^
+				pa8 := uload_u64(&plates[ka])
+				pb8 := uload_u64(&plates[kb])
 				if pa8 == up0_8 && !has_byte_u64(pb8, up1_8) {
-					(^u64)(&nplates[cs])^ = up0_8
-					(^u64)(&nconts[cs])^ = (^u64)(&conts[ka])^
-					(^simd.f32x4)(&nthicks[cs])^ = (^simd.f32x4)(&thicks[ka])^
-					(^simd.f32x4)(&nthicks[cs + 4])^ = (^simd.f32x4)(&thicks[ka + 4])^
-					(^simd.f32x4)(&nborns[cs])^ = (^simd.f32x4)(&borns[ka])^
-					(^simd.f32x4)(&nborns[cs + 4])^ = (^simd.f32x4)(&borns[ka + 4])^
-					(^simd.u8x16)(&nq_ids[cs])^ = (^simd.u8x16)(&q_ids[ka])^
+					ustore_u64(&nplates[cs], up0_8)
+					ustore_u64(&nconts[cs], uload_u64(&conts[ka]))
+					ustore_f4(&nthicks[cs], uload_f4(&thicks[ka]))
+					ustore_f4(&nthicks[cs + 4], uload_f4(&thicks[ka + 4]))
+					ustore_f4(&nborns[cs], uload_f4(&borns[ka]))
+					ustore_f4(&nborns[cs + 4], uload_f4(&borns[ka + 4]))
+					ustore_u8x16(&nq_ids[cs], uload_u8x16(&q_ids[ka]))
 					if rec { srcs := raw_data(g.src); #unroll for q in 0..<8 do srcs[cs + q] = i32(ka + q) }
 					continue
 				}
 				if pb8 == up1_8 && !has_byte_u64(pa8, up0_8) {
-					(^u64)(&nplates[cs])^ = up1_8
-					(^u64)(&nconts[cs])^ = (^u64)(&conts[kb])^
-					(^simd.f32x4)(&nthicks[cs])^ = (^simd.f32x4)(&thicks[kb])^
-					(^simd.f32x4)(&nthicks[cs + 4])^ = (^simd.f32x4)(&thicks[kb + 4])^
-					(^simd.f32x4)(&nborns[cs])^ = (^simd.f32x4)(&borns[kb])^
-					(^simd.f32x4)(&nborns[cs + 4])^ = (^simd.f32x4)(&borns[kb + 4])^
-					(^simd.u8x16)(&nq_ids[cs])^ = (^simd.u8x16)(&q_ids[kb])^
+					ustore_u64(&nplates[cs], up1_8)
+					ustore_u64(&nconts[cs], uload_u64(&conts[kb]))
+					ustore_f4(&nthicks[cs], uload_f4(&thicks[kb]))
+					ustore_f4(&nthicks[cs + 4], uload_f4(&thicks[kb + 4]))
+					ustore_f4(&nborns[cs], uload_f4(&borns[kb]))
+					ustore_f4(&nborns[cs + 4], uload_f4(&borns[kb + 4]))
+					ustore_u8x16(&nq_ids[cs], uload_u8x16(&q_ids[kb]))
 					if rec { srcs := raw_data(g.src); #unroll for q in 0..<8 do srcs[cs + q] = i32(kb + q) }
 					continue
 				}
@@ -1231,12 +1299,12 @@ advect_pair_span :: #force_no_inline proc(g: ^Globe, gaps, sank_cells: ^[dynamic
 				ma := int(plates[a0] == up0) | (int(plates[a1] == up0) << 1) | (int(plates[a2] == up0) << 2) | (int(plates[a3] == up0) << 3)
 				mb := int(plates[k0] == up1) | (int(plates[k1] == up1) << 1) | (int(plates[k2] == up1) << 2) | (int(plates[k3] == up1) << 3)
 				if ma == 15 && mb == 0 {
-					(^u32)(&nplates[cm])^ = up0_4
+					ustore_u32(&nplates[cm], up0_4)
 					if a1 == a0 + 1 && a2 == a0 + 2 && a3 == a0 + 3 {
-						(^u32)(&nconts[cm])^ = (^u32)(&conts[a0])^
-						(^simd.f32x4)(&nthicks[cm])^ = (^simd.f32x4)(&thicks[a0])^
-						(^simd.f32x4)(&nborns[cm])^ = (^simd.f32x4)(&borns[a0])^
-						(^u64)(&nq_ids[cm])^ = (^u64)(&q_ids[a0])^
+						ustore_u32(&nconts[cm], uload_u32(&conts[a0]))
+						ustore_f4(&nthicks[cm], uload_f4(&thicks[a0]))
+						ustore_f4(&nborns[cm], uload_f4(&borns[a0]))
+						ustore_u64(&nq_ids[cm], uload_u64(&q_ids[a0]))
 					} else {
 						nconts[cm], nconts[cm + 1], nconts[cm + 2], nconts[cm + 3] = conts[a0], conts[a1], conts[a2], conts[a3]
 						nthicks[cm], nthicks[cm + 1], nthicks[cm + 2], nthicks[cm + 3] = thicks[a0], thicks[a1], thicks[a2], thicks[a3]
@@ -1245,12 +1313,12 @@ advect_pair_span :: #force_no_inline proc(g: ^Globe, gaps, sank_cells: ^[dynamic
 					}
 					if rec { srcs := raw_data(g.src); srcs[cm], srcs[cm + 1], srcs[cm + 2], srcs[cm + 3] = i32(a0), i32(a1), i32(a2), i32(a3) }
 				} else if mb == 15 && ma == 0 {
-					(^u32)(&nplates[cm])^ = up1_4
+					ustore_u32(&nplates[cm], up1_4)
 					if k1 == k0 + 1 && k2 == k0 + 2 && k3 == k0 + 3 {
-						(^u32)(&nconts[cm])^ = (^u32)(&conts[k0])^
-						(^simd.f32x4)(&nthicks[cm])^ = (^simd.f32x4)(&thicks[k0])^
-						(^simd.f32x4)(&nborns[cm])^ = (^simd.f32x4)(&borns[k0])^
-						(^u64)(&nq_ids[cm])^ = (^u64)(&q_ids[k0])^
+						ustore_u32(&nconts[cm], uload_u32(&conts[k0]))
+						ustore_f4(&nthicks[cm], uload_f4(&thicks[k0]))
+						ustore_f4(&nborns[cm], uload_f4(&borns[k0]))
+						ustore_u64(&nq_ids[cm], uload_u64(&q_ids[k0]))
 					} else {
 						nconts[cm], nconts[cm + 1], nconts[cm + 2], nconts[cm + 3] = conts[k0], conts[k1], conts[k2], conts[k3]
 						nthicks[cm], nthicks[cm + 1], nthicks[cm + 2], nthicks[cm + 3] = thicks[k0], thicks[k1], thicks[k2], thicks[k3]
@@ -1296,12 +1364,12 @@ advect_pair_span :: #force_no_inline proc(g: ^Globe, gaps, sank_cells: ^[dynamic
 			ma := int(plates[a0] == up0) | (int(plates[a1] == up0) << 1) | (int(plates[a2] == up0) << 2) | (int(plates[a3] == up0) << 3)
 			mb := int(plates[k0] == up1) | (int(plates[k1] == up1) << 1) | (int(plates[k2] == up1) << 2) | (int(plates[k3] == up1) << 3)
 			if ma == 15 && mb == 0 {
-				(^u32)(&nplates[cm])^ = up0_4
+				ustore_u32(&nplates[cm], up0_4)
 				if a1 == a0 + 1 && a2 == a0 + 2 && a3 == a0 + 3 {
-					(^u32)(&nconts[cm])^ = (^u32)(&conts[a0])^
-					(^simd.f32x4)(&nthicks[cm])^ = (^simd.f32x4)(&thicks[a0])^
-					(^simd.f32x4)(&nborns[cm])^ = (^simd.f32x4)(&borns[a0])^
-					(^u64)(&nq_ids[cm])^ = (^u64)(&q_ids[a0])^
+					ustore_u32(&nconts[cm], uload_u32(&conts[a0]))
+					ustore_f4(&nthicks[cm], uload_f4(&thicks[a0]))
+					ustore_f4(&nborns[cm], uload_f4(&borns[a0]))
+					ustore_u64(&nq_ids[cm], uload_u64(&q_ids[a0]))
 				} else {
 					if m + 12 <= n {
 						#unroll for q in 0..<4 {
@@ -1317,12 +1385,12 @@ advect_pair_span :: #force_no_inline proc(g: ^Globe, gaps, sank_cells: ^[dynamic
 				}
 				if rec { srcs := raw_data(g.src); srcs[cm], srcs[cm + 1], srcs[cm + 2], srcs[cm + 3] = i32(a0), i32(a1), i32(a2), i32(a3) }
 			} else if mb == 15 && ma == 0 {
-				(^u32)(&nplates[cm])^ = up1_4
+				ustore_u32(&nplates[cm], up1_4)
 				if k1 == k0 + 1 && k2 == k0 + 2 && k3 == k0 + 3 {
-					(^u32)(&nconts[cm])^ = (^u32)(&conts[k0])^
-					(^simd.f32x4)(&nthicks[cm])^ = (^simd.f32x4)(&thicks[k0])^
-					(^simd.f32x4)(&nborns[cm])^ = (^simd.f32x4)(&borns[k0])^
-					(^u64)(&nq_ids[cm])^ = (^u64)(&q_ids[k0])^
+					ustore_u32(&nconts[cm], uload_u32(&conts[k0]))
+					ustore_f4(&nthicks[cm], uload_f4(&thicks[k0]))
+					ustore_f4(&nborns[cm], uload_f4(&borns[k0]))
+					ustore_u64(&nq_ids[cm], uload_u64(&q_ids[k0]))
 				} else {
 					if m + 12 <= n {
 						#unroll for q in 0..<4 {
@@ -1825,9 +1893,9 @@ q_fix_lookup_or_add :: #force_inline proc(
 
 // Re-home q_ids on planet for cells that changed plate (accretion or smoothing), preserving exact q.
 @(private="file")
-apply_q_fixes_list :: proc(g: ^Globe, q_ids: []u16, lists: [][dynamic]Plate_Fix) {
+apply_q_fixes_list :: proc(g: ^Globe, q_ids: []u16, lists: []Dyn_Part) {
 	total := 0
-	for l in lists do total += len(l)
+	for &d in lists do total += len(d.fixes)
 	if total == 0 do return
 	if len(g.q_table) + total > 60000 do q_palette_compact(g)
 	cap_n := u32(64)
@@ -1839,7 +1907,7 @@ apply_q_fixes_list :: proc(g: ^Globe, q_ids: []u16, lists: [][dynamic]Plate_Fix)
 	mask := cap_n - 1
 	#no_bounds_check {
 	qp := raw_data(q_ids)
-	for l in lists do for fix in l {
+	for &d in lists do for fix in d.fixes {
 		old := qp[fix.c]
 		if g.q_owner[old] == fix.new_plate do continue
 		qp[fix.c] = q_fix_lookup_or_add(g, kp, vp, mask, old, fix.new_plate)
@@ -2004,9 +2072,9 @@ globe_init :: proc() {
 				areas[cm] = 0.5*linalg.length(linalg.cross(c11 - c00, c01 - c10))
 				blocks[cm] = i32((f*GLOBE_BN + (j >> 2))*GLOBE_BN + (i >> 2))
 			}
-			px := (^simd.f32x4)(&cxs[c])^
-			py := (^simd.f32x4)(&cys[c])^
-			pz := (^simd.f32x4)(&czs[c])^
+			px := uload_f4(&cxs[c])
+			py := uload_f4(&cys[c])
+			pz := uload_f4(&czs[c])
 			ns := simd.to_array(noise3_4(px, py, pz, 1200, 2, ws77))
 			n1 := simd.to_array(noise3_4(px, py, pz, 5000, 2, s + 1))
 			n2 := simd.to_array(noise3_4(px, py, pz, 1200, 3, s + 2))
@@ -2081,9 +2149,9 @@ globe_init :: proc() {
 		thicks := raw_data(g.thick)
 		c := lo
 		for c + 4 <= hi {
-			px := (^simd.f32x4)(&cxs[c])^
-			py := (^simd.f32x4)(&cys[c])^
-			pz := (^simd.f32x4)(&czs[c])^
+			px := uload_f4(&cxs[c])
+			py := uload_f4(&cys[c])
+			pz := uload_f4(&czs[c])
 			wx := simd.to_array(noise3_4(px, py, pz, 3000, 2, s + 3))
 			wy := simd.to_array(noise3_4(px, py, pz, 3000, 2, s + 4))
 			wz := simd.to_array(noise3_4(px, py, pz, 3000, 2, s + 5))
@@ -2567,13 +2635,13 @@ globe_step :: proc() {
 				v.gone = nc < 0
 			}
 		}
-		crew.worker_mask_dirty = {}
+		for w in 0..<crew.workers do crew.worker[w].mask_dirty = false
 		crew_run_dyn(len(g.masks), proc(id, lo, hi: int) {
 			#no_bounds_check {
 			g := globe
 			w := crew_worker_id
-			crew.worker_mask_dirty[w] = true
-			wm := raw_data(crew.worker_masks[w])
+			crew.worker[w].mask_dirty = true
+			wm := raw_data(crew.worker[w].mask)
 			plates := raw_data(g.plate)
 			centres := raw_data(g.centre)
 			blocks := raw_data(g.block)
@@ -2585,7 +2653,7 @@ globe_step :: proc() {
 				splat := u64(p0)*0x0101010101010101
 				uniform := true
 				for dy in 0..<8 {
-					if (^u64)(&plates[base + dy*REGION_N])^ != splat {
+					if uload_u64(&plates[base + dy*REGION_N]) != splat {
 						uniform = false
 						break
 					}
@@ -2656,9 +2724,9 @@ globe_step :: proc() {
 								vx := simd.f32x4{v0.at.x, v1.at.x, v2.at.x, v3.at.x}
 								vy := simd.f32x4{v0.at.y, v1.at.y, v2.at.y, v3.at.y}
 								vz := simd.f32x4{v0.at.z, v1.at.z, v2.at.z, v3.at.z}
-								rx := (ts[0]*vx + ts[1]*vy) + ts[2]*vz
-								ry := (ts[3]*vx + ts[4]*vy) + ts[5]*vz
-								rz := (ts[6]*vx + ts[7]*vy) + ts[8]*vz
+								rx := fmuladd4(ts[2], vz, fmuladd4(ts[1], vy, ts[0]*vx))
+								ry := fmuladd4(ts[5], vz, fmuladd4(ts[4], vy, ts[3]*vx))
+								rz := fmuladd4(ts[8], vz, fmuladd4(ts[7], vy, ts[6]*vx))
 								rxa, rya, rza := simd.to_array(rx), simd.to_array(ry), simd.to_array(rz)
 								v0.at = {rxa[0], rya[0], rza[0]}
 								v1.at = {rxa[1], rya[1], rza[1]}
@@ -2702,10 +2770,10 @@ globe_step :: proc() {
 				base := (f*GLOBE_N + bj*4)*GLOBE_N + bi*4
 				p0 := plates[base]
 				splat := u32(p0)*0x01010101
-				if (^u32)(&plates[base])^ == splat &&
-				   (^u32)(&plates[base + GLOBE_N])^ == splat &&
-				   (^u32)(&plates[base + 2*GLOBE_N])^ == splat &&
-				   (^u32)(&plates[base + 3*GLOBE_N])^ == splat {
+				if uload_u32(&plates[base]) == splat &&
+				   uload_u32(&plates[base + GLOBE_N]) == splat &&
+				   uload_u32(&plates[base + 2*GLOBE_N]) == splat &&
+				   uload_u32(&plates[base + 3*GLOBE_N]) == splat {
 					half := p0 >> 6
 					bit := u64(1) << (p0 & 63)
 					b0 := cube_block_4_splat(&g.turn_splat[p0], bcx[blk], bcy[blk], bcz[blk])
@@ -2741,8 +2809,8 @@ globe_step :: proc() {
 	n_blocks := len(g.masks)
 	if g.patch {
 		mem.zero_slice(g.masks)
-		for w in 0..<crew.workers do if crew.worker_mask_dirty[w] {
-			wm := crew.worker_masks[w][:n_blocks]
+		for w in 0..<crew.workers do if crew.worker[w].mask_dirty {
+			wm := crew.worker[w].mask[:n_blocks]
 			for b in 0..<n_blocks {
 				v := wm[b]
 				if (v[0] | v[1]) != 0 {
@@ -2799,8 +2867,8 @@ globe_step :: proc() {
 		crew_run_dyn(g.n_cells, proc(id, lo, hi: int) {
 			#no_bounds_check {
 			g := globe
-			gaps := &crew.dyn_gaps[id]
-			sank_cells := &crew.dyn_sank[id]
+			gaps := &crew.dyn[id].gaps
+			sank_cells := &crew.dyn[id].sank
 			clear(gaps)
 			clear(sank_cells)
 			plates := raw_data(g.plate)
@@ -2847,11 +2915,11 @@ globe_step :: proc() {
 				wx4, wy4, wz4, ex4, ey4, ez4, nx4, ny4, nz4, zero4, planet4, half4, rkm4, rn4: simd.f32x4,
 				rn_i4, neg1_i4: simd.i32x4,
 			) -> [4]i32 {
-				px := (bs[0]*vx + bs[1]*vy) + bs[2]*vz
-				py := (bs[3]*vx + bs[4]*vy) + bs[5]*vz
-				pz := (bs[6]*vx + bs[7]*vy) + bs[8]*vz
+				px := fmuladd4(bs[2], vz, fmuladd4(bs[1], vy, bs[0]*vx))
+				py := fmuladd4(bs[5], vz, fmuladd4(bs[4], vy, bs[3]*vx))
+				pz := fmuladd4(bs[8], vz, fmuladd4(bs[7], vy, bs[6]*vx))
 				d := (px*wx4 + py*wy4) + pz*wz4
-				if simd.extract_msbs(simd.lanes_gt(d, zero4)) != ALL4 {
+				if !all4(simd.lanes_gt(d, zero4)) {
 					pxa, pya, pza := simd.to_array(px), simd.to_array(py), simd.to_array(pz)
 					return {
 						i32(patch_cell({pxa[0], pya[0], pza[0]})),
@@ -2885,18 +2953,18 @@ globe_step :: proc() {
 					span_end := c
 					for span_end < hi && breach[blocks[span_end]] == reach do span_end += 1
 					for c + 4 <= span_end {
-						ks := patch_cell_4(bs, (^simd.f32x4)(&cx_arr[c])^, (^simd.f32x4)(&cy_arr[c])^, (^simd.f32x4)(&cz_arr[c])^,
+						ks := patch_cell_4(bs, uload_f4(&cx_arr[c]), uload_f4(&cy_arr[c]), uload_f4(&cz_arr[c]),
 							wx4, wy4, wz4, ex4, ey4, ez4, nx4, ny4, nz4, zero4, planet4, half4, rkm4, rn4, rn_i4, neg1_i4)
 						k0, k1, k2, k3 := int(ks[0]), int(ks[1]), int(ks[2]), int(ks[3])
 						if k0 >= 0 && k1 >= 0 && k2 >= 0 && k3 >= 0 &&
 						   plates[k0] == up && plates[k1] == up && plates[k2] == up && plates[k3] == up {
-							(^u32)(&nplates[c])^ = up4
+							ustore_u32(&nplates[c], up4)
 							if k1 == k0 + 1 && k2 == k0 + 2 && k3 == k0 + 3 {
-								(^u32)(&nconts[c])^ = (^u32)(&conts[k0])^
-								(^simd.f32x4)(&nthicks[c])^ = (^simd.f32x4)(&thicks[k0])^
-								(^simd.f32x4)(&nborns[c])^ = (^simd.f32x4)(&borns[k0])^
-								(^simd.f32x4)(&nlifts[c])^ = (^simd.f32x4)(&lifts[k0])^
-								(^u64)(&nwents[c])^ = (^u64)(&wents[k0])^
+								ustore_u32(&nconts[c], uload_u32(&conts[k0]))
+								ustore_f4(&nthicks[c], uload_f4(&thicks[k0]))
+								ustore_f4(&nborns[c], uload_f4(&borns[k0]))
+								ustore_f4(&nlifts[c], uload_f4(&lifts[k0]))
+								ustore_u64(&nwents[c], uload_u64(&wents[k0]))
 							} else {
 								nconts[c], nconts[c + 1], nconts[c + 2], nconts[c + 3] = conts[k0], conts[k1], conts[k2], conts[k3]
 								nthicks[c], nthicks[c + 1], nthicks[c + 2], nthicks[c + 3] = thicks[k0], thicks[k1], thicks[k2], thicks[k3]
@@ -2976,9 +3044,9 @@ globe_step :: proc() {
 					span_end := c
 					for span_end < hi && breach[blocks[span_end]] == reach do span_end += 1
 					for c + 4 <= span_end {
-						vx := (^simd.f32x4)(&cx_arr[c])^
-						vy := (^simd.f32x4)(&cy_arr[c])^
-						vz := (^simd.f32x4)(&cz_arr[c])^
+						vx := uload_f4(&cx_arr[c])
+						vy := uload_f4(&cy_arr[c])
+						vz := uload_f4(&cz_arr[c])
 						ka := patch_cell_4(bs0, vx, vy, vz, wx4, wy4, wz4, ex4, ey4, ez4, nx4, ny4, nz4, zero4, planet4, half4, rkm4, rn4, rn_i4, neg1_i4)
 						kb := patch_cell_4(bs1, vx, vy, vz, wx4, wy4, wz4, ex4, ey4, ez4, nx4, ny4, nz4, zero4, planet4, half4, rkm4, rn4, rn_i4, neg1_i4)
 						if ka[0] >= 0 && ka[1] >= 0 && ka[2] >= 0 && ka[3] >= 0 &&
@@ -2988,13 +3056,13 @@ globe_step :: proc() {
 							ma := int(plates[a0] == up0) | (int(plates[a1] == up0) << 1) | (int(plates[a2] == up0) << 2) | (int(plates[a3] == up0) << 3)
 							mb := int(plates[b0] == up1) | (int(plates[b1] == up1) << 1) | (int(plates[b2] == up1) << 2) | (int(plates[b3] == up1) << 3)
 							if ma == 15 && mb == 0 {
-								(^u32)(&nplates[c])^ = up0_4
+								ustore_u32(&nplates[c], up0_4)
 								if a1 == a0 + 1 && a2 == a0 + 2 && a3 == a0 + 3 {
-									(^u32)(&nconts[c])^ = (^u32)(&conts[a0])^
-									(^simd.f32x4)(&nthicks[c])^ = (^simd.f32x4)(&thicks[a0])^
-									(^simd.f32x4)(&nborns[c])^ = (^simd.f32x4)(&borns[a0])^
-									(^simd.f32x4)(&nlifts[c])^ = (^simd.f32x4)(&lifts[a0])^
-									(^u64)(&nwents[c])^ = (^u64)(&wents[a0])^
+									ustore_u32(&nconts[c], uload_u32(&conts[a0]))
+									ustore_f4(&nthicks[c], uload_f4(&thicks[a0]))
+									ustore_f4(&nborns[c], uload_f4(&borns[a0]))
+									ustore_f4(&nlifts[c], uload_f4(&lifts[a0]))
+									ustore_u64(&nwents[c], uload_u64(&wents[a0]))
 								} else {
 									nconts[c], nconts[c + 1], nconts[c + 2], nconts[c + 3] = conts[a0], conts[a1], conts[a2], conts[a3]
 									nthicks[c], nthicks[c + 1], nthicks[c + 2], nthicks[c + 3] = thicks[a0], thicks[a1], thicks[a2], thicks[a3]
@@ -3007,13 +3075,13 @@ globe_step :: proc() {
 								c += 4
 								continue
 							} else if mb == 15 && ma == 0 {
-								(^u32)(&nplates[c])^ = up1_4
+								ustore_u32(&nplates[c], up1_4)
 								if b1 == b0 + 1 && b2 == b0 + 2 && b3 == b0 + 3 {
-									(^u32)(&nconts[c])^ = (^u32)(&conts[b0])^
-									(^simd.f32x4)(&nthicks[c])^ = (^simd.f32x4)(&thicks[b0])^
-									(^simd.f32x4)(&nborns[c])^ = (^simd.f32x4)(&borns[b0])^
-									(^simd.f32x4)(&nlifts[c])^ = (^simd.f32x4)(&lifts[b0])^
-									(^u64)(&nwents[c])^ = (^u64)(&wents[b0])^
+									ustore_u32(&nconts[c], uload_u32(&conts[b0]))
+									ustore_f4(&nthicks[c], uload_f4(&thicks[b0]))
+									ustore_f4(&nborns[c], uload_f4(&borns[b0]))
+									ustore_f4(&nlifts[c], uload_f4(&lifts[b0]))
+									ustore_u64(&nwents[c], uload_u64(&wents[b0]))
 								} else {
 									nconts[c], nconts[c + 1], nconts[c + 2], nconts[c + 3] = conts[b0], conts[b1], conts[b2], conts[b3]
 									nthicks[c], nthicks[c + 1], nthicks[c + 2], nthicks[c + 3] = thicks[b0], thicks[b1], thicks[b2], thicks[b3]
@@ -3100,9 +3168,9 @@ globe_step :: proc() {
 					for span_end < hi && breach[blocks[span_end]] == reach do span_end += 1
 					ks_mat: [16][4]i32
 					for c + 4 <= span_end {
-						vx := (^simd.f32x4)(&cx_arr[c])^
-						vy := (^simd.f32x4)(&cy_arr[c])^
-						vz := (^simd.f32x4)(&cz_arr[c])^
+						vx := uload_f4(&cx_arr[c])
+						vy := uload_f4(&cy_arr[c])
+						vz := uload_f4(&cz_arr[c])
 						for pi in 0..<n_ps {
 							ks_mat[pi] = patch_cell_4(&g.back_splat[ps[pi]], vx, vy, vz, wx4, wy4, wz4, ex4, ey4, ez4, nx4, ny4, nz4, zero4, planet4, half4, rkm4, rn4, rn_i4, neg1_i4)
 						}
@@ -3229,9 +3297,9 @@ globe_step :: proc() {
 		crew_run_dyn(g.n_cells, proc(id, lo, hi: int) {
 			#no_bounds_check {
 			g := globe
-			gaps := &crew.dyn_gaps[id]
-			sank_cells := &crew.dyn_sank[id]
-			fixes := &crew.dyn_fixes[id]
+			gaps := &crew.dyn[id].gaps
+			sank_cells := &crew.dyn[id].sank
+			fixes := &crew.dyn[id].fixes
 			clear(gaps)
 			clear(sank_cells)
 			clear(fixes)
@@ -3359,14 +3427,14 @@ globe_step :: proc() {
 			}
 			}
 		})
-		apply_q_fixes_list(g, g.next_q_id, crew.dyn_fixes[:])
+		apply_q_fixes_list(g, g.next_q_id, crew.dyn[:])
 	}
 
 	// Collect gaps into active frontier list; ping-pong remaining unfilled cells across passes.
 	total_gaps := 0
-	for gs in crew.dyn_gaps do total_gaps += len(gs)
+	for &d in crew.dyn do total_gaps += len(d.gaps)
 	gaps := make([dynamic]i32, 0, total_gaps, context.temp_allocator)
-	for gs in crew.dyn_gaps do append(&gaps, ..gs[:])
+	for &d in crew.dyn do append(&gaps, ..d.gaps[:])
 	todo := make([dynamic]i32, 0, total_gaps, context.temp_allocator)
 	next_todo := make([dynamic]i32, 0, total_gaps/2, context.temp_allocator)
 	append(&todo, ..gaps[:])
@@ -3419,8 +3487,8 @@ globe_step :: proc() {
 				nq_ids := raw_data(g.next_q_id)
 				bounds := raw_data(g.bound)
 				nbrs := raw_data(g.nbr)
-				nt := &crew.dyn_vents[id]
-				fl := &crew.dyn_vents[8 + id]
+				nt := &crew.dyn[id].vents
+				fl := &crew.dyn[8 + id].vents
 				clear(nt)
 				clear(fl)
 				for idx in lo..<hi {
@@ -3481,8 +3549,8 @@ globe_step :: proc() {
 				}
 			})
 			for id in 0..<8 {
-				for c in crew.dyn_vents[8 + id] do freshes[c] = upass
-				append(&next_todo, ..crew.dyn_vents[id][:])
+				for c in crew.dyn[8 + id].vents do freshes[c] = upass
+				append(&next_todo, ..crew.dyn[id].vents[:])
 			}
 			if len(next_todo) == 0 do break
 			todo, next_todo = next_todo, todo
@@ -3614,17 +3682,17 @@ globe_step :: proc() {
 					pc := in_p[c]
 					p16 := simd.u8x16(pc)
 					ALL16 :: bit_set[0..=15]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
-					eq3 := simd.lanes_eq((^simd.u8x16)(&in_p[c])^, p16) &
-					       simd.lanes_eq((^simd.u8x16)(&in_p[c - REGION_N])^, p16) &
-					       simd.lanes_eq((^simd.u8x16)(&in_p[c + REGION_N])^, p16)
-					if simd.extract_msbs(eq3) == ALL16 &&
+					eq3 := simd.lanes_eq(uload_u8x16(&in_p[c]), p16) &
+					       simd.lanes_eq(uload_u8x16(&in_p[c - REGION_N]), p16) &
+					       simd.lanes_eq(uload_u8x16(&in_p[c + REGION_N]), p16)
+					if all16(eq3) &&
 					   in_p[c - 1] == pc && in_p[c + 16] == pc &&
 					   in_p[c - REGION_N - 1] == pc && in_p[c - REGION_N + 16] == pc &&
 					   in_p[c + REGION_N - 1] == pc && in_p[c + REGION_N + 16] == pc {
 						switch_p(a, pc, &cur_p, &ar, &kr, &acc_c, &acc_kc)
-						(^simd.u8x16)(&out_p[c])^ = p16
-						c_lo := (^u64)(&conts[c])^
-						c_hi := (^u64)(&conts[c + 8])^
+						ustore_u8x16(&out_p[c], p16)
+						c_lo := uload_u64(&conts[c])
+						c_hi := uload_u64(&conts[c + 8])
 						if (c_lo | c_hi) == 0 {
 							#unroll for k in 0..<16 do accum_reg(xyza[c + k], false, &ar, &acc_c, &kr, &acc_kc)
 						} else if (c_lo & c_hi) == 0x0101010101010101 {
@@ -3697,17 +3765,17 @@ globe_step :: proc() {
 					pc := in_p[c]
 					p16 := simd.u8x16(pc)
 					ALL16 :: bit_set[0..=15]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
-					eq3 := simd.lanes_eq((^simd.u8x16)(&in_p[c])^, p16) &
-					       simd.lanes_eq((^simd.u8x16)(&in_p[c - GLOBE_N])^, p16) &
-					       simd.lanes_eq((^simd.u8x16)(&in_p[c + GLOBE_N])^, p16)
-					if simd.extract_msbs(eq3) == ALL16 &&
+					eq3 := simd.lanes_eq(uload_u8x16(&in_p[c]), p16) &
+					       simd.lanes_eq(uload_u8x16(&in_p[c - GLOBE_N]), p16) &
+					       simd.lanes_eq(uload_u8x16(&in_p[c + GLOBE_N]), p16)
+					if all16(eq3) &&
 					   in_p[c - 1] == pc && in_p[c + 16] == pc &&
 					   in_p[c - GLOBE_N - 1] == pc && in_p[c - GLOBE_N + 16] == pc &&
 					   in_p[c + GLOBE_N - 1] == pc && in_p[c + GLOBE_N + 16] == pc {
 						switch_plate(a, pc, &cur_p, &ar, &kr, &acc_c, &acc_kc, &acc_d1, &acc_d2)
-						(^simd.u8x16)(&out_p[c])^ = p16
-						c_lo := (^u64)(&conts[c])^
-						c_hi := (^u64)(&conts[c + 8])^
+						ustore_u8x16(&out_p[c], p16)
+						c_lo := uload_u64(&conts[c])
+						c_hi := uload_u64(&conts[c + 8])
 						if (c_lo | c_hi) == 0 {
 							#unroll for k in 0..<16 {
 								measure_accum_cell(xyza[c + k], false, &ar, &acc_c, &kr, &acc_kc, &acc_d1, &acc_d2)
@@ -3723,12 +3791,12 @@ globe_step :: proc() {
 						}
 					} else {
 						eq := eq3 &
-						      simd.lanes_eq((^simd.u8x16)(&in_p[c - 1])^, p16) &
-						      simd.lanes_eq((^simd.u8x16)(&in_p[c + 1])^, p16) &
-						      simd.lanes_eq((^simd.u8x16)(&in_p[c - GLOBE_N - 1])^, p16) &
-						      simd.lanes_eq((^simd.u8x16)(&in_p[c - GLOBE_N + 1])^, p16) &
-						      simd.lanes_eq((^simd.u8x16)(&in_p[c + GLOBE_N - 1])^, p16) &
-						      simd.lanes_eq((^simd.u8x16)(&in_p[c + GLOBE_N + 1])^, p16)
+						      simd.lanes_eq(uload_u8x16(&in_p[c - 1]), p16) &
+						      simd.lanes_eq(uload_u8x16(&in_p[c + 1]), p16) &
+						      simd.lanes_eq(uload_u8x16(&in_p[c - GLOBE_N - 1]), p16) &
+						      simd.lanes_eq(uload_u8x16(&in_p[c - GLOBE_N + 1]), p16) &
+						      simd.lanes_eq(uload_u8x16(&in_p[c + GLOBE_N - 1]), p16) &
+						      simd.lanes_eq(uload_u8x16(&in_p[c + GLOBE_N + 1]), p16)
 						mask := transmute(u16)simd.extract_msbs(eq)
 						for k in 0..<16 {
 							ck := c + k
@@ -3842,7 +3910,7 @@ globe_step :: proc() {
 				sanks := raw_data(g.sank)
 				plates := raw_data(g.plate)
 				vols := raw_data(g.volcanoes)
-				live := &crew.dyn_live_arc[id]
+				live := &crew.dyn[id].live_arc
 				clear(live)
 				gt := g.t
 				dt2 := 2*g.dt
@@ -3872,7 +3940,7 @@ globe_step :: proc() {
 				if g.sank[c] == v.plate { v.gone = true } else { v.plate = g.plate[c] }
 			}
 		}
-		for scs in crew.dyn_sank do for c in scs do g.sank[c] = 255
+		for &d in crew.dyn do for c in d.sank do g.sank[c] = 255
 		if has_sliver do plates_tidy()
 	}
 
@@ -3918,33 +3986,33 @@ globe_step :: proc() {
 				if j > 0 && j < REGION_N - 1 && i >= 1 && i <= REGION_N - 17 && c + 16 <= hi {
 					pa := plates[c]
 					p16 := simd.u8x16(pa)
-					eq_p := simd.lanes_eq((^simd.u8x16)(&plates[c])^, p16) &
-					        simd.lanes_eq((^simd.u8x16)(&plates[c - REGION_N])^, p16) &
-					        simd.lanes_eq((^simd.u8x16)(&plates[c + REGION_N])^, p16)
-					if simd.extract_msbs(eq_p) == ALL16 && plates[c - 1] == pa && plates[c + 16] == pa {
-						if ((^u64)(&bounds[c])^ | (^u64)(&bounds[c + 8])^) != 0 {
-							(^u64)(&bounds[c])^ = 0
-							(^u64)(&bounds[c + 8])^ = 0
+					eq_p := simd.lanes_eq(uload_u8x16(&plates[c]), p16) &
+					        simd.lanes_eq(uload_u8x16(&plates[c - REGION_N]), p16) &
+					        simd.lanes_eq(uload_u8x16(&plates[c + REGION_N]), p16)
+					if all16(eq_p) && plates[c - 1] == pa && plates[c + 16] == pa {
+						if (uload_u64(&bounds[c]) | uload_u64(&bounds[c + 8])) != 0 {
+							ustore_u64(&bounds[c], 0)
+							ustore_u64(&bounds[c + 8], 0)
 						}
-						(^simd.f32x4)(&incomings[c])^ = inc1e4
-						(^simd.f32x4)(&incomings[c + 4])^ = inc1e4
-						(^simd.f32x4)(&incomings[c + 8])^ = inc1e4
-						(^simd.f32x4)(&incomings[c + 12])^ = inc1e4
-						if ((^u64)(&wents[c])^ | (^u64)(&wents[c + 4])^ | (^u64)(&wents[c + 8])^ | (^u64)(&wents[c + 12])^) != 0 {
+						ustore_f4(&incomings[c], inc1e4)
+						ustore_f4(&incomings[c + 4], inc1e4)
+						ustore_f4(&incomings[c + 8], inc1e4)
+						ustore_f4(&incomings[c + 12], inc1e4)
+						if (uload_u64(&wents[c]) | uload_u64(&wents[c + 4]) | uload_u64(&wents[c + 8]) | uload_u64(&wents[c + 12])) != 0 {
 							for m in 0..<16 do if wents[c + m] > 0 {
 								wents[c + m] = u16(clamp(f32(wents[c + m]) - SLAB_GOES*dt, 0, 60000))
 							}
 						}
-						c_lo := (^u64)(&conts[c])^
-						c_hi := (^u64)(&conts[c + 8])^
+						c_lo := uload_u64(&conts[c])
+						c_hi := uload_u64(&conts[c + 8])
 						if (c_lo | c_hi) == 0 {
 							c += 16
 							continue
 						}
 						if (c_lo & c_hi) == 0x0101010101010101 {
-							all_c := (^simd.u8x16)(&conts[c - 1])^ & (^simd.u8x16)(&conts[c + 1])^ &
-							         (^simd.u8x16)(&conts[c - REGION_N])^ & (^simd.u8x16)(&conts[c + REGION_N])^
-							if simd.extract_msbs(simd.lanes_eq(all_c, ones16)) == ALL16 {
+							all_c := uload_u8x16(&conts[c - 1]) & uload_u8x16(&conts[c + 1]) &
+							         uload_u8x16(&conts[c - REGION_N]) & uload_u8x16(&conts[c + REGION_N])
+							if all16(simd.lanes_eq(all_c, ones16)) {
 								c += 16
 								continue
 							}
@@ -4066,7 +4134,7 @@ globe_step :: proc() {
 				sanks := raw_data(g.sank)
 				plates := raw_data(g.plate)
 				vols := raw_data(g.volcanoes)
-				live := &crew.dyn_live_arc[vid]
+				live := &crew.dyn[vid].live_arc
 				clear(live)
 				gt := g.t
 				dt2 := 2*g.dt
@@ -4120,24 +4188,24 @@ globe_step :: proc() {
 				if cj > 0 && cj < 255 && ci >= 1 && ci <= 239 && c + 16 <= hi {
 					pa := plates[c]
 					p16 := simd.u8x16(pa)
-					eq3 := simd.lanes_eq((^simd.u8x16)(&plates[c])^, p16) &
-					       simd.lanes_eq((^simd.u8x16)(&plates[c - GLOBE_N])^, p16) &
-					       simd.lanes_eq((^simd.u8x16)(&plates[c + GLOBE_N])^, p16)
-					if simd.extract_msbs(eq3) == ALL16 && plates[c - 1] == pa && plates[c + 16] == pa {
-						if ((^u64)(&bounds[c])^ | (^u64)(&bounds[c + 8])^) != 0 {
-							(^u64)(&bounds[c])^ = 0
-							(^u64)(&bounds[c + 8])^ = 0
+					eq3 := simd.lanes_eq(uload_u8x16(&plates[c]), p16) &
+					       simd.lanes_eq(uload_u8x16(&plates[c - GLOBE_N]), p16) &
+					       simd.lanes_eq(uload_u8x16(&plates[c + GLOBE_N]), p16)
+					if all16(eq3) && plates[c - 1] == pa && plates[c + 16] == pa {
+						if (uload_u64(&bounds[c]) | uload_u64(&bounds[c + 8])) != 0 {
+							ustore_u64(&bounds[c], 0)
+							ustore_u64(&bounds[c + 8], 0)
 						}
-						c_lo := (^u64)(&conts[c])^
-						c_hi := (^u64)(&conts[c + 8])^
+						c_lo := uload_u64(&conts[c])
+						c_hi := uload_u64(&conts[c + 8])
 						if (c_lo | c_hi) == 0 {
 							c += 16
 							continue
 						}
 						if (c_lo & c_hi) == 0x0101010101010101 {
-							all_c := (^simd.u8x16)(&conts[c - 1])^ & (^simd.u8x16)(&conts[c + 1])^ &
-							         (^simd.u8x16)(&conts[c - GLOBE_N])^ & (^simd.u8x16)(&conts[c + GLOBE_N])^
-							if simd.extract_msbs(simd.lanes_eq(all_c, ones16)) == ALL16 {
+							all_c := uload_u8x16(&conts[c - 1]) & uload_u8x16(&conts[c + 1]) &
+							         uload_u8x16(&conts[c - GLOBE_N]) & uload_u8x16(&conts[c + GLOBE_N])
+							if all16(simd.lanes_eq(all_c, ones16)) {
 								c += 16
 								continue
 							}
@@ -4161,13 +4229,13 @@ globe_step :: proc() {
 							}
 						}
 					} else {
-						if ((^u64)(&bounds[c])^ | (^u64)(&bounds[c + 8])^) != 0 {
-							(^u64)(&bounds[c])^ = 0
-							(^u64)(&bounds[c + 8])^ = 0
+						if (uload_u64(&bounds[c]) | uload_u64(&bounds[c + 8])) != 0 {
+							ustore_u64(&bounds[c], 0)
+							ustore_u64(&bounds[c + 8], 0)
 						}
 						eq_p := eq3 &
-						        simd.lanes_eq((^simd.u8x16)(&plates[c - 1])^, p16) &
-						        simd.lanes_eq((^simd.u8x16)(&plates[c + 1])^, p16)
+						        simd.lanes_eq(uload_u8x16(&plates[c - 1]), p16) &
+						        simd.lanes_eq(uload_u8x16(&plates[c + 1]), p16)
 						mask := transmute(u16)simd.extract_msbs(eq_p)
 						for bits := u32(~mask); bits != 0; bits &= bits - 1 {
 							cm := c + int(intrinsics.count_trailing_zeros(bits))
@@ -4178,7 +4246,7 @@ globe_step :: proc() {
 								bound_planet_edge_sub(g, bs, cm, pm, n0, n1, n2, n3, t, edge, fr, stride)
 							}
 						}
-						if ((^u64)(&conts[c])^ | (^u64)(&conts[c + 8])^) != 0 {
+						if (uload_u64(&conts[c]) | uload_u64(&conts[c + 8])) != 0 {
 							for m in 0..<16 {
 								cm := c + m
 								if conts[cm] {
@@ -4283,7 +4351,7 @@ globe_step :: proc() {
 			}
 		})
 		if fuse_vol_u {
-			for scs in crew.dyn_sank do for c in scs do g.sank[c] = 255
+			for &d in crew.dyn do for c in d.sank do g.sank[c] = 255
 		}
 	}
 	n_alive := g.n_alive
@@ -4377,7 +4445,7 @@ globe_step :: proc() {
 		mem.zero_slice(g.slab_blk)
 		mem.zero_slice(g.spot_blk)
 	}
-	for w in 0..<crew.workers do clear(&crew.spread_vents[w])
+	for w in 0..<crew.workers do clear(&crew.worker[w].spread_vents)
 	// Pre-stamp existing live arc volcanoes into active_stamp BEFORE spread_plate so .Front spread
 	// can filter out ~98% of already-covered vent cells in parallel!
 	g.active_gen += 1
@@ -4391,7 +4459,7 @@ globe_step :: proc() {
 			append(&live, v.at)
 		}
 	} else if step_vol_u_parts > 0 {
-		for idx in 0..<step_vol_u_parts do for vc in crew.dyn_live_arc[idx] do astamp[vc] = agen
+		for idx in 0..<step_vol_u_parts do for vc in crew.dyn[idx].live_arc do astamp[vc] = agen
 	} else {
 		for v in g.volcanoes do if v.arc && !v.gone && t - v.last < 2*g.dt {
 			astamp[v.cell] = agen
@@ -4544,9 +4612,9 @@ globe_step :: proc() {
 	// Arcs: Front offset, thickening, and live-vent pre-filtering were fused into .Front spread_plate!
 	// Only candidate vent cells remain; sort them to preserve exact ascending cell order.
 	total_vents := 0
-	for w in 0..<crew.workers do total_vents += len(crew.spread_vents[w])
+	for w in 0..<crew.workers do total_vents += len(crew.worker[w].spread_vents)
 	all_vents := make([dynamic]i32, 0, total_vents, context.temp_allocator)
-	for w in 0..<crew.workers do append(&all_vents, ..crew.spread_vents[w][:])
+	for w in 0..<crew.workers do append(&all_vents, ..crew.worker[w].spread_vents[:])
 	bucket_sort_i32(all_vents[:])
 	if g.patch {
 		for ci in all_vents {
@@ -4684,7 +4752,7 @@ globe_step :: proc() {
 			hs := raw_data(g.h)
 			wid := crew_worker_id
 			half_d := raw_data(half_int_depth[:])
-			cache := raw_data(crew.ocean_cache[wid][:])
+			cache := raw_data(crew.worker[wid].ocean_cache[:])
 			ocean_depth_ge20 :: #force_inline proc(a: f32, half_d: [^]f32, cache: [^]Ocean_Cache_Entry) -> f32 {
 				#no_bounds_check {
 				idx := i32(a*2.0)
@@ -4714,9 +4782,9 @@ globe_step :: proc() {
 			c := lo
 			for c < hi {
 				if c + 4 <= hi {
-					cb4 := (^u32)(&conts[c])^
+					cb4 := uload_u32(&conts[c])
 					if cb4 == 0x01010101 {
-						th4 := (^simd.f32x4)(&thicks[c])^
+						th4 := uload_f4(&thicks[c])
 						ha := simd.to_array((th4 - floats4)*simd.select(simd.lanes_gt(th4, floats4), c152_4, c217_4))
 						#unroll for m in 0..<4 {
 							cm := c + m
@@ -4734,18 +4802,18 @@ globe_step :: proc() {
 						c += 4
 						continue
 					} else if cb4 == 0 {
-						th4 := (^simd.f32x4)(&thicks[c])^
-						if simd.extract_msbs(simd.lanes_gt(th4, mature4)) == NONE4 {
-							a4 := simd.max(gt4 - (^simd.f32x4)(&borns[c])^, zero4)
-							ge20 := simd.extract_msbs(simd.lanes_ge(a4, c20_4))
+						th4 := uload_f4(&thicks[c])
+						if none4(simd.lanes_gt(th4, mature4)) {
+							a4 := simd.max(gt4 - uload_f4(&borns[c]), zero4)
+							m_ge20 := simd.lanes_ge(a4, c20_4)
 							depth4: simd.f32x4
-							if ge20 == ALL4 {
+							if all4(m_ge20) {
 								aa := simd.to_array(a4)
 								if aa[0] == aa[1] && aa[0] == aa[2] && aa[0] == aa[3] {
 									depth4 = simd.f32x4(ocean_depth_ge20(aa[0], half_d, cache))
 								} else {
 									idx4 := simd.i32x4(a4*two4)
-									if simd.extract_msbs(simd.lanes_eq(simd.f32x4(idx4)*half4, a4) & simd.lanes_le(simd.u32x4(idx4), max_hi4)) == ALL4 {
+									if all4(simd.lanes_eq(simd.f32x4(idx4)*half4, a4) & simd.lanes_le(simd.u32x4(idx4), max_hi4)) {
 										ia := simd.to_array(idx4)
 										depth4 = {half_d[ia[0]], half_d[ia[1]], half_d[ia[2]], half_d[ia[3]]}
 									} else {
@@ -4754,7 +4822,7 @@ globe_step :: proc() {
 										depth4 = simd.from_array(da)
 									}
 								}
-							} else if ge20 == NONE4 {
+							} else if none4(m_ge20) {
 								depth4 = simd.f32x4(2600) + simd.f32x4(365)*simd.sqrt(a4)
 							} else {
 								aa := simd.to_array(a4)
@@ -4828,7 +4896,7 @@ globe_step :: proc() {
 			bins := raw_data(crew.sea_bins[id][:])
 			wid := crew_worker_id
 			half_d := raw_data(half_int_depth[:])
-			cache := raw_data(crew.ocean_cache[wid][:])
+			cache := raw_data(crew.worker[wid].ocean_cache[:])
 			ocean_depth_ge20 :: #force_inline proc(a: f32, half_d: [^]f32, cache: [^]Ocean_Cache_Entry) -> f32 {
 				#no_bounds_check {
 				idx := i32(a*2.0)
@@ -4889,9 +4957,9 @@ globe_step :: proc() {
 				has_spot := pblk[bi] != 0
 				for c < blk_end {
 					if c + 4 <= blk_end {
-						cb4 := (^u32)(&conts[c])^
+						cb4 := uload_u32(&conts[c])
 						if cb4 == 0x01010101 {
-							th4 := (^simd.f32x4)(&thicks[c])^
+							th4 := uload_f4(&thicks[c])
 							h4 := (th4 - floats4)*simd.select(simd.lanes_gt(th4, floats4), c152_4, c217_4)
 							if has_slab || has_spot {
 								ha := simd.to_array(h4)
@@ -4903,7 +4971,7 @@ globe_step :: proc() {
 								}
 								h4 = simd.from_array(ha)
 							}
-							(^simd.f32x4)(&hs[c])^ = h4
+							ustore_f4(&hs[c], h4)
 							bv := div20_bin4(h4, lo4, inv20_4, bin4, zero_i4, max_b4)
 							min_bv = simd.min(min_bv, bv)
 							max_bv = simd.max(max_bv, bv)
@@ -4915,20 +4983,19 @@ globe_step :: proc() {
 							c += 4
 							continue
 						} else if cb4 == 0 {
-							th4 := (^simd.f32x4)(&thicks[c])^
-							if simd.extract_msbs(simd.lanes_gt(th4, mature4)) == NONE4 {
-								a4 := simd.max(gt4 - (^simd.f32x4)(&borns[c])^, zero4)
+							th4 := uload_f4(&thicks[c])
+							if none4(simd.lanes_gt(th4, mature4)) {
+								a4 := simd.max(gt4 - uload_f4(&borns[c]), zero4)
 								m_ge20 := simd.lanes_ge(a4, c20_4)
-								ge20 := simd.extract_msbs(m_ge20)
 								depth4: simd.f32x4
 								used_fast_exp := false
-								if ge20 == ALL4 {
+								if all4(m_ge20) {
 									a0 := simd.swizzle(a4, 0, 0, 0, 0)
-									if simd.extract_msbs(simd.lanes_eq(a4, a0)) == ALL4 {
+									if all4(simd.lanes_eq(a4, a0)) {
 										depth4 = simd.f32x4(ocean_depth_ge20(simd.extract(a4, 0), half_d, cache))
 									} else {
 										idx4 := simd.i32x4(a4*two4)
-										if simd.extract_msbs(simd.lanes_eq(simd.f32x4(idx4)*half4, a4) & simd.lanes_le(simd.u32x4(idx4), max_hi4)) == ALL4 {
+										if all4(simd.lanes_eq(simd.f32x4(idx4)*half4, a4) & simd.lanes_le(simd.u32x4(idx4), max_hi4)) {
 											ia := simd.to_array(idx4)
 											depth4 = {half_d[ia[0]], half_d[ia[1]], half_d[ia[2]], half_d[ia[3]]}
 										} else if !fr {
@@ -4941,7 +5008,7 @@ globe_step :: proc() {
 											depth4 = simd.from_array(da)
 										}
 									}
-								} else if ge20 == NONE4 {
+								} else if none4(m_ge20) {
 									depth4 = simd.f32x4(2600) + simd.f32x4(365)*simd.sqrt(a4)
 								} else if !fr {
 									d_lt := simd.f32x4(2600) + simd.f32x4(365)*simd.sqrt(a4)
@@ -4974,8 +5041,8 @@ globe_step :: proc() {
 								if used_fast_exp {
 									rem4 := x4 - simd.f32x4(q4)*bin4
 									safe := simd.lanes_gt(rem4, rem_lo4) & simd.lanes_lt(rem4, rem_hi4) & simd.lanes_lt(h4, h_deep4)
-									smask := simd.extract_msbs(safe)
-									if smask != ALL4 {
+									if !all4(safe) {
+										smask := simd.extract_msbs(safe)
 										ha := simd.to_array(h4)
 										aa := simd.to_array(a4)
 										tha := simd.to_array(th4)
@@ -4993,7 +5060,7 @@ globe_step :: proc() {
 										q4 = div20_bin4(h4, lo4, inv20_4, bin4, zero_i4, max_b4)
 									}
 								}
-								(^simd.f32x4)(&hs[c])^ = h4
+								ustore_f4(&hs[c], h4)
 								bv := simd.clamp(q4, zero_i4, max_b4)
 								min_bv = simd.min(min_bv, bv)
 								max_bv = simd.max(max_bv, bv)
@@ -5061,7 +5128,7 @@ globe_step :: proc() {
 	// and each cell under the sea takes its share of what its neighbours lost; thickened continent
 	// spreads into its thinner neighbours. Uses regular interior offsets (zero g.nbr reads on 98.4% of cells).
 	if g.patch {
-		crew_run_parts(8, g.n_cells, proc(id, lo, hi: int) {
+		crew_run_dyn(g.n_cells, proc(id, lo, hi: int) {
 			#no_bounds_check {
 			g := globe
 			sea := g.sea
@@ -5080,11 +5147,11 @@ globe_step :: proc() {
 			ALL4 :: bit_set[0..=3]{0, 1, 2, 3}
 			c := lo
 			for c < hi {
-				if c + 4 <= hi && (^u32)(&conts[c])^ == 0 {
-					over4 := (^simd.f32x4)(&hs[c])^ - sea4
-					if simd.extract_msbs(simd.lanes_le(over4, low4)) == ALL4 {
-						(^simd.f32x4)(&worns[c])^ = zero4
-						(^simd.f32x4)(&flows[c])^ = zero4
+				if c + 4 <= hi && uload_u32(&conts[c]) == 0 {
+					over4 := uload_f4(&hs[c]) - sea4
+					if all4(simd.lanes_le(over4, low4)) {
+						ustore_f4(&worns[c], zero4)
+						ustore_f4(&flows[c], zero4)
 						c += 4
 						continue
 					}
@@ -5109,7 +5176,7 @@ globe_step :: proc() {
 			}
 			}
 		})
-		crew_run_parts(8, g.n_cells, proc(id, lo, hi: int) {
+		crew_run_dyn(g.n_cells, proc(id, lo, hi: int) {
 			#no_bounds_check {
 			g := globe
 			sea := g.sea
@@ -5141,7 +5208,7 @@ globe_step :: proc() {
 			rflow_slump = SLUMP*g.cell_km/CELL_KM
 			for _ in 0..<extra {
 				rflow_moved = 0
-				crew_run_parts(8, g.n_cells, proc(id, lo, hi: int) {
+				crew_run_dyn(g.n_cells, proc(id, lo, hi: int) {
 					#no_bounds_check {
 					g := globe
 					slump := rflow_slump
@@ -5158,48 +5225,48 @@ globe_step :: proc() {
 					moved := false
 					c := lo
 					for c < hi {
-						if c + 16 <= hi && ((^u64)(&conts[c])^ | (^u64)(&conts[c + 8])^) == 0 {
-							(^simd.f32x4)(&dst[c])^ = (^simd.f32x4)(&src[c])^
-							(^simd.f32x4)(&dst[c + 4])^ = (^simd.f32x4)(&src[c + 4])^
-							(^simd.f32x4)(&dst[c + 8])^ = (^simd.f32x4)(&src[c + 8])^
-							(^simd.f32x4)(&dst[c + 12])^ = (^simd.f32x4)(&src[c + 12])^
+						if c + 16 <= hi && (uload_u64(&conts[c]) | uload_u64(&conts[c + 8])) == 0 {
+							ustore_f4(&dst[c], uload_f4(&src[c]))
+							ustore_f4(&dst[c + 4], uload_f4(&src[c + 4]))
+							ustore_f4(&dst[c + 8], uload_f4(&src[c + 8]))
+							ustore_f4(&dst[c + 12], uload_f4(&src[c + 12]))
 							c += 16
 							continue
 						}
 						if c + 4 <= hi {
-							cb4 := (^u32)(&conts[c])^
+							cb4 := uload_u32(&conts[c])
 							if cb4 == 0 {
-								(^simd.f32x4)(&dst[c])^ = (^simd.f32x4)(&src[c])^
+								ustore_f4(&dst[c], uload_f4(&src[c]))
 								c += 4
 								continue
 							} else if cb4 == 0x01010101 {
 								j := c/REGION_N
 								i := c - j*REGION_N
 								if j >= 1 && j <= REGION_N - 2 && i >= 1 && i <= REGION_N - 5 {
-									tc4 := (^simd.f32x4)(&src[c])^
-									d0 := (^simd.f32x4)(&src[c + 1])^ - tc4
-									d1 := (^simd.f32x4)(&src[c - 1])^ - tc4
-									d2 := (^simd.f32x4)(&src[c + REGION_N])^ - tc4
-									d3 := (^simd.f32x4)(&src[c - REGION_N])^ - tc4
+									tc4 := uload_f4(&src[c])
+									d0 := uload_f4(&src[c + 1]) - tc4
+									d1 := uload_f4(&src[c - 1]) - tc4
+									d2 := uload_f4(&src[c + REGION_N]) - tc4
+									d3 := uload_f4(&src[c - REGION_N]) - tc4
 									flat := simd.lanes_le(simd_abs4(d0), slump4) &
 									        simd.lanes_le(simd_abs4(d1), slump4) &
 									        simd.lanes_le(simd_abs4(d2), slump4) &
 									        simd.lanes_le(simd_abs4(d3), slump4)
-									if simd.extract_msbs(flat) == ALL4 {
-										(^simd.f32x4)(&dst[c])^ = tc4
+									if all4(flat) {
+										ustore_f4(&dst[c], tc4)
 										c += 4
 										continue
 									}
 									pc4 := u32(plates[c])*0x01010101
-									if (^u32)(&plates[c])^ == pc4 && (^u32)(&plates[c - 1])^ == pc4 && (^u32)(&plates[c + 1])^ == pc4 &&
-									   (^u32)(&plates[c - REGION_N])^ == pc4 && (^u32)(&plates[c + REGION_N])^ == pc4 &&
-									   (^u32)(&conts[c - 1])^ == 0x01010101 && (^u32)(&conts[c + 1])^ == 0x01010101 &&
-									   (^u32)(&conts[c - REGION_N])^ == 0x01010101 && (^u32)(&conts[c + REGION_N])^ == 0x01010101 {
+									if uload_u32(&plates[c]) == pc4 && uload_u32(&plates[c - 1]) == pc4 && uload_u32(&plates[c + 1]) == pc4 &&
+									   uload_u32(&plates[c - REGION_N]) == pc4 && uload_u32(&plates[c + REGION_N]) == pc4 &&
+									   uload_u32(&conts[c - 1]) == 0x01010101 && uload_u32(&conts[c + 1]) == 0x01010101 &&
+									   uload_u32(&conts[c - REGION_N]) == 0x01010101 && uload_u32(&conts[c + REGION_N]) == 0x01010101 {
 										f4 := simd.select(simd.lanes_gt(d0, slump4), flow4*(d0 - slump4), simd.select(simd.lanes_lt(d0, neg_slump4), flow4*(d0 + slump4), zero4))
 										f4 += simd.select(simd.lanes_gt(d1, slump4), flow4*(d1 - slump4), simd.select(simd.lanes_lt(d1, neg_slump4), flow4*(d1 + slump4), zero4))
 										f4 += simd.select(simd.lanes_gt(d2, slump4), flow4*(d2 - slump4), simd.select(simd.lanes_lt(d2, neg_slump4), flow4*(d2 + slump4), zero4))
 										f4 += simd.select(simd.lanes_gt(d3, slump4), flow4*(d3 - slump4), simd.select(simd.lanes_lt(d3, neg_slump4), flow4*(d3 + slump4), zero4))
-										(^simd.f32x4)(&dst[c])^ = tc4 + f4
+										ustore_f4(&dst[c], tc4 + f4)
 										moved = true
 										c += 4
 										continue
@@ -5243,7 +5310,7 @@ globe_step :: proc() {
 		crew_run_dyn(g.n_cells, proc(id, lo, hi: int) {
 			#no_bounds_check {
 			g := globe
-			cliffs := &crew.dyn_cliffs[id]
+			cliffs := &crew.dyn[id].cliffs
 			clear(cliffs)
 			sea := g.sea
 			dt := g.dt
@@ -5273,53 +5340,53 @@ globe_step :: proc() {
 			NONE4 :: bit_set[0..=3]{}
 			c := lo
 			for c < hi {
-				if c + 16 <= hi && ((^u64)(&conts[c])^ | (^u64)(&conts[c + 8])^) == 0 {
-					m_ok := simd.lanes_le((^simd.f32x4)(&hs[c])^, sea_low_safe4) &
-					        simd.lanes_le((^simd.f32x4)(&hs[c + 4])^, sea_low_safe4) &
-					        simd.lanes_le((^simd.f32x4)(&hs[c + 8])^, sea_low_safe4) &
-					        simd.lanes_le((^simd.f32x4)(&hs[c + 12])^, sea_low_safe4)
-					if simd.extract_msbs(m_ok) == ALL4 {
-						(^simd.f32x4)(&nthicks[c])^ = (^simd.f32x4)(&thicks[c])^
-						(^simd.f32x4)(&nthicks[c + 4])^ = (^simd.f32x4)(&thicks[c + 4])^
-						(^simd.f32x4)(&nthicks[c + 8])^ = (^simd.f32x4)(&thicks[c + 8])^
-						(^simd.f32x4)(&nthicks[c + 12])^ = (^simd.f32x4)(&thicks[c + 12])^
+				if c + 16 <= hi && (uload_u64(&conts[c]) | uload_u64(&conts[c + 8])) == 0 {
+					m_ok := simd.lanes_le(uload_f4(&hs[c]), sea_low_safe4) &
+					        simd.lanes_le(uload_f4(&hs[c + 4]), sea_low_safe4) &
+					        simd.lanes_le(uload_f4(&hs[c + 8]), sea_low_safe4) &
+					        simd.lanes_le(uload_f4(&hs[c + 12]), sea_low_safe4)
+					if all4(m_ok) {
+						ustore_f4(&nthicks[c], uload_f4(&thicks[c]))
+						ustore_f4(&nthicks[c + 4], uload_f4(&thicks[c + 4]))
+						ustore_f4(&nthicks[c + 8], uload_f4(&thicks[c + 8]))
+						ustore_f4(&nthicks[c + 12], uload_f4(&thicks[c + 12]))
 						c += 16
 						continue
 					}
 				}
 				if c + 4 <= hi {
-					cb4 := (^u32)(&conts[c])^
+					cb4 := uload_u32(&conts[c])
 					if cb4 == 0 {
-						if simd.extract_msbs(simd.lanes_le((^simd.f32x4)(&hs[c])^, sea_low_safe4)) == ALL4 {
-							(^simd.f32x4)(&nthicks[c])^ = (^simd.f32x4)(&thicks[c])^
+						if all4(simd.lanes_le(uload_f4(&hs[c]), sea_low_safe4)) {
+							ustore_f4(&nthicks[c], uload_f4(&thicks[c]))
 							c += 4
 							continue
 						}
 					} else if cb4 == 0x01010101 {
 						ci, cj := c & 255, (c >> 8) & 255
 						if ci >= 1 && ci <= 251 && cj >= 1 && cj <= 254 {
-							tc4 := (^simd.f32x4)(&thicks[c])^
-							d0 := (^simd.f32x4)(&thicks[c + 1])^ - tc4
-							d1 := (^simd.f32x4)(&thicks[c - 1])^ - tc4
-							d2 := (^simd.f32x4)(&thicks[c + GLOBE_N])^ - tc4
-							d3 := (^simd.f32x4)(&thicks[c - GLOBE_N])^ - tc4
+							tc4 := uload_f4(&thicks[c])
+							d0 := uload_f4(&thicks[c + 1]) - tc4
+							d1 := uload_f4(&thicks[c - 1]) - tc4
+							d2 := uload_f4(&thicks[c + GLOBE_N]) - tc4
+							d3 := uload_f4(&thicks[c - GLOBE_N]) - tc4
 							flat := simd.lanes_le(simd_abs4(d0), slump4) &
 							        simd.lanes_le(simd_abs4(d1), slump4) &
 							        simd.lanes_le(simd_abs4(d2), slump4) &
 							        simd.lanes_le(simd_abs4(d3), slump4)
-							is_flat := simd.extract_msbs(flat) == ALL4
+							is_flat := all4(flat)
 							pc4 := u32(plates[c])*0x01010101
 							uniform_nb := !is_flat &&
-							              (^u32)(&plates[c])^ == pc4 && (^u32)(&plates[c - 1])^ == pc4 && (^u32)(&plates[c + 1])^ == pc4 &&
-							              (^u32)(&plates[c - GLOBE_N])^ == pc4 && (^u32)(&plates[c + GLOBE_N])^ == pc4 &&
-							              (^u32)(&conts[c - 1])^ == 0x01010101 && (^u32)(&conts[c + 1])^ == 0x01010101 &&
-							              (^u32)(&conts[c - GLOBE_N])^ == 0x01010101 && (^u32)(&conts[c + GLOBE_N])^ == 0x01010101
+							              uload_u32(&plates[c]) == pc4 && uload_u32(&plates[c - 1]) == pc4 && uload_u32(&plates[c + 1]) == pc4 &&
+							              uload_u32(&plates[c - GLOBE_N]) == pc4 && uload_u32(&plates[c + GLOBE_N]) == pc4 &&
+							              uload_u32(&conts[c - 1]) == 0x01010101 && uload_u32(&conts[c + 1]) == 0x01010101 &&
+							              uload_u32(&conts[c - GLOBE_N]) == 0x01010101 && uload_u32(&conts[c + GLOBE_N]) == 0x01010101
 							if is_flat || uniform_nb {
-								over4 := (^simd.f32x4)(&hs[c])^ - sea4
+								over4 := uload_f4(&hs[c]) - sea4
 								mask_over := simd.lanes_gt(over4, low4)
-								no_wear := simd.extract_msbs(mask_over) == NONE4
+								no_wear := none4(mask_over)
 								if is_flat && no_wear {
-									(^simd.f32x4)(&nthicks[c])^ = tc4
+									ustore_f4(&nthicks[c], tc4)
 									c += 4
 									continue
 								}
@@ -5331,22 +5398,23 @@ globe_step :: proc() {
 									f4 += simd.select(simd.lanes_gt(d3, slump4), flow4*(d3 - slump4), simd.select(simd.lanes_lt(d3, neg_slump4), flow4*(d3 + slump4), zero4))
 								}
 								if no_wear {
-									(^simd.f32x4)(&nthicks[c])^ = tc4 + f4
+									ustore_f4(&nthicks[c], tc4 + f4)
 									c += 4
 									continue
 								}
 								w4 := simd.min((((over4 - low4)/c152_4)*dt4)/wear4*simd.min(one4, over4/c1500_4), tc4 - c7_4)
 								w4 = simd.select(mask_over, w4, zero4)
-								(^simd.f32x4)(&nthicks[c])^ = tc4 + (f4 - w4)
+								ustore_f4(&nthicks[c], tc4 + (f4 - w4))
 								wpos := simd.lanes_gt(w4, zero4)
-								if simd.extract_msbs(wpos) != NONE4 {
+								if !none4(wpos) {
 									if ci >= 2 && ci <= 250 && cj >= 2 && cj <= 253 {
-										sea_nb := simd.lanes_lt((^simd.f32x4)(&hs[c + 1])^, sea4) |
-										          simd.lanes_lt((^simd.f32x4)(&hs[c - 1])^, sea4) |
-										          simd.lanes_lt((^simd.f32x4)(&hs[c + GLOBE_N])^, sea4) |
-										          simd.lanes_lt((^simd.f32x4)(&hs[c - GLOBE_N])^, sea4)
-										cmask := simd.extract_msbs(wpos & sea_nb)
-										if cmask != NONE4 {
+										sea_nb := simd.lanes_lt(uload_f4(&hs[c + 1]), sea4) |
+										          simd.lanes_lt(uload_f4(&hs[c - 1]), sea4) |
+										          simd.lanes_lt(uload_f4(&hs[c + GLOBE_N]), sea4) |
+										          simd.lanes_lt(uload_f4(&hs[c - GLOBE_N]), sea4)
+										c_hit := wpos & sea_nb
+										if !none4(c_hit) {
+											cmask := simd.extract_msbs(c_hit)
 											wa := simd.to_array(w4)
 											for m in 0..<4 do if m in cmask {
 												cm := c + m
@@ -5416,9 +5484,9 @@ globe_step :: proc() {
 		g.thick, g.next_thick = g.next_thick, g.thick
 		// Pass 2 (parallel): coastal deposits ONLY on exact marked coastal sea cells (49 KB bitset).
 		total_cliffs := 0
-		for cl in crew.dyn_cliffs do total_cliffs += len(cl)
+		for &d in crew.dyn do total_cliffs += len(d.cliffs)
 		if total_cliffs > 0 {
-			crew_run_parts(8 if total_cliffs >= 256 else 1, len(g.sea_bits), proc(id, lo, hi: int) {
+			crew_run_parts(DYN_PARTS if total_cliffs >= 256 else 1, len(g.sea_bits), proc(id, lo, hi: int) {
 				#no_bounds_check {
 				g := globe
 				sea_bits := raw_data(g.sea_bits)
@@ -5478,7 +5546,7 @@ globe_step :: proc() {
 			})
 			#no_bounds_check {
 			worns := raw_data(g.worn)
-			for cl_list in crew.dyn_cliffs do for k in cl_list do worns[k] = 0
+			for &d in crew.dyn do for k in d.cliffs do worns[k] = 0
 			}
 		}
 	}
@@ -5595,7 +5663,7 @@ globe_step :: proc() {
 	}
 	if !g.patch {
 		has_cl := false
-		for cl in crew.dyn_cliffs do if len(cl) > 0 { has_cl = true; break }
+		for &d in crew.dyn do if len(d.cliffs) > 0 { has_cl = true; break }
 		if has_cl do mem.zero_slice(g.sea_bits)
 	}
 
@@ -5824,8 +5892,8 @@ spread_planet_core :: #force_no_inline proc(
 	#no_bounds_check {
 	g := globe
 	wid := crew_worker_id
-	buckets := &crew.spread_buckets[wid]
-	visited := &crew.spread_visited[wid]
+	buckets := &crew.worker[wid].spread_buckets
+	visited := &crew.worker[wid].spread_visited
 	when DO_ARC do clear(visited)
 	else do _ = visited
 	df := raw_data(g.df[f])
@@ -6023,7 +6091,7 @@ spread_planet_core :: #force_no_inline proc(
 		conts := raw_data(g.cont)
 		astamp := raw_data(g.active_stamp)
 		agen := g.active_gen
-		vents := &crew.spread_vents[wid]
+		vents := &crew.worker[wid].spread_vents
 		grow := ARC_GROWS*g.dt
 		vent_band := 0.6*g.cell_km
 		v_ptr := raw_data(visited^)
@@ -6076,8 +6144,8 @@ spread_plate :: proc(f: Globe_Field, seeds: []i32, reach: f32, vis: u16, do_arc 
 	}
 	#no_bounds_check {
 	wid := crew_worker_id
-	buckets := &crew.spread_buckets[wid]
-	visited := &crew.spread_visited[wid]
+	buckets := &crew.worker[wid].spread_buckets
+	visited := &crew.worker[wid].spread_visited
 	clear(visited)
 	df := raw_data(g.df[f])
 	plates := raw_data(g.plate)
@@ -6254,7 +6322,7 @@ spread_plate :: proc(f: Globe_Field, seeds: []i32, reach: f32, vis: u16, do_arc 
 		conts := raw_data(g.cont)
 		astamp := raw_data(g.active_stamp)
 		agen := g.active_gen
-		vents := &crew.spread_vents[wid]
+		vents := &crew.worker[wid].spread_vents
 		grow := ARC_GROWS*g.dt
 		vent_band := 0.6*g.cell_km
 		for c in visited {
@@ -6409,7 +6477,9 @@ plates_split :: proc() {
 				mov := f64(0)
 				k := lo
 				for ; k + 16 <= hi; k += 16 {
-					m := transmute(u16)simd.extract_msbs(simd.lanes_eq((^simd.u8x16)(&plates[k])^, pi16))
+					eq := simd.lanes_eq(uload_u8x16(&plates[k]), pi16)
+					when ODIN_ARCH == .arm64 { if !any16(eq) do continue }
+					m := transmute(u16)simd.extract_msbs(eq)
 					for bits := u32(m); bits != 0; bits &= bits - 1 {
 						c := k + int(intrinsics.count_trailing_zeros(bits))
 						age := t - borns[c]
@@ -6438,17 +6508,19 @@ plates_split :: proc() {
 		pcells: []i32
 		if !g.patch {
 			pcells_pi = pi
-			crew_run_parts(8, g.n_cells, proc(id, lo, hi: int) {
+			crew_run_dyn(g.n_cells, proc(id, lo, hi: int) {
 				#no_bounds_check {
 				g := globe
 				pi := pcells_pi
 				pi16 := simd.u8x16(pi)
 				plates := raw_data(g.plate)
-				out := &crew.dyn_vents[id]
+				out := &crew.dyn[id].vents
 				clear(out)
 				k := lo
 				for ; k + 16 <= hi; k += 16 {
-					m := transmute(u16)simd.extract_msbs(simd.lanes_eq((^simd.u8x16)(&plates[k])^, pi16))
+					eq := simd.lanes_eq(uload_u8x16(&plates[k]), pi16)
+					when ODIN_ARCH == .arm64 { if !any16(eq) do continue }
+					m := transmute(u16)simd.extract_msbs(eq)
 					for bits := u32(m); bits != 0; bits &= bits - 1 {
 						push_i32(out, i32(k + int(intrinsics.count_trailing_zeros(bits))))
 					}
@@ -6457,12 +6529,12 @@ plates_split :: proc() {
 				}
 			})
 			tot := 0
-			for id in 0..<8 do tot += len(crew.dyn_vents[id])
+			for id in 0..<DYN_PARTS do tot += len(crew.dyn[id].vents)
 			pcells = make([]i32, tot, context.temp_allocator)
 			off := 0
-			for id in 0..<8 {
-				n_c := len(crew.dyn_vents[id])
-				copy(pcells[off:off + n_c], crew.dyn_vents[id][:])
+			for id in 0..<DYN_PARTS {
+				n_c := len(crew.dyn[id].vents)
+				copy(pcells[off:off + n_c], crew.dyn[id].vents[:])
 				off += n_c
 			}
 		} else {
@@ -6472,7 +6544,9 @@ plates_split :: proc() {
 			pi16 := simd.u8x16(pi)
 			k := 0
 			for ; k + 16 <= g.n_cells; k += 16 {
-				m := transmute(u16)simd.extract_msbs(simd.lanes_eq((^simd.u8x16)(&plates[k])^, pi16))
+				eq := simd.lanes_eq(uload_u8x16(&plates[k]), pi16)
+				when ODIN_ARCH == .arm64 { if !any16(eq) do continue }
+				m := transmute(u16)simd.extract_msbs(eq)
 				for bits := u32(m); bits != 0; bits &= bits - 1 {
 					append(&pcells_dyn, i32(k + int(intrinsics.count_trailing_zeros(bits))))
 				}
@@ -6524,7 +6598,7 @@ plates_split :: proc() {
 							px := simd.f32x4{cxs[c0], cxs[c1], cxs[c2], cxs[c3]}
 							py := simd.f32x4{cys[c0], cys[c1], cys[c2], cys[c3]}
 							pz := simd.f32x4{czs[c0], czs[c1], czs[c2], czs[c3]}
-							(^simd.f32x4)(&ws[idx])^ = rw4*noise3_4(px, py, pz, RIFT_WAVE, 3, sd)
+							ustore_f4(&ws[idx], rw4*noise3_4(px, py, pz, RIFT_WAVE, 3, sd))
 							idx += 4
 						}
 						for ; idx < hi; idx += 1 do ws[idx] = RIFT_WANDER*noise3(g.centre[cs[idx]], RIFT_WAVE, 3, sd)
@@ -6544,7 +6618,7 @@ plates_split :: proc() {
 						px := simd.f32x4{cxs[c0], cxs[c1], cxs[c2], cxs[c3]}
 						py := simd.f32x4{cys[c0], cys[c1], cys[c2], cys[c3]}
 						pz := simd.f32x4{czs[c0], czs[c1], czs[c2], czs[c3]}
-						(^simd.f32x4)(&ws[idx])^ = rw4*noise3_4(px, py, pz, RIFT_WAVE, 3, sd)
+						ustore_f4(&ws[idx], rw4*noise3_4(px, py, pz, RIFT_WAVE, 3, sd))
 						idx += 4
 					}
 					for ; idx < n; idx += 1 do ws[idx] = RIFT_WANDER*noise3(g.centre[cs[idx]], RIFT_WAVE, 3, sd)
@@ -6804,14 +6878,14 @@ window_choose :: proc() {
 			score := -4*abs(land - 0.3) + min(islands, 20)/4 + 2*arc + 0.5*spot + (1 if cont > 0.1 else 0)
 			if score > best do best, best_c = score, c
 		}
-		crew.dyn_best_score[id] = best
-		crew.dyn_best_cell[id] = best_c
+		crew.dyn[id].best_score = best
+		crew.dyn[id].best_cell = best_c
 	})
 	best: f32 = -1e9
 	for id in 0..<DYN_PARTS {
-		if crew.dyn_best_cell[id] >= 0 && crew.dyn_best_score[id] > best {
-			best = crew.dyn_best_score[id]
-			g.window = g.centre[crew.dyn_best_cell[id]]
+		if crew.dyn[id].best_cell >= 0 && crew.dyn[id].best_score > best {
+			best = crew.dyn[id].best_score
+			g.window = g.centre[crew.dyn[id].best_cell]
 		}
 	}
 	g.east, g.north = east_north(g.window)
@@ -7296,7 +7370,7 @@ regional_init :: proc(s0: ^Planet_Snap) {
 				r.block[cm] = i32((j/REGION_B)*REGION_BN + (i/REGION_B))
 				for s, k in steps do r.nbr[cm][k] = i32(clamp(j + s.y, 0, REGION_N - 1)*REGION_N + clamp(i + s.x, 0, REGION_N - 1))
 			}
-			ns := simd.to_array(noise3_4((^simd.f32x4)(&r.cx[c])^, (^simd.f32x4)(&r.cy[c])^, (^simd.f32x4)(&r.cz[c])^, 1200, 2, ws77))
+			ns := simd.to_array(noise3_4(uload_f4(&r.cx[c]), uload_f4(&r.cy[c]), uload_f4(&r.cz[c]), 1200, 2, ws77))
 			#unroll for m in 0..<4 {
 				cm := c + m
 				p := r.centre[cm]

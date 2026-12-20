@@ -1,6 +1,7 @@
 package main
 
 import "core:fmt"
+import "base:intrinsics"
 import "core:math"
 import "core:math/linalg"
 
@@ -182,12 +183,13 @@ land_rain :: proc() {
 				if x0 >= x1 do break
 				base_src := j*n + dx
 				dst := raw_data(row_up)
-				wv := #simd[4]f32{w, w, w, w}
+				F4 :: #simd[4]f32
+				wv := F4{w, w, w, w}
 				x := x0
 				for ; x + 4 <= x1; x += 4 {
-					u := (cast(^#simd[4]f32)&dst[x])^
-					zv := (cast(^#simd[4]f32)&zp[base_src + x])^
-					(cast(^#simd[4]f32)&dst[x])^ = u + wv*zv
+					u := intrinsics.unaligned_load((^F4)(&dst[x]))
+					zv := intrinsics.unaligned_load((^F4)(&zp[base_src + x]))
+					intrinsics.unaligned_store((^F4)(&dst[x]), u + wv*zv)
 				}
 				for ; x < x1; x += 1 {
 					dst[x] += w*zp[base_src + x]

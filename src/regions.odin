@@ -167,13 +167,20 @@ island_say :: proc(f: ^Formed, how: string) {
 // whichever thread works it, so an island comes out the same alone, beside others and on any
 // number of threads. An island formed beside play is worked by its own thread alone, so that play
 // keeps its cores.
+SHARE_SPINS :: 4096 when ODIN_ARCH == .arm64 else 256
+
 Share :: struct {
 	work:       proc(data: rawptr, lo, hi: int),
 	data:       rawptr,
 	island:     ^Formed,
 	n, part:    int,
-	next, done: int,   // parts taken and parts finished
+	_pad0:      [128]u8,
+	next:       int,   // parts taken (contended by all helpers; isolated on its own 128B Apple Silicon line)
+	_pad1:      [128]u8,
+	done:       int,   // parts finished
+	_pad2:      [128]u8,
 	users:      int,   // helpers holding it
+	_pad3:      [128]u8,
 	closed:     bool,
 }
 helping: struct { mutex: sync.Mutex, wake: sync.Cond, shares: [dynamic]^Share, helpers: int, active_islands: int, cores: int }
@@ -185,10 +192,10 @@ shared :: proc(n, part: int, data: ^$T, work: proc(data: ^T, lo, hi: int)) {
 		work(data, 0, n)
 		return
 	}
-	cores := helping.cores
+	cores := sync.atomic_load_explicit(&helping.cores, .Relaxed)
 	if cores == 0 {
 		cores = max(os.get_processor_core_count(), 1)
-		helping.cores = cores
+		sync.atomic_store_explicit(&helping.cores, cores, .Relaxed)
 	}
 	if sync.atomic_load(&helping.active_islands) >= cores {
 		work(data, 0, n)
@@ -209,7 +216,7 @@ shared :: proc(n, part: int, data: ^$T, work: proc(data: ^T, lo, hi: int)) {
 	total := (n + part - 1)/part
 	spins := 0
 	for sync.atomic_load_explicit(&s.done, .Acquire) < total || sync.atomic_load_explicit(&s.users, .Acquire) > 0 {
-		if spins < 256 {
+		if spins < SHARE_SPINS {
 			intrinsics.cpu_relax()
 			spins += 1
 		} else {

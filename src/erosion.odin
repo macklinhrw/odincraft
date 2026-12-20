@@ -897,10 +897,23 @@ route_impl :: proc(g: ^Grid, trace: f32, do_erode: bool, dt: f32) #no_bounds_che
 						s_lo := (fc4 - lo4)/st_lo
 						s_hi := (fc4 - hi4)/st_hi
 						max_s := simd.reduce_max(simd.max(s_lo, s_hi))
-						m_lo := u32(transmute(u8)simd.extract_msbs(simd.lanes_eq(s_lo, F4(max_s))))
-						m_hi := u32(transmute(u8)simd.extract_msbs(simd.lanes_eq(s_hi, F4(max_s))))
-						eq_mask := m_lo | (m_hi << 4)
-						win_k := int(bk) if (eq_mask & (u32(1) << bk)) != 0 else int(intrinsics.count_trailing_zeros(eq_mask))
+						win_k: int
+						when ODIN_ARCH == .arm64 {
+							s_bk := simd.to_array(s_lo)[bk] if bk < 4 else simd.to_array(s_hi)[bk - 4]
+							if s_bk == max_s {
+								win_k = int(bk)
+							} else {
+								U4 :: #simd[4]u32
+								idx_lo := simd.select(simd.lanes_eq(s_lo, F4(max_s)), U4{0, 1, 2, 3}, U4(8))
+								idx_hi := simd.select(simd.lanes_eq(s_hi, F4(max_s)), U4{4, 5, 6, 7}, U4(8))
+								win_k = int(simd.reduce_min(simd.min(idx_lo, idx_hi)))
+							}
+						} else {
+							m_lo := u32(transmute(u8)simd.extract_msbs(simd.lanes_eq(s_lo, F4(max_s))))
+							m_hi := u32(transmute(u8)simd.extract_msbs(simd.lanes_eq(s_hi, F4(max_s))))
+							eq_mask := m_lo | (m_hi << 4)
+							win_k = int(bk) if (eq_mask & (u32(1) << bk)) != 0 else int(intrinsics.count_trailing_zeros(eq_mask))
+						}
 						best := i32(c + ahead[win_k])
 						if next_raw[c] != best {
 							best_len := steps_raw[c][win_k]
@@ -919,9 +932,16 @@ route_impl :: proc(g: ^Grid, trace: f32, do_erode: bool, dt: f32) #no_bounds_che
 						s_hi := (fc4 - simd.select(sea_hi, F4(0), hi4))/st_hi
 						max_s := simd.reduce_max(simd.max(s_lo, s_hi))
 						if max_s > steepest {
-							m_lo := u32(transmute(u8)simd.extract_msbs(simd.lanes_eq(s_lo, F4(max_s))))
-							m_hi := u32(transmute(u8)simd.extract_msbs(simd.lanes_eq(s_hi, F4(max_s))))
-							k := int(intrinsics.count_trailing_zeros(m_lo | (m_hi << 4)))
+							k: int
+							when ODIN_ARCH == .arm64 {
+								idx_lo := simd.select(simd.lanes_eq(s_lo, F4(max_s)), U4{0, 1, 2, 3}, U4(8))
+								idx_hi := simd.select(simd.lanes_eq(s_hi, F4(max_s)), U4{4, 5, 6, 7}, U4(8))
+								k = int(simd.reduce_min(simd.min(idx_lo, idx_hi)))
+							} else {
+								m_lo := u32(transmute(u8)simd.extract_msbs(simd.lanes_eq(s_lo, F4(max_s))))
+								m_hi := u32(transmute(u8)simd.extract_msbs(simd.lanes_eq(s_hi, F4(max_s))))
+								k = int(intrinsics.count_trailing_zeros(m_lo | (m_hi << 4)))
+							}
 							nb := c + ahead[k]
 							if !sea_raw[nb] {
 								best = i32(nb)
@@ -1006,10 +1026,23 @@ route_impl :: proc(g: ^Grid, trace: f32, do_erode: bool, dt: f32) #no_bounds_che
 						s_lo := (fc4 - lo4)/st_lo
 						s_hi := (fc4 - hi4)/st_hi
 						max_s := simd.reduce_max(simd.max(s_lo, s_hi))
-						m_lo := u32(transmute(u8)simd.extract_msbs(simd.lanes_eq(s_lo, F4(max_s))))
-						m_hi := u32(transmute(u8)simd.extract_msbs(simd.lanes_eq(s_hi, F4(max_s))))
-						eq_mask := m_lo | (m_hi << 4)
-						win_k := int(bk) if (eq_mask & (u32(1) << bk)) != 0 else int(intrinsics.count_trailing_zeros(eq_mask))
+						win_k: int
+						when ODIN_ARCH == .arm64 {
+							s_bk := simd.to_array(s_lo)[bk] if bk < 4 else simd.to_array(s_hi)[bk - 4]
+							if s_bk == max_s {
+								win_k = int(bk)
+							} else {
+								U4 :: #simd[4]u32
+								idx_lo := simd.select(simd.lanes_eq(s_lo, F4(max_s)), U4{0, 1, 2, 3}, U4(8))
+								idx_hi := simd.select(simd.lanes_eq(s_hi, F4(max_s)), U4{4, 5, 6, 7}, U4(8))
+								win_k = int(simd.reduce_min(simd.min(idx_lo, idx_hi)))
+							}
+						} else {
+							m_lo := u32(transmute(u8)simd.extract_msbs(simd.lanes_eq(s_lo, F4(max_s))))
+							m_hi := u32(transmute(u8)simd.extract_msbs(simd.lanes_eq(s_hi, F4(max_s))))
+							eq_mask := m_lo | (m_hi << 4)
+							win_k = int(bk) if (eq_mask & (u32(1) << bk)) != 0 else int(intrinsics.count_trailing_zeros(eq_mask))
+						}
 						best = i32(c + ahead[win_k])
 						best_len = steps_raw[c][win_k]
 					} else {
@@ -1023,9 +1056,16 @@ route_impl :: proc(g: ^Grid, trace: f32, do_erode: bool, dt: f32) #no_bounds_che
 						s_hi := (fc4 - simd.select(sea_hi, F4(0), hi4))/st_hi
 						max_s := simd.reduce_max(simd.max(s_lo, s_hi))
 						if max_s > steepest {
-							m_lo := u32(transmute(u8)simd.extract_msbs(simd.lanes_eq(s_lo, F4(max_s))))
-							m_hi := u32(transmute(u8)simd.extract_msbs(simd.lanes_eq(s_hi, F4(max_s))))
-							k := int(intrinsics.count_trailing_zeros(m_lo | (m_hi << 4)))
+							k: int
+							when ODIN_ARCH == .arm64 {
+								idx_lo := simd.select(simd.lanes_eq(s_lo, F4(max_s)), U4{0, 1, 2, 3}, U4(8))
+								idx_hi := simd.select(simd.lanes_eq(s_hi, F4(max_s)), U4{4, 5, 6, 7}, U4(8))
+								k = int(simd.reduce_min(simd.min(idx_lo, idx_hi)))
+							} else {
+								m_lo := u32(transmute(u8)simd.extract_msbs(simd.lanes_eq(s_lo, F4(max_s))))
+								m_hi := u32(transmute(u8)simd.extract_msbs(simd.lanes_eq(s_hi, F4(max_s))))
+								k = int(intrinsics.count_trailing_zeros(m_lo | (m_hi << 4)))
+							}
 							nb := c + ahead[k]
 							if sea_raw[nb] {
 								best = -1
@@ -1086,7 +1126,8 @@ route_impl :: proc(g: ^Grid, trace: f32, do_erode: bool, dt: f32) #no_bounds_che
 	g.groups_ready = false
 	d2 := g.d*g.d
 	sinks_rock := rocks.sinks
-	if !alone && olen >= 6144 && (helping.cores == 0 || sync.atomic_load(&helping.active_islands) < helping.cores) {
+	hcores := sync.atomic_load_explicit(&helping.cores, .Relaxed)
+	if !alone && olen >= 6144 && (hcores == 0 || sync.atomic_load(&helping.active_islands) < hcores) {
 		// Partition land cells into ERODE_GROUPS disjoint drainage basins ONCE using g.seen (already
 		// hot in L2 from route_steep) and previous step's mouth drainage areas (still in g.area!)
 		// for near-perfect load balancing across cores. Then initialize + accumulate area (and
@@ -1484,7 +1525,8 @@ erode_slice :: proc(g: ^Grid, cells: []i32, dt: f32) #no_bounds_check {
 ERODE_GROUPS :: 16
 erode :: proc(g: ^Grid, dt: f32) #no_bounds_check {
 	m := len(g.order)
-	if alone || m < 6144 || (helping.cores > 0 && sync.atomic_load(&helping.active_islands) >= helping.cores) {
+	hcores := sync.atomic_load_explicit(&helping.cores, .Relaxed)
+	if alone || m < 6144 || (hcores > 0 && sync.atomic_load(&helping.active_islands) >= hcores) {
 		erode_slice(g, g.order[:], dt)
 		return
 	}
@@ -2043,7 +2085,7 @@ coast :: proc(g: ^Grid, dt: f32) #no_bounds_check {
 		}
 	}
 	w := Wear{g, dt, wy0, fast_shore}
-	if wcnt > 0 do shared(wcnt, wcnt if n <= 160 else max(wcnt/8, 16), &w, proc(w: ^Wear, lo, hi: int) {
+	if wcnt > 0 do shared(wcnt, wcnt if n <= 160 else max(wcnt/16, 16), &w, proc(w: ^Wear, lo, hi: int) {
 		g, n, dt, fs := w.g, w.g.n, w.dt, w.fast_shore
 		sea := raw_data(g.sea)
 		z := raw_data(g.z)
