@@ -150,7 +150,7 @@ Frame :: struct {
 	view_proj: matrix[4, 4]f32,
 	shadow_vp: [4]matrix[4, 4]f32,
 	cascade_r, sun, cam, target, cam_r, cam_u, cam_f, screen, cloud, weather, focus, cut, mark, mark_size: [4]f32,
-	sunlight, skylight, bounce: [4]f32,
+	sunlight, skylight, bounce, outcrop: [4]f32,
 	}
 
 	// Mirrors `ShadowU` in shaders.metal.
@@ -737,6 +737,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	f.cascade_r = CASCADE_RADIUS
 	f.sun = {sun.x, sun.y, sun.z, v.seconds}
 	f.cam = {f32(math.mod(v.eye.x, 65536)), f32(v.eye.y), f32(math.mod(v.eye.z, 65536)), SEA_SURFACE}
+	f.outcrop = {f32(v.eye.x), f32(v.eye.z), f32(Mat.Mudstone), f32(Mat.Marble_Scree)}
 	f.cam_r = {right.x*tan_x, right.y*tan_x, right.z*tan_x, 0}
 	f.cam_u = {up.x*tan_y, up.y*tan_y, up.z*tan_y, 0}
 	f.cam_f = {fwd.x, fwd.y, fwd.z, 0}

@@ -284,6 +284,39 @@ continent_macro_hash :: proc() -> u64 {
 }
 
 @(test)
+ice_leaves_a_graded_floor_and_steepens_the_walls :: proc(t: ^testing.T) {
+	reach := Ice_Reach{{{0, 0}, 810, 1, 350}, {{0, 500}, 790, 1, 350}}
+	// A lateral fracture can move the wall without moving the channel.
+	testing.expect_value(t, ice_section(reach, {0, 250}, 80, 2000), f32(800))
+	testing.expect_value(t, ice_section(reach, {0, 250}, -80, 2000), f32(800))
+	testing.expect_value(t, ice_section(reach, {0, 250}, 0, 710), f32(710))
+	testing.expect_value(t, ice_section(reach, {ICE_RADIUS, 250}, 0, 5000), f32(5000))
+	foot := ice_section(reach, {300, 250}, 0, 2000)
+	mid := ice_section(reach, {500, 250}, 0, 2000)
+	high := ice_section(reach, {700, 250}, 0, 2000)
+	testing.expect(t, foot < 810 && mid > foot + 80 && high - mid > 2*(mid - foot))
+	testing.expect(t, ice_section(reach, {500, 250}, 60, 2000) < mid)
+	reach.a.strength, reach.b.strength = 0, 0
+	testing.expect_value(t, ice_section(reach, {0, 250}, 0, 2000), f32(2000))
+}
+
+@(test)
+major_joints_cross_slate_and_fade_with_distance :: proc(t: ^testing.T) {
+	deepest := f32(0)
+	for i in 0..<128 {
+		d := [2]f32{0.6, 0.8}
+		x := f64(i)
+		slate := joint_depth(x, 170, 1, d, MATERIALS[.Slate].crack)
+		granite := joint_depth(x, 170, 1, d, MATERIALS[.Granite].crack)
+		testing.expect(t, granite >= slate && granite <= 8)
+		testing.expect_value(t, joint_depth(x, 170, 1, -d, MATERIALS[.Slate].crack), slate)
+		testing.expect_value(t, joint_depth(x, 170, 8, d, MATERIALS[.Granite].crack), f32(0))
+		deepest = max(deepest, slate)
+	}
+	testing.expect(t, deepest > 1)
+}
+
+@(test)
 continent_macro_is_deterministic :: proc(t: ^testing.T) {
 	context.allocator = runtime.heap_allocator()
 	ensure_world_ready()
@@ -323,6 +356,15 @@ continent_macro_is_deterministic :: proc(t: ^testing.T) {
 		if p.reach == s.reach && (p.b != s.a || p.yb != s.ya) do gaps += 1
 	}
 	testing.expect(t, len(far_rivers.segs) > 0)
+	testing.expect(t, len(far_rivers.ice) > 0)
+	for s, i in far_rivers.ice {
+		// Even a dry trough must be found on both sides of a bucket boundary.
+		for p in ([2][2]f32{s.a.p, s.b.p}) {
+			found := false
+			for j in reaches_at(&far_rivers.troughs, p) do if j == i32(i) do found = true
+			testing.expect(t, found)
+		}
+	}
 	testing.expect_value(t, uphill, 0)
 	testing.expect_value(t, gaps, 0)
 }

@@ -52,3 +52,37 @@ Use the standard build with `--seed=7 --near=0 --fly --size=1440x810 --shot=out/
 The Linux offscreen build on the RTX 3090 passed all 28 tests. At the four-tile cluster the 4 m and 8 m ground samples differed by at most 25.3 m. There were no additional hollows deeper than 2 m along the shared edges. The island hashes stayed the same.
 
 The three standard routes missed the 12.5 ms frame-interval goal. Across two runs the medians stayed at 8.33–8.34 ms. The worst frames were 99–195 ms over the forest, 25–84 ms through cloud and 73–85 ms from above. The previous build also missed the target on every route. A single timing comparison cannot establish how much of the variation came from this change.
+
+## Glacial valleys and rock faces
+
+The next pass starts from `be20a41`. In the northern sample the old ice survey already showed strong scour, but the detailed ground gave the small stream a V-shaped channel. The [Yosemite geology exhibits](https://www.nps.gov/yose/learn/nature/geology-exhibits.htm) describe sediment filling the valley floor and fractures guiding the shape of the walls. The [National Park Service account of hanging valleys](https://home.nps.gov/articles/ushapedvalleysfjordshangingvalleys.htm) explains why smaller tributaries can meet the side of a deeper trunk well above its floor.
+
+The detailed ground now follows the surveyed drainage, rounding bends toward the larger upstream arm. Scour and contributing area govern how much rock can be removed. A gently inclined floor meets a steeper apron and a curved wall. A deeper trunk can truncate a side spur. Two scales of fractures vary the wall position. On the blocks, major joints follow the regional strike and cross the beds. The slate on the west wall splits at 0.3 m intervals, so it can have large clefts even where its individual slabs are too small to draw. The surface shading follows the exposed stone and scree. This is a terrain model based on earlier scour. It does not evolve ice thickness or transport glacial sediment in play.
+
+### Cross sections
+
+The [survey](../../../tools/README.md#alpine-terrain-at-64-m) measures the width between the walls at five heights above each section's own bed. Each entry is a median in metres across 21 sections, except for two missing crossings at 800 m in Yosemite. These are dimensions of the selected stretches. The game valley is smaller. All widths come from the 64 m terrain and are rounded outward to the next pair of interpolated samples.
+
+| Valley | +15 m | +50 m | +150 m | +400 m | +800 m |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Northern valley before this pass | 208 | 336 | 576 | 1,072 | 2,112 |
+| Northern valley after this pass | 752 | 896 | 1,104 | 1,376 | 2,176 |
+| Yosemite | 1,136 | 1,424 | 1,664 | 2,352 | 3,696 |
+
+The ratio of median widths at 50 m and 800 m rose from 16% to 41%. In Yosemite it is 39%. The game still has a steeper middle wall. The wider floor had little effect on the upper divide. Across the northern window the crest count went from 13.1 to 12.9 per 100 km, the median drop from 231 to 234 m and the area in hollows deeper than 20 m stayed at 0.17%.
+
+For the same light and lens, repeat the valley, river and riverbank cameras above. To see the outcrop up close use `--above=153077,24,-712856 --look=353,6 --hour=8.4 --weather=0.01`. Look across at the upper wall with `--pos=153744,895,-712805 --look=334,16 --hour=7.85 --weather=0.02`.
+
+For the view compared with the [Tunnel View photograph](https://www.nps.gov/places/000/tunnel-view.htm), use `--pos=153655,839,-711788 --look=12,5 --hour=7.56 --weather=0.42,3480`. The game camera looks up its own valley. Its side gullies look more regular than those in the reference.
+
+### Regressions checked
+
+An early cut gave a gently flowing mapped river a second low path. The southern four-tile test lost its crossing. Tapering the ice cut on these reaches with the existing floodplain-to-gorge transition restored the 12.6 m³/s crossing. The two sides differed by 0.010 m in stage. The 95th percentile soil-depth difference fell from 0.655 to 0.081 m. All 30 tests passed, including the unchanged island hashes and terrain overlap limits. The starting island and 512 m continent maps matched the previous build byte for byte.
+
+On Linux offscreen Vulkan with the RTX 3090, all three standard routes had 8.33 ms median frame intervals. The worst frames were 95.85 ms over the forest, 37.06 ms through cloud and 61.48 ms with the cut from above. All three still exceeded the 12.5 ms goal. These routes test the starting region. They do not measure a flight through the new valley.
+
+A separate flight over 1.2 km of the northern valley gave an 8.33 ms median on both builds. The 99th percentile changed from 33.11 to 17.73 ms and the worst frame from 66.69 to 26.60 ms. The new build still had 46 of 913 measured frames over 12.5 ms. The visible face and creature counts differed between builds, so this one run per build cannot isolate the cost of the terrain changes.
+
+```sh
+build/odincraft --fly --size=1440x810 --near=0 --pos=153480,1610,-711930 --look=11,-8 --hour=7.95 --weather=0.06 --speed=120 --bench=10
+```

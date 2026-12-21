@@ -53,6 +53,12 @@ Far_Rivers :: struct {
 	mu:        sync.Mutex,
 	ready_tag: u64,
 	segs:      [dynamic]Far_River_Seg,
+	ice:       [dynamic]Ice_Reach,
+	troughs:   Reach_Index,
+	rivers:    Reach_Index,
+}
+
+Reach_Index :: struct {
 	head:      []i32,   // CSR offsets per 2,048 m bucket
 	count:     []i32,   // CSR counts per 2,048 m bucket
 	items:     []i32,   // segment indices
@@ -83,10 +89,6 @@ far_rivers_init :: proc() {
 
 	fr := &far_rivers
 	clear(&fr.segs)
-	delete(fr.head)
-	delete(fr.count)
-	delete(fr.items)
-	fr.head, fr.count, fr.items = nil, nil, nil
 
 	w := &continent_world
 	n := w.n
@@ -276,22 +278,83 @@ far_rivers_init :: proc() {
 		}
 	}
 
+	index_reaches(&fr.rivers, fr.segs[:])
+	index_ice(fr, w)
+	sync.atomic_store_explicit(&far_rivers.ready_tag, tag, .Release)
+}
+
+// The old ice followed the same drainage as today's streams. Include
+// dry reaches. The main arm rounds each bend, the smaller arms end on
+// its centreline. Strength and half-width meet at the same point too.
+Ice_Node :: struct {
+	p: [2]f32,
+	bed, strength, width: f32,
+}
+Ice_Reach :: struct { a, b: Ice_Node }
+ICE_RADIUS :: 1360
+
+index_ice :: proc(fr: ^Far_Rivers, w: ^Continent_World) {
+	clear(&fr.ice)
+	up := make([]i32, w.n*w.n)
+	defer delete(up)
+	for &u in up do u = -1
+	for r, c in w.next {
+		if r < 0 || w.area[c] < 1.5 do continue
+		if up[r] < 0 || w.area[c] > w.area[up[r]] do up[r] = i32(c)
+	}
+	point :: proc(w: ^Continent_World, c: int) -> [2]f32 {
+		return ([2]f32{f32(c%w.n), f32(c/w.n)} + 0.5)*w.cell - f32(CONTINENT_SIDE/2)
+	}
+	node :: proc(w: ^Continent_World, up: []i32, c: int) -> Ice_Node {
+		p := point(w, c)
+		if u, d := up[c], w.next[c]; u >= 0 && d >= 0 {
+			p = 0.5*p + 0.25*(point(w, int(u)) + point(w, int(d)))
+		}
+		ice := smoothstep(0.20, 0.86, w.glacial[c])*smoothstep(4, 32, w.area[c])*smoothstep(12, 140, w.fill[c])
+		// A mapped, nearly level river has already built a floodplain.
+		// A second grade through it gives the flow a competing channel.
+		if d := w.next[c]; d >= 0 && w.flow[c] >= FAR_RIVER_MIN_FLOW {
+			run := max(linalg.length(point(w, int(d)) - point(w, c)), 1)
+			ice *= river_gorge((w.fill[c] - w.fill[d])/run)
+		}
+		width := 55 + 265*ice + 110*smoothstep(20, 110, w.area[c])
+		return {p, w.fill[c], ice, width}
+	}
+	for r, c in w.next {
+		if r < 0 || w.area[c] <= 4 || max(w.glacial[c], w.glacial[r]) <= 0.20 do continue
+		a, b := node(w, up, c), node(w, up, int(r))
+		if max(a.strength, b.strength) > 0 do append(&fr.ice, Ice_Reach{a, b})
+	}
+	index_reaches(&fr.troughs, fr.ice[:])
+}
+
+index_reaches :: proc(fr: ^Reach_Index, segments: []$T) {
+	delete(fr.head)
+	delete(fr.count)
+	delete(fr.items)
+	half_side := f32(CONTINENT_SIDE/2)
 	// Build compact CSR 512x512 spatial index over all segments (padded for terraced valley walls & deltas).
 	B := FAR_RIVER_N*FAR_RIVER_N
 	fr.head = make([]i32, B)
 	fr.count = make([]i32, B)
 	bstep := f32(CONTINENT_SIDE)/f32(FAR_RIVER_N)
 
-	seg_bounds :: #force_inline proc(s: Far_River_Seg, half_side, bstep: f32) -> (x0, y0, x1, y1: int) {
-		pad := max(s.ha, s.hb)*5.5 + 380.0
-		x0 = clamp(int(math.floor((min(s.a.x, s.b.x) - pad + half_side)/bstep)), 0, FAR_RIVER_N - 1)
-		x1 = clamp(int(math.floor((max(s.a.x, s.b.x) + pad + half_side)/bstep)), 0, FAR_RIVER_N - 1)
-		y0 = clamp(int(math.floor((min(s.a.y, s.b.y) - pad + half_side)/bstep)), 0, FAR_RIVER_N - 1)
-		y1 = clamp(int(math.floor((max(s.a.y, s.b.y) + pad + half_side)/bstep)), 0, FAR_RIVER_N - 1)
+	seg_bounds :: #force_inline proc(s: $S, half_side, bstep: f32) -> (x0, y0, x1, y1: int) {
+		a, b: [2]f32
+		pad: f32
+		when S == Far_River_Seg {
+			a, b, pad = s.a, s.b, max(s.ha, s.hb)*5.5 + 380
+		} else {
+			a, b, pad = s.a.p, s.b.p, ICE_RADIUS
+		}
+		x0 = clamp(int(math.floor((min(a.x, b.x) - pad + half_side)/bstep)), 0, FAR_RIVER_N - 1)
+		x1 = clamp(int(math.floor((max(a.x, b.x) + pad + half_side)/bstep)), 0, FAR_RIVER_N - 1)
+		y0 = clamp(int(math.floor((min(a.y, b.y) - pad + half_side)/bstep)), 0, FAR_RIVER_N - 1)
+		y1 = clamp(int(math.floor((max(a.y, b.y) + pad + half_side)/bstep)), 0, FAR_RIVER_N - 1)
 		return
 	}
 
-	for s in fr.segs {
+	for s in segments {
 		x0, y0, x1, y1 := seg_bounds(s, half_side, bstep)
 		for by in y0..=y1 do for bx in x0..=x1 {
 			fr.count[by*FAR_RIVER_N + bx] += 1
@@ -304,7 +367,7 @@ far_rivers_init :: proc() {
 		fr.count[b] = 0
 	}
 	fr.items = make([]i32, int(running))
-	for s, si in fr.segs {
+	for s, si in segments {
 		x0, y0, x1, y1 := seg_bounds(s, half_side, bstep)
 		for by in y0..=y1 do for bx in x0..=x1 {
 			b := by*FAR_RIVER_N + bx
@@ -312,8 +375,15 @@ far_rivers_init :: proc() {
 			fr.count[b] += 1
 		}
 	}
+}
 
-	sync.atomic_store_explicit(&far_rivers.ready_tag, tag, .Release)
+// The published index is immutable. Both queries take metres from
+// the survey origin and use the same bucket edges as index_reaches.
+reaches_at :: #force_inline proc(idx: ^Reach_Index, p: [2]f32) -> []i32 {
+	b := (p + f32(CONTINENT_SIDE/2))/f32(CONTINENT_SIDE/FAR_RIVER_N)
+	if min(b.x, b.y) < 0 || max(b.x, b.y) >= FAR_RIVER_N || len(idx.count) == 0 do return nil
+	i := int(b.y)*FAR_RIVER_N + int(b.x)
+	return idx.items[idx.head[i]:][:idx.count[i]]
 }
 
 // Query the nearest smoothed continental river segment to known-world km (e, s).
@@ -321,24 +391,11 @@ far_rivers_init :: proc() {
 // discharge (m³/s), local channel grade, direction toward the bank, and found.
 // Empty buckets return immediately.
 river_near_km :: proc(e, s: f32) -> (dist_m, half_m, river_y, depth_m, flow_m3s, grade: f32, bank: [2]f32, found: bool) {
-	if sync.atomic_load_explicit(&far_rivers.ready_tag, .Acquire) != far_rivers_tag() do far_rivers_init()
-	fr := &far_rivers
-	if len(fr.count) == 0 do return
-	px, pz := e*1000.0, s*1000.0
-	half_side := f32(CONTINENT_SIDE/2.0)
-	bstep := f32(CONTINENT_SIDE)/f32(FAR_RIVER_N)
-	bx := int(math.floor((px + half_side)/bstep))
-	by := int(math.floor((pz + half_side)/bstep))
-	if bx < 0 || by < 0 || bx >= FAR_RIVER_N || by >= FAR_RIVER_N do return
-	b := by*FAR_RIVER_N + bx
-	cnt := fr.count[b]
-	if cnt == 0 do return
-
+	far_rivers_init()
+	p := [2]f32{e*1000, s*1000}
 	best_d2 := f32(1e18)
-	start := fr.head[b]
-	p := [2]f32{px, pz}
-	#no_bounds_check for k in 0..<cnt {
-		seg := fr.segs[fr.items[start + k]]
+	for j in reaches_at(&far_rivers.rivers, p) {
+		seg := far_rivers.segs[j]
 		ab := seg.b - seg.a
 		len2 := linalg.dot(ab, ab)
 		t := clamp(linalg.dot(p - seg.a, ab)/len2, 0, 1) if len2 > 1e-3 else f32(0)
@@ -578,8 +635,18 @@ continental_relief :: proc(wx, wz, cell: f64, h, slope, sed: f32, prov: Province
 		gully := strike_field(wx, wz, fall, 245, world_seed + 6130)
 		depth := min(82*grade, 64)*high*plain_keep*band(350, cell)
 		relief += depth*(1.6*min(abs(gully), 0.94) - 0.65)
+		// The steeper ribs above the ice line retain their smaller
+		// channels where the fine relief of a plain would die out.
+		if w := band(106, cell)*smoothstep(0.34, 0.86, grade)*exposure; w > 0 {
+			rill := strike_field(wx, wz, fall, 76, world_seed + 6620)
+			alpine += w*(depth*(min(abs(gully), 1) - 0.47) + 29*(min(abs(rill), 1) - 0.41))
+		}
 	}
 	return alpine + relief*(1 - 0.76*exposure)
+}
+
+river_gorge :: #force_inline proc(grade: f32) -> f32 {
+	return smoothstep(0.005, 0.025, grade)
 }
 
 // Compute incised terraced river valley profile parameters for a river reach.
@@ -588,7 +655,7 @@ continental_relief :: proc(wx, wz, cell: f64, h, slope, sed: f32, prov: Province
 @(private="file")
 river_valley_profile :: #force_inline proc(rhalf, rgrade: f32, cell: f64) -> (eff_half, terrace_outer, valley_outer: f32) {
 	eff_half = max(rhalf + min(f32(cell), 64)*0.71, f32(cell)*0.38)
-	gorge := smoothstep(0.005, 0.025, rgrade)
+	gorge := river_gorge(rgrade)
 	terrace_mult := math.lerp(f32(2.35), f32(1.30), gorge)
 	terrace_pad := math.lerp(f32(55.0), f32(20.0), gorge)
 	terrace_outer = eff_half*terrace_mult + max(terrace_pad, f32(cell)*0.65)
@@ -649,7 +716,7 @@ far_ground :: proc(wx, wz, cell: f64) -> f32 {
 			gradient, _ := continental_flank(at)
 			exposure := alpine_exposure(at, h)
 			h += continental_relief(wx, wz, cell, h, sl, sed, prov, st, gradient, exposure)*riv_damp
-			h = tributary_floor(at, h)
+			h = valley_section(at, h, cell)
 		}
 		if near_riv && rdist < valley_outer {
 			h = river_valley_carve(h, rdist, eff_half, terrace_outer, valley_outer, ry, rdepth)
@@ -831,7 +898,9 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 		fr_z1 := continental_relief(wx, wz + dstep, cell, h, s.slope, s.sediment, prov, st, gradient, exposure)*damp
 		gx += (fr_x1 - fr_x0)/f32(2*dstep)
 		gz += (fr_z1 - fr_z0)/f32(2*dstep)
-		h = tributary_floor(at, h + fr_c)
+		face := [2]f32{gx, gz}
+		h = valley_section(at, h + fr_c, cell, &face)
+		gx, gz = face.x, face.y
 		curv_micro := clamp((0.25*(fr_x0 + fr_x1 + fr_z0 + fr_z1) - fr_c)/max(f32(dstep)*0.22, 6.0), -1, 1)
 		curv = clamp(curv_macro + 0.72*curv_micro, -1, 1)
 	}

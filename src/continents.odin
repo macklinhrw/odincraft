@@ -429,6 +429,73 @@ tributary_floor :: proc(at: [2]f32, height: f32) -> f32 {
 	return floor
 }
 
+// A resistant spur and its fractures vary the plan of a wall. The
+// two sets of steep joints cut into the same spur at different angles.
+// Coordinates are metres from the survey origin, shared across tiles.
+wall_retreat :: proc(p: [2]f32, cell: f64) -> f32 {
+	q := [2]f64{f64(p.x), f64(p.y)}
+	spur := alpine_wave(q/1740, world_seed + 6601)
+	u := [2]f64{0.92*q.x + 0.39*q.y, 0.92*q.y - 0.39*q.x}
+	joint := abs(alpine_wave(u/[2]f64{960, 475}, world_seed + 6602))
+	cut := 208*spur + 83*band(275, cell)*(0.38 - joint)
+	if w := band(104, cell); w > 0 {
+		rift := abs(alpine_wave(q/[2]f64{218, 306}, world_seed + 6603))
+		cut += 32*w*(max(1 - 2.3*rift, 0) - 0.35)
+	}
+	return cut
+}
+
+// A gently inclined sediment floor, a skirt of fallen rock and a
+// parabolic wall. Close the ends faster than the sides so a lower
+// downstream sample cannot leave a step across the valley.
+ice_section :: proc(s: Ice_Reach, p: [2]f32, retreat, height: f32) -> f32 {
+	d := s.b.p - s.a.p
+	a := p - s.a.p
+	len2 := max(linalg.dot(d, d), 1)
+	u := linalg.dot(a, d)/len2
+	t := clamp(u, 0, 1)
+	dist := linalg.length(a - t*d)
+	if dist >= ICE_RADIUS do return height
+	ice := math.lerp(s.a.strength, s.b.strength, t)
+	bed := math.lerp(s.a.bed, s.b.bed, t)
+	width := math.lerp(s.a.width, s.b.width, t)
+	rise := max(dist - max(width + ice*retreat, 0.40*width), 0)
+	end := u - t
+	wall := bed + 0.022*dist + rise*(0.32 + rise/350) + end*end*len2/425
+	weight := smoothstep(0, 0.65, ice)*smoothstep(ICE_RADIUS, 1100, dist)
+	return math.lerp(height, min(wall, height), weight)
+}
+
+valley_section :: proc(at: [2]f32, height: f32, cell: f64, slope: ^[2]f32 = nil) -> f32 {
+	floor := tributary_floor(at, height)
+	far_rivers_init()
+	fr := &far_rivers
+	p := at*1000
+	candidates := reaches_at(&fr.troughs, p)
+	if len(candidates) == 0 do return floor
+	retreat := wall_retreat(p, cell)
+	best := i32(-1)
+	for j in candidates {
+		if cut := ice_section(fr.ice[j], p, retreat, height); cut < floor {
+			best, floor = j, cut
+		}
+	}
+	// Read the actual face, including its fractures, for outcrops,
+	// tree cover and snow retention on the distant columns.
+	if slope != nil && best >= 0 {
+		step := f32(clamp(cell, 8, 64))
+		for axis in 0..<2 {
+			v: [2]f32
+			v[axis] = step
+			dh := slope^[axis]*step
+			lo := ice_section(fr.ice[best], p - v, wall_retreat(p - v, cell), height - dh)
+			hi := ice_section(fr.ice[best], p + v, wall_retreat(p + v, cell), height + dh)
+			slope^[axis] = (hi - lo)/(2*step)
+		}
+	}
+	return floor
+}
+
 // Cubic interpolation can bridge a diagonal channel with a saddle. Start
 // each resolution with one continuous valley floor, common to both tiles.
 // The local river pass cuts its own narrower wet channel below this bank.
@@ -450,7 +517,7 @@ tile_valley_floors :: proc(g: ^Grid) -> []Valley_Floor {
 			mh, _, area, sed := tile_macro_smooth(wx, wz)
 			weight := max(smoothstep(4, 28, area), 0.75*smoothstep(10, 28, sed))
 			at := known_point(wx, wz)
-			cut := tributary_floor(at, mh)
+			cut := valley_section(at, mh, f64(g.d))
 			if cut < mh {
 				mh = cut
 				weight = 1

@@ -22,6 +22,7 @@ struct Frame {
     float4 mark;        // xyz: the low corner of the marked box of blocks, from the eye; w: 1 when there is one
     float4 mark_size;   // xyz: its size in blocks
     float4 sunlight, skylight, bounce;   // daylight_colours, render.odin
+    float4 outcrop;   // xy: unwrapped eye x and z, zw: first solid rock and last scree
 };
 
 struct Draw { float4 origin; };   // xyz: chunk origin, w: cell size in metres
@@ -450,17 +451,33 @@ fragment float4 fs_terrain(TerrainV in [[stage_in]], constant Frame &f [[buffer(
     albedo *= mix(float3(1.0), macro_tint, 0.55 * macro_w * non_snow);
     float slope_mask = face == 2u ? 1.0 : smoothstep(2.0, 16.0, in.cell);
     float steep_crev = smoothstep(0.06, 0.38, saturate(1.0 - in.soft.y)) * slope_mask * non_snow;
-    // A distant cliff spans many beds. Reduce the contrast between
-    // adjacent ledges as they become too thin to resolve individually.
-    float bare = 1.0 - smoothstep(0.005, 0.035, albedo.g - max(albedo.r, albedo.b));
-    float beds = smoothstep(100.0, 790.0, dist) * bare * non_snow
-               * smoothstep(0.10, 0.36, length(in.soft.xz));
-    float3 dust = mix(float3(0.082, 0.089, 0.105), float3(0.195, 0.166, 0.126), macro_v);
-    // Change with height too, so a whole cliff does not share one stain.
-    float seams = vnoise((mp + float2(0.32, -0.21) * world.y) / 87.0);
-    dust *= 0.66 + 0.43 * seams + 0.25 * patches;
+    // The stone is visible up close. Farther away read the weathered
+    // surface across several beds. Upright dark joints meet the washes
+    // crossing the face. Use the same point on both sides of a step.
     albedo = mix(albedo, float3(lum) * 0.84, 0.22 * steep_crev);
-    albedo = mix(albedo, dust, 0.92 * beds);
+    if (mat >= uint(f.outcrop.z) && mat <= uint(f.outcrop.w)) {
+        float wall = smoothstep(0.14, 0.68, length(in.soft.xz));
+        float wash = smoothstep(24.0, 405.0, dist) * wall;
+        float2 p = in.rel.xz + f.outcrop.xy;
+        float2 u = float2(0.92 * p.x + 0.39 * p.y, 0.92 * p.y - 0.39 * p.x);
+        float via_x = smoothstep(0.16, 0.86, abs(in.soft.z));
+        float2 grain = p + float2(0.073, -0.037) * world.y;
+        float stone = vnoise((u + float2(0.085, -0.032) * world.y) / float2(228.0, 132.0));
+        float seam = vnoise((u + float2(-0.35, 0.46) * world.y) / 61.0);
+        float2 streaks = grain + 9.0 * seam;
+        float split = mix(vnoise(float2(streaks.y / 29.0, world.y / 210.0)),
+                          vnoise(float2(streaks.x / 29.0, world.y / 210.0)), via_x);
+        float detail = 1.0 - smoothstep(6.0, 25.0, in.cell);
+        float streak = vnoise((grain + float2(0.05, 0.18) * world.y) / float2(11.0, 16.0));
+        float crack = 1.0 - smoothstep(0.16, 0.45, 0.76 * split + 0.24 * streak);
+        float stain = smoothstep(0.19, 0.71, 0.55 * stone + 0.30 * split + 0.15 * seam);
+        float3 dust = mix(float3(0.052, 0.062, 0.080), float3(0.194, 0.170, 0.148), stain);
+        dust *= 0.65 + 0.43 * seam + 0.24 * patches;
+        float weather = 1.0 + detail * (0.36 * (streak - 0.5) - crack * (0.28 + 0.24 * seam));
+        dust *= weather;
+        albedo *= mix(1.0, weather * (0.65 + 0.63 * stain), wall * smoothstep(4.0, 35.0, dist));
+        albedo = mix(albedo, dust, 0.92 * wash);
+    }
     float aspect_strength = smoothstep(0.04, 0.30, length(in.soft.xz)) * slope_mask * non_snow;
     float3 aspect_tint = mix(float3(0.94, 0.99, 1.05), float3(1.06, 1.01, 0.93), saturate(in.soft.z * 0.5 + 0.5));
     albedo *= mix(float3(1.0), aspect_tint, 0.65 * aspect_strength);

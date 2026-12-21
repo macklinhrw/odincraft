@@ -95,6 +95,37 @@ def relief(h):
     return Image.fromarray(rgb.astype("uint8"))
 
 
+def valley_widths(h, name):
+    """First crossing of each contour on either side of the local bed."""
+    # Move the line 120 m between sections. For the game, cross the
+    # north-south trunk at z = -712500. In Yosemite cross the Merced
+    # approximately north-south, 9 degrees west of the southward axis.
+    along = np.arange(-1200, 1201, 120)[:, None]
+    across = np.arange(-2880, 2881, 16)[None, :]
+    if name == "north":
+        x, z = np.broadcast_arrays(across, along - 712500 - GAME[name][1])
+    elif name == "yosemite":
+        angle = np.deg2rad(99)
+        x, z = np.broadcast_arrays(along + across * np.cos(angle), across * np.sin(angle))
+    else:
+        raise ValueError(name)
+    sections = map_coordinates(h, (N - 1) / 2 + np.array([z, x]) / CELL, order=1)
+    for offset, line in zip(along[:, 0], sections):
+        # A tributary beyond the nearest divide may be lower.
+        bed = np.argmin(np.where(abs(across[0]) <= 560, line, np.inf))
+        row = {"window": name, "offset_m": offset}
+        for rise in (15, 50, 150, 400, 800):
+            width = 0
+            for side in (line[bed::-1], line[bed:]):
+                hits = np.flatnonzero(side > line[bed] + rise)
+                if not len(hits):
+                    width = np.nan
+                    break
+                width += 16 * hits[0]
+            row[f"width_at_{rise}m"] = width
+        yield row
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -104,7 +135,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     args.cache.mkdir(parents=True, exist_ok=True)
     lib = load_or_build_libgeom(str(args.cache))
-    rows = []
+    rows, widths = [], []
     for name, (a, b) in {**EARTH, **GAME}.items():
         if name in EARTH:
             h = earth_grid(args.cache, a, b)
@@ -115,6 +146,12 @@ def main():
             h = np.fromfile(path, dtype="f").reshape(N, N)
         relief(h).save(args.output / (name + ".png"))
         rows.append({"window": name, **measure(h, lib)})
+        if name in ("yosemite", "north"):
+            widths.extend(valley_widths(h, name))
+    with (args.output / "valleys.csv").open("w", newline="") as out:
+        writer = csv.DictWriter(out, fieldnames=widths[0])
+        writer.writeheader()
+        writer.writerows(widths)
     with (args.output / "metrics.csv").open("w", newline="") as out:
         writer = csv.DictWriter(out, fieldnames=rows[0])
         writer.writeheader()

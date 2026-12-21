@@ -6,6 +6,14 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
+**2026-12-20, glacial troughs and rock faces** (engineering choices for visual review)
+
+- Use the survey's accumulated ice scour and the area draining through a valley to set the width of its floor. Ice can have crossed a pass even where today's stream is too small to draw from the air. Follow the surveyed drainage through the detailed terrain, leave the river stage and lake levels in place and reserve the narrow V profile for streams where little ice passed.
+- Round the path of the ice through each junction using the larger upstream catchment. Index the paths with the river survey so a dry glacial trough can exist without creating any new water. Vary the wall position in world space, from broad rock spurs down to joint clefts, so each side of the valley can weather independently. Keep a shallow apron where the steep face meets the sediment.
+- Cut steep, exposed mainland rock along two families of joints. Read the strike and the spacing of cracks in the actual rock at walking scale. A joint may cross thinly split slate as well as granite. Reserve the metre-wide prisms for beds whose own splits are at least a metre apart. Weather the exposed stone and scree in the distance with upright stains and smaller seams, tied to world coordinates. Keep its material in the volume and preserve the colour of snow and vegetation.
+- Let the existing river profile keep its low-gradient floodplain. Taper the ice cut there using the same grades that distinguish a floodplain from a gorge. Otherwise a second low route can compete with the mapped river at a tile boundary.
+- Measure the floor and shoulders on repeated transverse sections of the same valley. Compare the shape with the measured Yosemite floor, allowing for different catchments. Repeat the camera above the river as well as the one looking into the valley from the south.
+
 **2026-12-20, mountain and valley review** (engineering choices for visual review)
 
 - Use the same ground resolution for the photographs' regions and the playable world's mountain windows. Export the 64 m mainland columns over 32.768 km at a chosen point, before rounding or adding vegetation. Compare those windows in fixed lighting and repeat a fixed set of flight cameras. Record the locations so a change cannot quietly replace a disappointing view with a better one.

@@ -455,6 +455,17 @@ shaped :: proc(x, z, cell: f64, back: f32 = 0) -> (l: Ledge, steep: f32, under: 
 	return
 }
 
+// Major joints run through several beds. Between them the face
+// still breaks into individual blocks at each bed's own spacing.
+// Project onto fixed axes so changes of strike never spin the world.
+joint_depth :: proc(x, z, cell: f64, strike: [2]f32, gap: f32) -> f32 {
+	open := band(14, cell)
+	if open <= 0 || gap <= 0 do return 0
+	a := abs(strike_field(x, z, strike, 24, world_seed + 6610))
+	b := abs(strike_field(x, z, {-strike.y, strike.x}, 15, world_seed + 6614))
+	return open*min(5 + gap, 8)*max(smoothstep(0.34, 0.06, a), 0.70*smoothstep(0.25, 0.03, b))
+}
+
 // The ground at a point as seen at a cell size.
 ground :: proc(x, z, cell: f64) -> (g: Ground) {
 	l, steep, under := shaped(x, z, cell)
@@ -468,15 +479,25 @@ ground :: proc(x, z, cell: f64) -> (g: Ground) {
 	beds, _, bed_idx := rock_stack_for(under)
 	n := int(bed_idx[stack_index(l.h - 0.5, under)]) if l.h - 0.5 >= under.roof else -1
 	kind := beds[n].kind if (n >= 0 && n < len(beds)) else under.body
-	if gap := MATERIALS[kind].crack; near > 0 && l.lift == 0 && gap >= 1 {
+	gap := MATERIALS[kind].crack
+	back := f32(0)
+	if near > 0 && l.lift == 0 && gap >= 1 {
 		if bare := near*smoothstep(1, 1.5, steep*l.rise/rocks.law[kind].limit); bare > 0 {
 			strike := rock_strike(x, z)
 			u, v := (hx*strike.x + hz*strike.y)/f64(gap), (hz*strike.x - hx*strike.y)/f64(2.5*gap)
 			across := i32(math.floor(v + f64(hash01(i32(n), 1, hs + 401))))
 			along := i32(math.floor(u + f64(hash01(across, i32(n), hs + 402))))
-			l, _, _ = shaped(x, z, cell, 2*bare*(hash01(along, across, hs + 403 + u32(n)) - 0.5))
+			back = 2*bare*(hash01(along, across, hs + 403 + u32(n)) - 0.5)
 		}
 	}
+	if region.on_continent && steep > 0.62 && l.h > 5 && gap > 0 {
+		dir := rock_strike(x, z)
+		depth := joint_depth(hx, hz, cell, {f32(dir.x), f32(dir.y)}, gap)
+		// Measure retreat horizontally, then read the beds and their
+		// scree again. Limit vertical relief on near-vertical faces.
+		back += min(depth, 16/steep)*smoothstep(0.62, 1.35, steep)*smoothstep(5, 24, l.h)
+	}
+	if back != 0 do l, _, _ = shaped(x, z, cell, back)
 	if l.lift > 0 do g.cover, g.fallen = MATERIALS[l.face].loose, l.lift
 	// Small rises and hollows the simulation is too coarse to hold: more on slopes, none at
 	// the shore, and none on a ledged face or loose rock, whose shapes have their own causes.
