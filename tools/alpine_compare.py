@@ -110,6 +110,9 @@ def valley_widths(h, name):
     else:
         raise ValueError(name)
     sections = map_coordinates(h, (N - 1) / 2 + np.array([z, x]) / CELL, order=1)
+    # The last band checks whether a gentler shoulder merely moves the
+    # steepest part of a wall uphill. Some valleys end below that contour.
+    rises = (15, 50, 150, 400, 800, 1200)
     for offset, line in zip(along[:, 0], sections):
         # A tributary beyond the nearest divide may be lower.
         bed = np.argmin(np.where(abs(across[0]) <= 560, line, np.inf))
@@ -119,7 +122,7 @@ def valley_widths(h, name):
         # each bank. Adding the widths would hide one very steep wall.
         banks = ("west_or_north", "east_or_south")
         reaches = {}
-        for rise in (15, 50, 150, 400, 800):
+        for rise in rises:
             width = 0
             for bank, side in zip(banks, (line[bed::-1], line[bed:])):
                 level = line[bed] + rise
@@ -133,7 +136,7 @@ def valley_widths(h, name):
                 fraction = (level - side[k - 1]) / (side[k] - side[k - 1])
                 reaches[bank, rise] = 16 * (k - 1 + fraction)
             row[f"width_at_{rise}m"] = width
-        for low, high in ((50, 150), (150, 400), (400, 800)):
+        for low, high in zip(rises[1:], rises[2:]):
             for bank in banks:
                 run = reaches[bank, high] - reaches[bank, low]
                 angle = np.degrees(np.arctan2(high - low, run))

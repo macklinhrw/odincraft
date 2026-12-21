@@ -6,6 +6,13 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
+**2026-12-20, upper cliffs of the glacial valleys** (engineering choices for visual review)
+
+- Measure the two walls separately on the same 21 valley sections. Compare the 400–800 m slopes with Yosemite and check the next 400 m and the combined climb for a displaced cliff.
+- Keep the original distance the ice cut reaches. Let a fractured wall recede above a projecting lip. Position the lip by the local height over the bed and blend the wall back into the hillside by distance from the channel. Use this profile both in flight and on foot.
+- Vary the shoulder over a whole buttress. The first shoulders ran too far back and steepened the next band. Narrow cuts left pockets behind the spurs. Basing retreat on the depth removed at each point sometimes made higher ground produce a deeper recess.
+- Expose two sets of dipping ledges above the apron. Vary the spacing and depth of the slabs, bend the joints with the spurs and let them die away in intact rock. Unbroken planes looked like ruled lines across separate faces.
+
 **2026-12-20, middle slopes of the glacial valleys** (engineering choices for visual review)
 
 - A continuous grass stripe appeared where the slope became too steep for loose stone but could still hold soil. Let repeated rockfall strip soil from that band and concentrate the loose stone nearer the heads of fans.

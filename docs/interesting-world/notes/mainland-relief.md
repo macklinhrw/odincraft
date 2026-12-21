@@ -122,3 +122,40 @@ All 31 tests passed. The tile test kept its river crossing, with a 0.010 m diffe
 On Linux offscreen Vulkan on the RTX 3090, median frame intervals were 8.33 ms on all three standard routes. Worst intervals were 100.10 ms over forest, 58.45 ms through cloud and 88.54 ms over the moving cut. All three missed the 12.5 ms target.
 
 The first flight up the valley peaked at 84.60 ms. Running the old and new builds back to back on the same route gave medians of 8.33 ms, 99th percentiles of 16.10 and 17.06 ms and worst intervals of 33.50 and 40.00 ms respectively. The old build missed the target on 20 of 938 frames and the new build on 21 of 934. The different visible terrain and the variation between runs limit the comparison.
+
+## Upper cliffs
+
+The west wall in `5008062` had a long, nearly continuous steep face. In the [USGS photograph of the north face of Glacier Point](https://pubs.usgs.gov/of/1999/ofr-99-0385/fig4a.html) several sets of joints run obliquely across the cliff. The [field report](https://pubs.usgs.gov/of/1999/ofr-99-0385/) identifies a set that forms ledges. The game uses these as a reference for the shape of exposed rock. The model does not assume that the valley's slate fractures at the same angles as Yosemite granite.
+
+A resistant spur keeps its lip. Above it, the more broken the rock, the farther the face recedes toward the ridge. Two sets of inclined joints expose shorter ledges where slabs break away. At their intersections the deeper cut wins. These shelves change block heights. The finest cuts fade out by the 64 m survey scale, where the survey sees the broader shoulder.
+
+### How much of the cliff moved uphill
+
+The [survey](../../../tools/README.md#alpine-terrain-at-64-m) now also checks the next 400 m up. Each entry is a median angle from horizontal, pooling the two walls of 21 sections. The first three rows use 42 measurements per valley except for 40 above 400 m in Yosemite. The 1,200 m contour was present on 39 game walls and only three Yosemite walls. The higher bands are useful for comparing builds. There are too few Yosemite crossings to set a reference angle there.
+
+| Height above the bed | Before | Revised | Yosemite |
+| --- | ---: | ---: | ---: |
+| 50–150 m | 34.0° | 34.0° | 37.4° |
+| 150–400 m | 39.7° | 42.8° | 42.1° |
+| 400–800 m | 46.8° | 42.7° | 36.5° |
+| 800–1,200 m | 44.8° | 50.8° | — |
+| 400–1,200 m together | 40.8° | 38.7° | — |
+
+For the combined climb, add the two horizontal runs on each wall before computing the angle. The west wall changed most. Its combined median fell from 57.7° to 54.4°. The east stayed at 32.6°. The revised terrain still has a steeper band higher up. A wider trial brought the 400–800 m band closer to Yosemite at 37.8° but pushed the band above it to 59.1°. The final cut keeps the original reach of the ice and the same 880 m median valley width at 50 m above the bed.
+
+The highest points of all four survey windows stayed the same. The area in hollows over 20 m deep went from 0.171% to 0.172% in the northern sample and from 0.266% to 0.268% in the southern sample. It stayed at 0.126% in the west and 0.439% in the starting valley.
+
+### Cameras on the west face
+
+Seed 7 on Linux. Both positions are fixed in space.
+
+```sh
+build/odincraft --fly --near=0 --size=1440x810 --pos=153744,895,-712805 --look=334,16 --hour=7.85 --weather=0.02 --shot=out/west-wall.png
+build/odincraft --fly --near=0 --size=1440x810 --pos=152710,1435,-712918 --look=343,7 --hour=8.1 --weather=0.12,3070 --shot=out/upper-falls.png
+```
+
+### Checks after the upper cliffs changed
+
+All 32 tests passed, including the new checks on the lip, shoulder and ledges. The starting island and 512 m continent maps matched `5008062` byte for byte, and the four 64 m survey windows each reproduced on a second run. The extended survey reproduced all earlier columns on the old grids and handled a synthetic section where only one wall reached 1,200 m.
+
+The same 1.2 km flight as above on Linux offscreen Vulkan on the RTX 3090 gave an 8.33 ms median on both builds. The 99th percentile was 25.00 ms before and 16.67 ms after. The revised build still exceeded 12.5 ms on 21 of 937 measured frames, with a worst interval of 41.67 ms. One run per build cannot establish a performance gain.

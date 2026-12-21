@@ -339,6 +339,43 @@ talus_below_glacial_walls :: proc(t: ^testing.T) {
 }
 
 @(test)
+upper_cliff_retreat_and_shelves :: proc(t: ^testing.T) {
+	reach := Ice_Reach{{{0, 0}, 810, 1, 350}, {{0, 500}, 790, 1, 350}}
+	spur := Valley_Wall{apron = 190}
+	worn := Valley_Wall{apron = 190, weathered = 1}
+	// The graded floor and the foot of the wall agree. The lip of
+	// broken rock projects over a steeper slope, then recedes above.
+	for x in ([4]f32{0, 350, 465, 540}) {
+		testing.expect_value(t, ice_section(reach, {x, 250}, worn, 2900), ice_section(reach, {x, 250}, spur, 2900))
+	}
+	lip := ice_section(reach, {750, 250}, worn, 2900)
+	rim := ice_section(reach, {1120, 250}, worn, 2900)
+	testing.expect(t, lip > ice_section(reach, {750, 250}, spur, 2900))
+	testing.expect(t, rim < ice_section(reach, {1120, 250}, spur, 2900))
+	testing.expect(t, rim > lip && rim - lip < 350)
+	// The shoulder cannot create a hollow behind an uncut divide.
+	testing.expect_value(t, ice_section(reach, {1120, 250}, worn, 1100), f32(1100))
+	testing.expect_value(t, ice_section(reach, {ICE_RADIUS, 250}, worn, 5100), f32(5100))
+
+	fine := worn
+	fine.slabs = 1
+	deepest := f32(0)
+	for x in 600..<1200 {
+		p := [2]f32{f32(x), 250}
+		cut := ice_section(reach, p, worn, 2900) - ice_section(reach, p, fine, 2900)
+		testing.expect(t, cut >= 0 && cut < 56)
+		deepest = max(deepest, cut)
+	}
+	testing.expect(t, deepest > 4)
+	// A shelf dies out at either edge, including at negative coordinates.
+	for i in -5..=5 {
+		h := f32(i)*210
+		testing.expect_value(t, joint_shelf(h, 210, 6680), f32(0))
+		testing.expect_value(t, joint_shelf(h - 0.01, 210, 6680), f32(0))
+	}
+}
+
+@(test)
 major_joints_cross_slate_and_fade_with_distance :: proc(t: ^testing.T) {
 	deepest := f32(0)
 	for i in 0..<128 {

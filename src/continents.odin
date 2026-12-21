@@ -432,6 +432,8 @@ tributary_floor :: proc(at: [2]f32, height: f32) -> f32 {
 Valley_Wall :: struct {
 	retreat, apron: f32, // horizontal metres
 	gully: f32, // metres cut below the adjacent face
+	weathered: f32, // susceptibility to rockfall, 0 on intact buttresses
+	slabs: f32, // strength of the finer joints at this cell size
 }
 
 // A resistant spur and its fractures vary the plan of a wall. The
@@ -467,7 +469,23 @@ valley_wall :: proc(p: [2]f32, cell: f64) -> Valley_Wall {
 			gully *= smoothstep(0.07, 0.44, grade)
 		}
 	}
-	return {cut, 35 + 370*broken, gully}
+	// The largest joints can run through a whole buttress. The
+	// shorter ones interrupt individual shelves along the face.
+	rib := abs(alpine_wave(u/[2]f64{2550, 1280}, world_seed + 6605))
+	worn := smoothstep(0.74, 0.18, rib + 0.21*joint - 0.14*weathering)
+	slabs := band(116, cell)*smoothstep(0.97, 0.35, joint)
+	return {cut, 35 + 370*broken, gully, worn, slabs}
+}
+
+// When a slab breaks away the joint beneath it is exposed as a
+// sloping shelf. Vary the spacing and depth from one slab to the next.
+joint_shelf :: proc(h, spacing: f32, seed: u32) -> f32 {
+	bed := i32(math.floor(h/spacing))
+	r := hash(bed, 0, seed)
+	start := f32(r & 255)/255*0.32
+	thick := 0.09 + 0.20*f32((r >> 8) & 255)/255
+	up := h/spacing - f32(bed) - start
+	return spacing*clamp(up, 0, thick)*smoothstep(0.65, thick, up)
 }
 
 // A gently inclined sediment floor, a skirt of fallen rock and a
@@ -494,9 +512,26 @@ ice_section :: proc(s: Ice_Reach, p: [2]f32, rock: Valley_Wall, height: f32, tal
 	// the parabola run to the rim leaves a second, steeper cliff.
 	bend := min(face, 195 - 0.34*rock.apron)
 	FLOOR_GRADE :: 0.022
-	wall := bed + FLOOR_GRADE*dist + (REPOSE - FLOOR_GRADE)*rise + bend*(2*face - bend)/410 + end*end*len2/425
+	wall := bed + FLOOR_GRADE*dist + (REPOSE - FLOOR_GRADE)*rise + bend*(2*face - bend)/410
+	wall += end*end*len2/425
 	wall -= ice*rock.gully*smoothstep(75, 320, rise)
-	weight := smoothstep(0, 0.65, ice)*smoothstep(ICE_RADIUS, 1060, dist)
+	// Leave the lip of the cliff standing, then let fractured rock
+	// break back above it. Measure from the bed on the slope as it
+	// meets the hillside. Keep the original footprint of the ice.
+	side := smoothstep(ICE_RADIUS, 1060, dist)
+	weight := smoothstep(0, 0.65, ice)*side
+	relief := math.lerp(height, wall, side) - bed
+	lip := 505 - 175*rock.weathered
+	shoulder := smoothstep(lip, lip + 910, relief)
+	wall += ice*rock.weathered*(56*smoothstep(225, lip, relief) - 422*shoulder)
+	// Two dipping sets cross the wall. A broken slab can expose
+	// either plane. At the intersection only the deeper cut remains.
+	if rock.slabs > 0 && relief > 265 {
+		fresh := smoothstep(265, 455, relief)
+		block := joint_shelf(wall + 0.32*p.x - 0.21*p.y + 0.22*rock.retreat, 210, world_seed + 6680)
+		cross := joint_shelf(wall - 0.22*p.x - 0.41*p.y - 0.12*rock.retreat, 128, world_seed + 6681)
+		wall -= rock.slabs*fresh*max(0.90*block, 0.80*cross)
+	}
 	if talus != nil {
 		// Fans spread below the chutes and thin out towards the floor.
 		toe := rise/max(ice*rock.apron, 1)
