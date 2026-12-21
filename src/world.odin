@@ -74,7 +74,7 @@ Shadow_Dirty_Box :: struct {
 	mask_only:  bool,  // true when only child_mask changed (ignored by cascade where level == min_level)
 }
 
-Job :: struct { key: Key, edits: []Edit, urgent: bool, flood: f32 }
+Job :: struct { key: Key, edits: []Edit, urgent: bool, flood: f32, swash: bool }
 
 Built_Water :: struct {
 	floor, hold:      [CHUNK*CHUNK]f32,
@@ -99,6 +99,11 @@ Built :: struct {
 	q_caps:             []f32,         // level 0 only: unit discharge caps from river_steady_velocity
 	extra_spans:        []Extra_Span,  // level 0 only: pre-scanned subterranean spans for roofed/cave/bridge chunks
 	has_spans:          bool,
+	pre_static:         ^Water_Static_Tile, // level 0 only: pre-built off-thread for O(1) water_load
+	pre_dyn:            ^Water_Dyn_Tile,    // level 0 only: pre-built off-thread if has_wet
+	pre_gpu:            ^Water_Gpu_Scratch, // level 0 only: pre-packed SIMD GPU tile off-thread
+	pre_has_wet:        bool,
+	pre_calm:           bool,
 }
 
 World :: struct {
@@ -131,17 +136,22 @@ World :: struct {
 	wake:    sync.Cond,
 	pending: [dynamic]Job,
 	done:    [dynamic]Built,
-	focus:   [LEVELS][2]i32,
-	active:  int,                     // jobs being built right now
-	quit:    bool,
+	focus:        [LEVELS][2]i32,
+	active:       int,                     // jobs being built right now
+	idle_workers: int,                     // workers currently sleeping on w.wake
+	quit:         bool,
 	threads: [dynamic]^thread.Thread,
 }
 
 world_init :: proc(w: ^World) {
 	w.volume_hi = min(i32)
-	// Leave the efficiency cores and the frame thread alone.
-	for _ in 0..<max(2, os.get_processor_core_count()*5/8) {
-		append(&w.threads, thread.create_and_start_with_poly_data(w, worker))
+	// Keep chunk streaming at low priority and leave headroom for the frame and water threads
+	// so background chunk building never preempts frame submission on 4-8 core CPUs.
+	cores := max(os.get_processor_core_count(), 2)
+	n_water := clamp((cores + 1)/3, 1, 4)
+	n_workers := max(2, min(cores - 1 - n_water, cores*5/8))
+	for _ in 0..<n_workers {
+		append(&w.threads, thread.create_and_start_with_poly_data(w, worker, priority = .Low))
 	}
 }
 
@@ -156,12 +166,17 @@ world_destroy :: proc(w: ^World) {
 // ---- building, on worker threads ----------------------------------------------------------
 
 worker :: proc(w: ^World) {
+	thread_set_background(10)
 	bind(home)   // so a chunk at the open sea has an island to ask, which answers nothing there
 	cols := new(Columns)
 	defer free(cols)
 	for {
 		sync.lock(&w.mutex)
-		for len(w.pending) == 0 && !w.quit do sync.cond_wait(&w.wake, &w.mutex)
+		for len(w.pending) == 0 && !w.quit {
+			w.idle_workers += 1
+			sync.cond_wait(&w.wake, &w.mutex)
+			w.idle_workers -= 1
+		}
 		if w.quit {
 			sync.unlock(&w.mutex)
 			return
@@ -248,6 +263,9 @@ build :: proc(job: Job, c: ^Columns) -> (b: Built) {
 		}
 		b.extra_spans = spans[:]
 		b.has_spans = true
+		// Pre-build Water_Static_Tile, Water_Dyn_Tile & SIMD GPU tile off-thread so frame-thread
+		// water_load is an O(1) pointer attach with zero 1024-cell loops or spring scans.
+		water_build_chunk_tiles(&b, has_island, job.flood, job.swash)
 		b.plant_y_lo = max(i32)
 		for pq in plants do b.plant_y_lo = min(b.plant_y_lo, b.y_base + i32(pq.y))
 	} else {
@@ -427,7 +445,7 @@ world_enqueue_initial :: proc(w: ^World, cam: [3]f64) {
 				c.child_mask = 1 if l == 0 else 0xF
 				if l == 0 do c.island = island_at(f64(key.x*CHUNK + CHUNK/2), f64(key.z*CHUNK + CHUNK/2))
 				w.chunks[key] = c
-				append(&new_jobs, Job{key = key, flood = w.flood, edits = edits_near(w, key)})
+				append(&new_jobs, Job{key = key, flood = w.flood, swash = w.water.coastal_swash_enabled, edits = edits_near(w, key)})
 			}
 		}
 	}
@@ -543,7 +561,7 @@ world_update :: proc(w: ^World, g: ^Gpu, cam: [3]f64) {
 						c.child_mask = mask
 					}
 					w.chunks[key] = c
-					append(&new_jobs, Job{key = key, flood = w.flood, edits = edits_near(w, key)})
+					append(&new_jobs, Job{key = key, flood = w.flood, swash = w.water.coastal_swash_enabled, edits = edits_near(w, key)})
 				}
 			}
 		}
@@ -559,8 +577,10 @@ world_update :: proc(w: ^World, g: ^Gpu, cam: [3]f64) {
 			}
 			append(&w.pending, ..new_jobs[:])
 			pending_sort(w)
+			wake_n := min(len(new_jobs), w.idle_workers)
 			sync.unlock(&w.mutex)
-			sync.cond_broadcast(&w.wake)
+			if wake_n == 1 do sync.cond_signal(&w.wake)
+			else if wake_n > 1 do sync.cond_broadcast(&w.wake)
 		} else {
 			// Roll back chunks we couldn't enqueue yet; they will be picked up next frame.
 			for job in new_jobs {
@@ -580,7 +600,7 @@ world_update :: proc(w: ^World, g: ^Gpu, cam: [3]f64) {
 		if c != nil {
 			if !sync.try_lock(&w.mutex) do continue
 			c.building, c.dirty = true, false
-			append(&w.pending, Job{key = c.key, flood = w.flood, edits = edits_near(w, c.key), urgent = true})
+			append(&w.pending, Job{key = c.key, flood = w.flood, swash = w.water.coastal_swash_enabled, edits = edits_near(w, c.key), urgent = true})
 			sync.unlock(&w.mutex)
 			sync.cond_signal(&w.wake)
 		}
@@ -640,6 +660,9 @@ world_update :: proc(w: ^World, g: ^Gpu, cam: [3]f64) {
 			delete(b.quads)
 		}
 		if c == nil {   // left the ring while it was being built
+			if b.pre_static != nil do free(b.pre_static)
+			if b.pre_dyn != nil do free(b.pre_dyn)
+			if b.pre_gpu != nil do free(b.pre_gpu)
 			delete(b.blocks)
 			delete(b.under)
 			delete(b.plants)

@@ -541,7 +541,7 @@ def test_f_existing_shaders_metal_regression():
         assert res[name][2]["bindings"]["cmap"] == (2, slot)
     assert res["vs_pool"][2]["bindings"] == {
         "water_floor": (0, 0), "water_dyn": (0, 1), "water_flags": (0, 2),
-        "fft_disp": (0, 3), "lifted": (0, 4), "f": (1, 0), "d": (1, 1),
+        "fft_disp": (0, 3), "lifted": (0, 4), "pool_draws": (0, 5), "f": (1, 0), "d": (1, 1),
     }
     assert res["vs_mist"][2]["bindings"] == {"particles": (0, 0), "f": (1, 0), "d": (1, 1)}
     assert "centroid out vec4 out_rel_ao" in res["vs_terrain"][1]
@@ -561,8 +561,8 @@ def test_f_existing_shaders_metal_regression():
         "fft_disp": (2, 6), "fft_grad": (2, 7), "ripple_cur": (2, 8), "secondary": (2, 9), "cmap": (2, 10),
     }
     assert res["fs_present"][2]["bindings"] == {"f": (3, 0), "scene": (2, 0)}
-    assert res["cs_fft_horiz"][2]["local_size"] == (256, 1, 1)
-    assert res["cs_fft_vert"][2]["local_size"] == (256, 1, 1)
+    assert res["cs_fft_horiz"][2]["local_size"] == (64, 1, 1)
+    assert res["cs_fft_vert"][2]["local_size"] == (64, 1, 1)
     assert res["cs_ripple_step"][2]["bindings"] == {
         "ripple_prev": (0, 0), "water_floor": (0, 1), "water_dyn": (0, 2), "water_flags": (0, 3),
         "impulses": (0, 4), "ripple_out": (1, 0), "u": (2, 0),

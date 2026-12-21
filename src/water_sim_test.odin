@@ -631,8 +631,8 @@ water_stage2_exports_swash_floating_and_clocks :: proc(t: ^testing.T) {
 	testing.expect(t, f32(subs[0].sub_depth[water_local(25, 25)]) > 1.5)
 
 	// Verify packed off-thread step sheets & 3-segment parabolic drop ribbons + subterranean quads
-	sheets, _ := water_packed_sheets(&wt)
-	sub_quads, _ := water_packed_sub_quads(&wt)
+	sheets, _, _ := water_packed_sheets(&wt)
+	sub_quads, _, _ := water_packed_sub_quads(&wt)
 	testing.expect(t, len(sheets) > 0)
 	testing.expect(t, len(sub_quads) > 0)
 	saw_parabolic := false

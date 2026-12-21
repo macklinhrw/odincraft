@@ -34,7 +34,10 @@ Formed :: struct {
 	survey:     Survey,
 	seconds:    f64,    // how long it took to form
 	ready:      bool,   // formed: set once, by the thread that formed it, and read atomically (is_formed)
-	water_map:  []u16,   // packed by the background former before publishing ready, freed once staged
+	water_map:   []u16,         // packed by the background former before publishing ready, freed once staged
+	ribbon_data: [][2][4]f32,   // packed by the background former before publishing ready, freed once staged
+	max_lifted:  f32,           // max(land.lifted), computed by former
+	has_max_lifted: bool,
 	// Put on the GPU by the frame thread once formed (islands_upload, render.odin).
 	ribbon:                    ^sdl.GPUBuffer,   // its rivers' water surface
 	falls:                     ^sdl.GPUBuffer,   // waterfall sheets and foam, relative to the island
@@ -119,23 +122,24 @@ height_in_world :: proc(x, z, cell: f64) -> f32 {
 }
 
 // Islands waiting to be formed, nearest the start first, the next one to take, and whether play has begun.
-Forming :: struct { list: []int, next: int, late: bool }
+Forming :: struct { list: []int, next: int, late: bool, flood: f32 }
 
 // Form the listed islands on up to `threads` threads of a priority. Those formed beside play
 // (`late`) work alone and each say one line when done; the rest are waited for by `islands_done`,
 // which says theirs.
-islands_form :: proc(list: []int, threads: int, priority: thread.Thread_Priority, late: bool) -> (pool: []^thread.Thread) {
+islands_form :: proc(list: []int, threads: int, priority: thread.Thread_Priority, late: bool, flood := f32(0)) -> (pool: []^thread.Thread) {
 	if len(list) == 0 do return
 	q := new(Forming)
-	q.list, q.late = list, late
+	q.list, q.late, q.flood = list, late, flood
 	former :: proc(q: ^Forming) {
 		alone = q.late
+		if q.late do thread_set_background(15)
 		for {
 			i := sync.atomic_add(&q.next, 1)
 			if i >= len(q.list) do return
 			f := &formed[q.list[i]]
 			quiet = true
-			gen_init(f, pack_water = q.late)
+			gen_init(f, pack_water = q.late, flood = q.flood)
 			quiet = false
 			if q.late do island_say(f, " in the background")
 			free_all(context.temp_allocator)

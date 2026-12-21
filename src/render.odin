@@ -241,6 +241,8 @@ Cmd_Cache :: struct {
 	visible_l0:      [dynamic]^Chunk, // visible level-0 chunks, including calm sea and cut water
 	quads_drawn:     int,
 	plants_drawn:    int,
+	sea_visible:     bool,
+	far_sea_visible: bool,
 	vis_islands:     [dynamic]int,
 }
 
@@ -336,17 +338,26 @@ Gpu :: struct {
 	clear_sub_depth: []f16,            // 1024 zeros
 
 	// Tier 2 GPU compute resources (persistent ping-pong textures; NEVER cycled!).
-	fft_spec0, fft_spec1:     ^sdl.GPUTexture,
-	fft_tmp0, fft_tmp1:       ^sdl.GPUTexture,
-	fft_disp_2d, fft_grad_2d: ^sdl.GPUTexture, // D2 RGBA16F scratch storage write (Metal-safe!)
+	fft_spec0, fft_spec1:     ^sdl.GPUTexture, // 768x256 RGBA32F static H0 & wavevector/dispersion atlas
+	fft_tmp0, fft_tmp1:       ^sdl.GPUTexture, // 768x256 RGBA16F horizontal IFFT output atlas
+	fft_disp_2d, fft_grad_2d: ^sdl.GPUTexture, // 768x256 RGBA16F scratch storage write (Metal-safe!)
 	fft_disp, fft_grad:       ^sdl.GPUTexture, // D2_ARRAY (3 layers) RGBA16F sampled only
 	fft_ready:                bool,
+	fft_h0_ready:             bool,
+	fft_h0_wind:              f32,
+	fft_h0_dir:               [2]f32,
 	fft_last_t:               f32,
+	fft_last_casc:            u32,
 	ripple:                   [2]^sdl.GPUTexture, // 512^2 RG16F ping-pong
 	ripple_idx:               int,
 	ripple_origin:            [2]i32,
 	ripple_inited:            bool,
+	ripple_pde_inited:        bool,
 	ripple_active:            bool,
+	ripple_live_sec:          f32,
+	ripple_live:              bool,
+	sec_live_sec:             f32,
+	shadow_has_water_casters: [2]bool,
 	secondary:                [2]^sdl.GPUTexture, // 512^2 RGBA16F ping-pong
 	sec_idx:                  int,
 	particles:                ^sdl.GPUBuffer,     // 16K Gpu_Particle RW SSBO
@@ -369,20 +380,27 @@ Gpu :: struct {
 	shot_staging:    ^sdl.GPUTransferBuffer,
 	shot_room:       u32,
 
-	sheets_buf:      ^sdl.GPUBuffer,
-	sheets_room:     int,
-	sheets_count:    u32,
-	sheets_origin:   [2]i32,
+	sheets_buf:         ^sdl.GPUBuffer,
+	sheets_room:        int,
+	sheets_count:       u32,
+	sheets_origin:      [2]i32,
+	uploaded_sheets_ver: u64,
 
-	sub_quads_buf:    ^sdl.GPUBuffer,
-	sub_quads_room:   int,
-	sub_quads_count:  u32,
-	sub_quads_origin: [2]i32,
+	sub_quads_buf:       ^sdl.GPUBuffer,
+	sub_quads_room:      int,
+	sub_quads_count:     u32,
+	sub_quads_origin:    [2]i32,
+	uploaded_subq_ver:   u64,
+	uploaded_sub_ver:    u64,
+	uploaded_sub_cut:    f32,
+	has_any_sub_cached:  bool,
 
 	falls_live_buf:    ^sdl.GPUBuffer,
 	falls_live_room:   int,
 	falls_live_count:  u32,
 	falls_live_island: ^Formed,
+	pool_draws_buf:    ^sdl.GPUBuffer,
+	pool_draws_room:   int,
 
 	terrain, terrain_nocut:   ^sdl.GPUGraphicsPipeline,
 	leaf_pre, leaf_pre_nocut: ^sdl.GPUGraphicsPipeline,
@@ -499,6 +517,20 @@ gpu_flush_standalone :: proc(g: ^Gpu) {
 	_ = sdl.SubmitGPUCommandBuffer(cmd)
 }
 
+// Precomputed material LUTs for cap_build_chunk (1-byte lookup instead of TRAITS + GRAIN lookups).
+cap_lut_inited: bool
+cap_grain_lut:  [Mat]Mat
+cap_is_leaf:    [Mat]bool
+
+cap_init_luts :: proc() {
+	if cap_lut_inited do return
+	for m in Mat {
+		cap_grain_lut[m] = GRAIN[m][0] if GRAIN[m] != {} else m
+		cap_is_leaf[m] = is(m, LEAVES)
+	}
+	cap_lut_inited = true
+}
+
 // Build the 2D greedy-merged cut-cap mesh for a single visible level-0 chunk at (level, bare).
 // Reuses c.cap_quads capacity and cached c.island to avoid per-level heap/lookup churn.
 cap_build_chunk :: proc(c: ^Chunk, level: i32, bare: bool) #no_bounds_check {
@@ -506,8 +538,11 @@ cap_build_chunk :: proc(c: ^Chunk, level: i32, bare: bool) #no_bounds_check {
 	c.cap_level, c.cap_bare, c.cap_built = level, bare, c.cap_ver
 	ly := level - 1 - c.y_base   // the layer under the level
 	if ly >= c.h do return       // the level passes over everything here
+	if !cap_lut_inited do cap_init_luts()
 	mats: [CHUNK*CHUNK]Mat = ---
 	row_mask: [CHUNK]u32
+	any_solid := false
+	all_full := true
 	if ly < 0 {
 		isl := c.island
 		if isl == nil || !is_formed(isl) {
@@ -522,58 +557,104 @@ cap_build_chunk :: proc(c: ^Chunk, level: i32, bare: bool) #no_bounds_check {
 		has_over := ly + 1 >= 0 && ly + 1 < c.h
 		fy := f32(level - 1) + 0.5
 		if !has_over && ly + 1 < 0 {
-			// Pure bedrock slice strictly below the block volume: over is guaranteed Stone,
-			// and rock is never Air, Leaves, or bark grain.
+			// Pure bedrock slice strictly below the block volume: hoist stack table and skip
+			// aureole/crush lookups on the 99% normal-rock fast path; emit 1 quad when uniform!
 			under := raw_data(c.under)
+			table0 := raw_data(rocks.table[0][:])
+			cover_at := rocks.cover_at
+			first_m := Mat.Air
+			uniform := true
 			for z in 0..<i32(CHUNK) {
 				row_k := int(z + 1)*P + 1
 				row_m := int(z)*CHUNK
 				for x in 0..<i32(CHUNK) {
-					mats[row_m + int(x)] = block_rock(fy, under[row_k + int(x)], 0)
+					u := under[row_k + int(x)]
+					m: Mat
+					if fy >= u.roof + AUREOLE && !u.crush {
+						pos := (fy - u.base - STACK_LO) if fy < u.cover else ((fy - u.cover) + cover_at)
+						idx := int(pos)
+						if idx < 0 do idx = 0
+						else if idx >= STACK_LEN do idx = STACK_LEN - 1
+						m = table0[idx]
+					} else {
+						m = block_rock(fy, u, 0)
+					}
+					mats[row_m + int(x)] = m
+					if z == 0 && x == 0 do first_m = m
+					else if m != first_m do uniform = false
 				}
 				row_mask[z] = 0xFFFF_FFFF
 			}
+			if uniform {
+				q := quad(0, level - c.y_base, 0, CHUNK, CHUNK, 2, first_m, OPEN, {})
+				q.info |= CAP
+				append(&c.cap_quads, q)
+				return
+			}
+			any_solid = true
 		} else {
-			layer1 := c.blocks[int(ly + 1)*P*P:] if has_over else nil
+			layer1 := raw_data(c.blocks[int(ly + 1)*P*P:]) if has_over else nil
 			for z in 0..<i32(CHUNK) {
 				row_k := int(z + 1)*P + 1
 				row_m := int(z)*CHUNK
 				mask := u32(0)
 				for x in 0..<i32(CHUNK) {
 					k := row_k + int(x)
-					m := under_rock(c, k, level - 1, false)
 					over := layer1[k] if has_over else (Mat.Air if ly + 1 >= c.h else Mat.Stone)
-					if m == .Air || over == .Air || (is(over, LEAVES) && !is(m, LEAVES)) || (bare && is(m, LEAVES)) {
+					if over == .Air || cap_is_leaf[over] {
+						mats[row_m + int(x)] = .Air
+						continue
+					}
+					m := under_rock(c, k, level - 1, false)
+					if m == .Air || (bare && cap_is_leaf[m]) {
 						mats[row_m + int(x)] = .Air
 					} else {
-						if GRAIN[m] != {} do m = GRAIN[m][0]
-						mats[row_m + int(x)] = m
+						mats[row_m + int(x)] = cap_grain_lut[m]
 						mask |= u32(1) << uint(x)
 					}
 				}
 				row_mask[z] = mask
+				if mask != 0 do any_solid = true
+				if mask != 0xFFFF_FFFF do all_full = false
 			}
 		}
 	} else {
-		layer0 := c.blocks[int(ly)*P*P:]
+		layer0 := raw_data(c.blocks[int(ly)*P*P:])
 		has_over := ly + 1 < c.h
-		layer1 := c.blocks[int(ly + 1)*P*P:] if has_over else nil
+		if !has_over do return
+		layer1 := raw_data(c.blocks[int(ly + 1)*P*P:])
 		for z in 0..<i32(CHUNK) {
 			row_k := int(z + 1)*P + 1
 			row_m := int(z)*CHUNK
 			mask := u32(0)
 			for x in 0..<i32(CHUNK) {
-				m := layer0[row_k + int(x)]
-				over := layer1[row_k + int(x)] if has_over else Mat.Air
-				if m == .Air || over == .Air || (is(over, LEAVES) && !is(m, LEAVES)) || (bare && is(m, LEAVES)) {
-					mats[row_m + int(x)] = .Air
-				} else {
-					if GRAIN[m] != {} do m = GRAIN[m][0]
-					mats[row_m + int(x)] = m
-					mask |= u32(1) << uint(x)
-				}
+				k := row_k + int(x)
+				m := layer0[k]
+				if m == .Air do continue
+				over := layer1[k]
+				if over == .Air do continue
+				m_leaf := cap_is_leaf[m]
+				if (cap_is_leaf[over] && !m_leaf) || (bare && m_leaf) do continue
+				mats[row_m + int(x)] = cap_grain_lut[m]
+				mask |= u32(1) << uint(x)
 			}
 			row_mask[z] = mask
+			if mask != 0 do any_solid = true
+			if mask != 0xFFFF_FFFF do all_full = false
+		}
+	}
+	if !any_solid do return
+	if all_full {
+		first_m := mats[0]
+		uniform := true
+		for k in 1..<CHUNK*CHUNK {
+			if mats[k] != first_m { uniform = false; break }
+		}
+		if uniform {
+			q := quad(0, level - c.y_base, 0, CHUNK, CHUNK, 2, first_m, OPEN, {})
+			q.info |= CAP
+			append(&c.cap_quads, q)
+			return
 		}
 	}
 	for z in 0..<i32(CHUNK) {
@@ -959,18 +1040,26 @@ gpu_init_water_resources :: proc(g: ^Gpu) {
 	g.clear_sub_depth = make([]f16, WATER_CELLS)
 
 	// Tier 2 compute textures & buffers (NEVER cycled!).
-	for t in ([4]^^sdl.GPUTexture{&g.fft_spec0, &g.fft_spec1, &g.fft_tmp0, &g.fft_tmp1}) {
+	// Pack all 3 ocean cascades side-by-side (768x256) so 1 horiz + 1 vert dispatch runs all 3 cascades!
+	for t in ([2]^^sdl.GPUTexture{&g.fft_spec0, &g.fft_spec1}) {
 		t^ = sdl.CreateGPUTexture(g.dev, {
 			type = .D2, format = .R32G32B32A32_FLOAT,
 			usage = {.COMPUTE_STORAGE_READ, .COMPUTE_STORAGE_WRITE},
-			width = FFT_N, height = FFT_N, layer_count_or_depth = 1, num_levels = 1,
+			width = FFT_N * 3, height = FFT_N, layer_count_or_depth = 1, num_levels = 1,
+		})
+	}
+	for t in ([2]^^sdl.GPUTexture{&g.fft_tmp0, &g.fft_tmp1}) {
+		t^ = sdl.CreateGPUTexture(g.dev, {
+			type = .D2, format = .R16G16B16A16_FLOAT,
+			usage = {.COMPUTE_STORAGE_READ, .COMPUTE_STORAGE_WRITE},
+			width = FFT_N * 3, height = FFT_N, layer_count_or_depth = 1, num_levels = 1,
 		})
 	}
 	for t in ([2]^^sdl.GPUTexture{&g.fft_disp_2d, &g.fft_grad_2d}) {
 		t^ = sdl.CreateGPUTexture(g.dev, {
 			type = .D2, format = .R16G16B16A16_FLOAT,
 			usage = {.COMPUTE_STORAGE_WRITE},
-			width = FFT_N, height = FFT_N, layer_count_or_depth = 1, num_levels = 1,
+			width = FFT_N * 3, height = FFT_N, layer_count_or_depth = 1, num_levels = 1,
 		})
 	}
 	for t in ([2]^^sdl.GPUTexture{&g.fft_disp, &g.fft_grad}) {
@@ -1004,6 +1093,11 @@ gpu_init_water_resources :: proc(g: ^Gpu) {
 	g.emitters_buf = sdl.CreateGPUBuffer(g.dev, {
 		usage = {.COMPUTE_STORAGE_READ},
 		size  = EMITTER_MAX*size_of(Gpu_Spray_Emitter),
+	})
+	g.pool_draws_room = 8192
+	g.pool_draws_buf = sdl.CreateGPUBuffer(g.dev, {
+		usage = {.GRAPHICS_STORAGE_READ},
+		size  = u32(g.pool_draws_room*size_of([4]f32)),
 	})
 
 	// Single startup copy pass: upload optical textures + zero/WALL-clear all toroidal & compute resources.
@@ -1233,7 +1327,7 @@ gpu_init :: proc(g: ^Gpu, window: ^sdl.Window) {
 	})
 	// Split water pipelines with premultiplied alpha.
 	g.pool = make_pipeline(g, &cache, {
-		vs = "vs_pool", fs = "fs_pool", vs_uniforms = 2, vs_samplers = 5, fs_uniforms = 1, fs_samplers = 11,
+		vs = "vs_pool", fs = "fs_pool", vs_uniforms = 2, vs_storage = 1, vs_samplers = 5, fs_uniforms = 1, fs_samplers = 11,
 		cull = .NONE, color = HDR_FORMAT, samples = ._4, depth = true, depth_write = true, compare = .GREATER, premul_blend = true,
 	})
 	g.river = make_pipeline(g, &cache, {
@@ -1245,7 +1339,7 @@ gpu_init :: proc(g: ^Gpu, window: ^sdl.Window) {
 		cull = .NONE, color = HDR_FORMAT, samples = ._4, depth = true, depth_write = false, compare = .GREATER, premul_blend = true,
 	})
 	g.water_cap = make_pipeline(g, &cache, {
-		vs = "vs_water_cap", fs = "fs_water_cap", vs_uniforms = 2, vs_samplers = 5, fs_uniforms = 1, fs_samplers = 2,
+		vs = "vs_water_cap", fs = "fs_water_cap", vs_uniforms = 2, vs_storage = 1, vs_samplers = 5, fs_uniforms = 1, fs_samplers = 2,
 		cull = .NONE, color = HDR_FORMAT, samples = ._4, depth = true, depth_write = false, compare = .GREATER, premul_blend = true,
 	})
 	g.falls = make_pipeline(g, &cache, {
@@ -1262,20 +1356,22 @@ gpu_init :: proc(g: ^Gpu, window: ^sdl.Window) {
 
 	// Tier 2 compute pipelines.
 	g.cs_fft_spectrum     = make_compute_pipeline(g, &cache, "cs_fft_spectrum",     0, 0, 0, 2, 0, 1, 16, 16, 1)
-	g.cs_fft_horiz        = make_compute_pipeline(g, &cache, "cs_fft_horiz",        0, 2, 0, 2, 0, 0, 256, 1, 1)
-	g.cs_fft_vert         = make_compute_pipeline(g, &cache, "cs_fft_vert",         0, 2, 0, 2, 0, 1, 256, 1, 1)
+	g.cs_fft_horiz        = make_compute_pipeline(g, &cache, "cs_fft_horiz",        0, 2, 0, 2, 0, 1, 64, 1, 1)
+	g.cs_fft_vert         = make_compute_pipeline(g, &cache, "cs_fft_vert",         0, 2, 0, 2, 0, 0, 64, 1, 1)
 	g.cs_ripple_step      = make_compute_pipeline(g, &cache, "cs_ripple_step",      4, 0, 1, 1, 0, 1, 16, 16, 1)
 	g.cs_secondary_advect = make_compute_pipeline(g, &cache, "cs_secondary_advect", 5, 0, 0, 1, 0, 1, 16, 16, 1)
 	g.cs_spray_particles  = make_compute_pipeline(g, &cache, "cs_spray_particles",  2, 0, 1, 0, 1, 1, 64, 1, 1)
 
-	upload_init(&g.uploads, g.dev, 4 << 20)
-	arena_init(&g.terrain_arena, g.dev, 98304, QUAD_PAGE, size_of(Quad))
-	arena_init(&g.plant_arena, g.dev, 1024, QUAD_PAGE, size_of(Quad))
-	g.cap_cap = 256
+	upload_init(&g.uploads, g.dev, 16 << 20)
+	ensure_staging(g, 4 << 20)
+	// Pre-size arenas so dense forest/cutaway flights never trigger mid-flight vkAllocateMemory/arena_grow stalls.
+	arena_init(&g.terrain_arena, g.dev, 196608, QUAD_PAGE, size_of(Quad))
+	arena_init(&g.plant_arena, g.dev, 8192, QUAD_PAGE, size_of(Quad))
+	g.cap_cap = 2048
 	g.cap_buf = sdl.CreateGPUBuffer(g.dev, {usage = {.VERTEX, .GRAPHICS_STORAGE_READ}, size = u32(g.cap_cap)*QUAD_PAGE*size_of(Quad)})
 	g.cap_origins = sdl.CreateGPUBuffer(g.dev, {usage = {.GRAPHICS_STORAGE_READ}, size = u32(g.cap_cap)*size_of([4]i32)})
 	g.cap_cache_lvl = min(i32)
-	g.idx_ind_cap = 8192
+	g.idx_ind_cap = 16384
 	g.idx_indirect = sdl.CreateGPUBuffer(g.dev, {usage = {.INDIRECT}, size = u32(g.idx_ind_cap*size_of(sdl.GPUIndexedIndirectDrawCommand))})
 	{
 		// Upload the static 3 MiB quad index buffer via a dedicated temporary transfer buffer so
@@ -1306,18 +1402,27 @@ islands_upload :: proc(g: ^Gpu, flood: f32) {
 	for &f, fi in formed do if f.lifted == nil && is_formed(&f) {
 		g.island_ver += 1
 		r, n := &f.rivers, u32(f.land.n)
-		ribbon := river_surface(r, flood)
-		rflow  := river_surface_flow(r, flood)
-		if len(ribbon) > 0 {
-			interleaved := make([][2][4]f32, len(ribbon), context.temp_allocator)
-			for p, i in ribbon {
-				fl := rflow[i] if i < len(rflow) else [4]f32{0, 0, 1.5, 0}
-				interleaved[i] = {p, fl}
-			}
-			bytes := u32(len(interleaved)*size_of([2][4]f32))
+		if len(f.ribbon_data) > 0 {
+			bytes := u32(len(f.ribbon_data)*size_of([2][4]f32))
 			f.ribbon = sdl.CreateGPUBuffer(g.dev, {usage = {.VERTEX}, size = bytes})
-			upload_buf(&g.uploads, f.ribbon, 0, raw_data(interleaved), bytes)
-			f.ribbon_count = u32(len(interleaved))
+			upload_buf(&g.uploads, f.ribbon, 0, raw_data(f.ribbon_data), bytes)
+			f.ribbon_count = u32(len(f.ribbon_data))
+			delete(f.ribbon_data)
+			f.ribbon_data = nil
+		} else if !f.has_max_lifted {
+			ribbon := river_surface(r, flood)
+			rflow  := river_surface_flow(r, flood)
+			if len(ribbon) > 0 {
+				interleaved := make([][2][4]f32, len(ribbon), context.temp_allocator)
+				for p, i in ribbon {
+					fl := rflow[i] if i < len(rflow) else [4]f32{0, 0, 1.5, 0}
+					interleaved[i] = {p, fl}
+				}
+				bytes := u32(len(interleaved)*size_of([2][4]f32))
+				f.ribbon = sdl.CreateGPUBuffer(g.dev, {usage = {.VERTEX}, size = bytes})
+				upload_buf(&g.uploads, f.ribbon, 0, raw_data(interleaved), bytes)
+				f.ribbon_count = u32(len(interleaved))
+			}
 		}
 		falls_src := r.falls_curved[:] if len(r.falls_curved) > 0 else r.falls[:]
 		if len(falls_src) > 0 {
@@ -1333,12 +1438,17 @@ islands_upload :: proc(g: ^Gpu, flood: f32) {
 		})
 		imap := f.water_map
 		if len(imap) == 0 do imap = water_build_island_map(&f, context.temp_allocator)
-		hi := f32(-1e9)
-		for lf in f.land.lifted do hi = max(hi, lf)
-		g.island_max_lifted[fi] = hi
+		if f.has_max_lifted {
+			g.island_max_lifted[fi] = f.max_lifted
+		} else {
+			hi := f32(-1e9)
+			for lf in f.land.lifted do hi = max(hi, lf)
+			g.island_max_lifted[fi] = hi
+		}
 		upload_tex(&g.uploads, f.lifted, n, n, raw_data(imap), u32(len(imap)*size_of(u16)))
 		delete(f.water_map)
 		f.water_map = nil
+		if g.frame > 0 do break   // upload at most one late-formed island per frame during play
 	}
 }
 
@@ -1645,24 +1755,27 @@ classify_frustum :: #force_inline proc(planes: [4][3]f32, lo, hi: [3]f32) -> u8 
 run_water_compute :: proc(
 	g: ^Gpu, cmd: ^sdl.GPUCommandBuffer, v: View,
 	phases: Water_Clock_Phases, swell_dir: [2]f32, cover: f32,
-	impulse_count: int, emitter_count: int, has_wet_in_win: bool,
+	impulse_count: int, emitter_count: int, has_wet_in_win: bool, sea_visible := true, has_noncalm_in_win := true, fft_cascades := u32(3),
 ) {
-	// 1. 3-Cascade 256x256 Horvath TMA Stockham 2D IFFT ocean (L = 250 m, 47 m, 9 m).
-	if !g.fft_ready || phases.fft_t != g.fft_last_t {
-		PATCH_L  := [3]f32{250.0, 47.0, 9.0}
-		K_MIN    := [3]f32{0.015, 0.24, 1.30}
-		K_MAX    := [3]f32{0.28,  1.45, 18.0}
-		CHOP     := [3]f32{0.95,  0.85, 0.55}
-		DEPTH_M  := [3]f32{80.0,  30.0, 12.0}
-		wind_spd := clamp(SKY.wind + cover*4.0, 4.0, 16.0)
-		for k in 0..<3 {
-			fu := Fft_U{
-				// The positive phase of the inverse transform travels against k.
-				patch_wind = {PATCH_L[k], wind_spd, -swell_dir.x, -swell_dir.y},
-				time_param = {phases.fft_t, f32(k), CHOP[k], 0.35},
-				band       = {K_MIN[k], K_MAX[k], DEPTH_M[k], f32(k + 1)*11.7},
-			}
-			// 1a. Spectrum H(k, t) -> fft_spec0, fft_spec1
+	if sea_visible do run_water_fft(g, cmd, phases, swell_dir, cover, fft_cascades)
+	run_water_ripples(g, cmd, v, phases, swell_dir, cover, impulse_count, has_wet_in_win, has_noncalm_in_win)
+	run_water_spray(g, cmd, v, phases, swell_dir, emitter_count)
+}
+
+run_water_fft :: proc(g: ^Gpu, cmd: ^sdl.GPUCommandBuffer, phases: Water_Clock_Phases, swell_dir: [2]f32, cover: f32, cascades := u32(3)) {
+	// 1. 3-Cascade 256x256 Horvath TMA Radix-4 Stockham 2D IFFT ocean (L = 250 m, 47 m, 9 m).
+	// Static H0(k) + wavevector/dispersion is precomputed ONCE per wind/swell change;
+	// per-frame evolution + horiz IFFT + vert IFFT run active cascades in 2 batched dispatches + 1 copy!
+	ncasc := clamp(cascades, u32(1), u32(3))
+	wind_spd := clamp(SKY.wind + cover*4.0, 4.0, 16.0)
+	h0_stale := !g.fft_h0_ready || abs(wind_spd - g.fft_h0_wind) > 0.01 ||
+	            abs(swell_dir.x - g.fft_h0_dir.x) > 1e-4 || abs(swell_dir.y - g.fft_h0_dir.y) > 1e-4
+	if !g.fft_ready || h0_stale || phases.fft_t != g.fft_last_t || ncasc > g.fft_last_casc {
+		fu := Fft_U{
+			patch_wind = {0, wind_spd, -swell_dir.x, -swell_dir.y},
+			time_param = {phases.fft_t, 0, 0, 0.35},
+		}
+		if h0_stale {
 			rw_spec := [2]sdl.GPUStorageTextureReadWriteBinding{
 				{texture = g.fft_spec0, cycle = false},
 				{texture = g.fft_spec1, cycle = false},
@@ -1670,85 +1783,124 @@ run_water_compute :: proc(
 			cpass := sdl.BeginGPUComputePass(cmd, &rw_spec[0], 2, nil, 0)
 			sdl.BindGPUComputePipeline(cpass, g.cs_fft_spectrum)
 			sdl.PushGPUComputeUniformData(cmd, 0, &fu, size_of(fu))
-			sdl.DispatchGPUCompute(cpass, FFT_N/16, FFT_N/16, 1)
+			sdl.DispatchGPUCompute(cpass, (FFT_N * 3)/16, FFT_N/16, 1)
 			sdl.EndGPUComputePass(cpass)
-
-			// 1b. Horizontal 256-wide Stockham 1D IFFT -> fft_tmp0, fft_tmp1
-			rw_tmp := [2]sdl.GPUStorageTextureReadWriteBinding{
-				{texture = g.fft_tmp0, cycle = false},
-				{texture = g.fft_tmp1, cycle = false},
-			}
-			ro_spec := [2]^sdl.GPUTexture{g.fft_spec0, g.fft_spec1}
-			cpass = sdl.BeginGPUComputePass(cmd, &rw_tmp[0], 2, nil, 0)
-			sdl.BindGPUComputePipeline(cpass, g.cs_fft_horiz)
-			sdl.BindGPUComputeStorageTextures(cpass, 0, &ro_spec[0], 2)
-			sdl.DispatchGPUCompute(cpass, 1, FFT_N, 1)
-			sdl.EndGPUComputePass(cpass)
-
-			// 1c. Vertical 256-wide Stockham 1D IFFT -> D2 scratch textures (Metal-safe!)
-			rw_out := [2]sdl.GPUStorageTextureReadWriteBinding{
-				{texture = g.fft_disp_2d, cycle = false},
-				{texture = g.fft_grad_2d, cycle = false},
-			}
-			ro_tmp := [2]^sdl.GPUTexture{g.fft_tmp0, g.fft_tmp1}
-			cpass = sdl.BeginGPUComputePass(cmd, &rw_out[0], 2, nil, 0)
-			sdl.BindGPUComputePipeline(cpass, g.cs_fft_vert)
-			sdl.BindGPUComputeStorageTextures(cpass, 0, &ro_tmp[0], 2)
-			sdl.PushGPUComputeUniformData(cmd, 0, &fu, size_of(fu))
-			sdl.DispatchGPUCompute(cpass, 1, FFT_N, 1)
-			sdl.EndGPUComputePass(cpass)
-
-			// Copy D2 scratch into layer k of D2_ARRAY (valid on BOTH Apple Silicon Metal & Vulkan!).
-			cp := sdl.BeginGPUCopyPass(cmd)
-			sdl.CopyGPUTextureToTexture(cp, {texture = g.fft_disp_2d}, {texture = g.fft_disp, layer = u32(k)}, FFT_N, FFT_N, 1, false)
-			sdl.CopyGPUTextureToTexture(cp, {texture = g.fft_grad_2d}, {texture = g.fft_grad, layer = u32(k)}, FFT_N, FFT_N, 1, false)
-			sdl.EndGPUCopyPass(cp)
+			g.fft_h0_ready = true
+			g.fft_h0_wind = wind_spd
+			g.fft_h0_dir = swell_dir
 		}
+
+		// 1b. Fused time-evolution + batched Radix-4 horizontal IFFT -> fft_tmp0, fft_tmp1
+		rw_tmp := [2]sdl.GPUStorageTextureReadWriteBinding{
+			{texture = g.fft_tmp0, cycle = false},
+			{texture = g.fft_tmp1, cycle = false},
+		}
+		ro_spec := [2]^sdl.GPUTexture{g.fft_spec0, g.fft_spec1}
+		cpass := sdl.BeginGPUComputePass(cmd, &rw_tmp[0], 2, nil, 0)
+		sdl.BindGPUComputePipeline(cpass, g.cs_fft_horiz)
+		sdl.BindGPUComputeStorageTextures(cpass, 0, &ro_spec[0], 2)
+		sdl.PushGPUComputeUniformData(cmd, 0, &fu, size_of(fu))
+		sdl.DispatchGPUCompute(cpass, ncasc, FFT_N, 1)
+		sdl.EndGPUComputePass(cpass)
+
+		// 1c. Batched Radix-4 vertical IFFT -> D2 768x256 scratch textures (Metal-safe!)
+		rw_out := [2]sdl.GPUStorageTextureReadWriteBinding{
+			{texture = g.fft_disp_2d, cycle = false},
+			{texture = g.fft_grad_2d, cycle = false},
+		}
+		ro_tmp := [2]^sdl.GPUTexture{g.fft_tmp0, g.fft_tmp1}
+		cpass = sdl.BeginGPUComputePass(cmd, &rw_out[0], 2, nil, 0)
+		sdl.BindGPUComputePipeline(cpass, g.cs_fft_vert)
+		sdl.BindGPUComputeStorageTextures(cpass, 0, &ro_tmp[0], 2)
+		sdl.DispatchGPUCompute(cpass, ncasc, FFT_N, 1)
+		sdl.EndGPUComputePass(cpass)
+
+		// Single CopyPass for active cascade slices into D2_ARRAY (Metal + Vulkan safe!).
+		cp := sdl.BeginGPUCopyPass(cmd)
+		for k in u32(0)..<ncasc {
+			sdl.CopyGPUTextureToTexture(cp, {texture = g.fft_disp_2d, x = k*FFT_N}, {texture = g.fft_disp, layer = k}, FFT_N, FFT_N, 1, false)
+			sdl.CopyGPUTextureToTexture(cp, {texture = g.fft_grad_2d, x = k*FFT_N}, {texture = g.fft_grad, layer = k}, FFT_N, FFT_N, 1, false)
+		}
+		sdl.EndGPUCopyPass(cp)
+
 		g.fft_ready = true
 		g.fft_last_t = phases.fft_t
+		g.fft_last_casc = ncasc
 	}
+}
 
+run_water_ripples :: proc(
+	g: ^Gpu, cmd: ^sdl.GPUCommandBuffer, v: View,
+	phases: Water_Clock_Phases, swell_dir: [2]f32, cover: f32,
+	impulse_count: int, has_wet_in_win: bool, has_noncalm_in_win := true,
+) {
 	// 2 & 3. 512x512 (0.25 m/cell) local ripple PDE + advected foam/turbidity/wetness.
-	// Skip entirely when no wet chunks lie within the 128 m ripple window (saves GPU work over dry hills!).
+	// Skip entirely when no wet chunks lie within the 128 m ripple window, skip ripple PDE
+	// whenever no impulses or rain fired within 6 s, and skip secondary advection over calm deep sea!
 	new_origin := [2]i32{
 		(i32(math.floor(v.focus.x)) - 64) & ~i32(3),
 		(i32(math.floor(v.focus.z)) - 64) & ~i32(3),
 	}
-	// The stencil stores two consecutive heights. Its time step must stay
-	// fixed even at 4x pace. Leave both textures anchored while paused.
-	if !has_wet_in_win && v.water_steps > 0 do g.ripple_inited = false
-	steps := v.water_steps if has_wet_in_win else 0
+	if !has_wet_in_win && v.water_steps > 0 {
+		g.ripple_inited = false
+		g.ripple_pde_inited = false
+		g.ripple_live_sec = 0
+		g.sec_live_sec = 0
+	}
+	rain := smoothstep(0.72, 0.96, cover)
+	if has_wet_in_win && (impulse_count > 0 || rain > 0.01) {
+		g.ripple_live_sec = 6.0
+		g.sec_live_sec = 12.0
+	}
+	if has_wet_in_win && has_noncalm_in_win {
+		g.sec_live_sec = 12.0
+	}
+	run_sec := has_wet_in_win && (has_noncalm_in_win || g.ripple_live_sec > 0 || g.sec_live_sec > 0)
+	if !run_sec && v.water_steps > 0 {
+		g.ripple_inited = false
+		g.ripple_pde_inited = false
+	}
+	steps := v.water_steps if run_sec else 0
 	for step in 0..<steps {
 		shift := [2]f32{f32(new_origin.x - g.ripple_origin.x)*4, f32(new_origin.y - g.ripple_origin.y)*4}
-		// Outside the old window the shader starts with empty history.
 		if !g.ripple_inited do shift = {RIPPLE_N, RIPPLE_N}
-		rain := smoothstep(0.72, 0.96, cover)
 		t := phases.fall_t - f32(steps - 1 - step)*f32(DT_SUB)
-		ru := Ripple_U{
+
+		run_pde := g.ripple_live_sec > 0
+		if run_pde {
+			pde_shift := shift if g.ripple_pde_inited else [2]f32{RIPPLE_N, RIPPLE_N}
+			ru_pde := Ripple_U{
+				origin_shift = {f32(new_origin.x), f32(new_origin.y), pde_shift.x, pde_shift.y},
+				params       = {DT_SUB, rain, t, f32(impulse_count) if step == 0 else 0},
+				eye_mod      = {f32(new_origin.x & 1023), f32(new_origin.y & 1023), swell_dir.x, swell_dir.y},
+			}
+			next_rip := 1 - g.ripple_idx
+			rw_rip := sdl.GPUStorageTextureReadWriteBinding{texture = g.ripple[next_rip], cycle = false}
+			rip_samplers := [4]sdl.GPUTextureSamplerBinding{
+				{g.ripple[g.ripple_idx], g.clamp_nomip},
+				{g.water_floor, g.nearest},
+				{g.water_dyn, g.nearest},
+				{g.water_flags, g.nearest},
+			}
+			cpass := sdl.BeginGPUComputePass(cmd, &rw_rip, 1, nil, 0)
+			sdl.BindGPUComputePipeline(cpass, g.cs_ripple_step)
+			sdl.BindGPUComputeSamplers(cpass, 0, &rip_samplers[0], 4)
+			sdl.BindGPUComputeStorageBuffers(cpass, 0, &g.impulses_buf, 1)
+			sdl.PushGPUComputeUniformData(cmd, 0, &ru_pde, size_of(ru_pde))
+			sdl.DispatchGPUCompute(cpass, RIPPLE_N/16, RIPPLE_N/16, 1)
+			sdl.EndGPUComputePass(cpass)
+			g.ripple_idx = next_rip
+			g.ripple_pde_inited = true
+			g.ripple_live_sec = max(g.ripple_live_sec - f32(DT_SUB), 0)
+		} else {
+			g.ripple_pde_inited = false
+		}
+
+		ru_sec := Ripple_U{
 			origin_shift = {f32(new_origin.x), f32(new_origin.y), shift.x, shift.y},
-			params       = {DT_SUB, rain, t, f32(impulse_count) if step == 0 else 0},
+			params       = {DT_SUB, rain, t, 1.0 if run_pde else -1.0},
 			eye_mod      = {f32(new_origin.x & 1023), f32(new_origin.y & 1023), swell_dir.x, swell_dir.y},
 		}
-
-		// Ripple step: read g.ripple[idx], write g.ripple[1 - idx] (cycle = false!).
-		next_rip := 1 - g.ripple_idx
-		rw_rip := sdl.GPUStorageTextureReadWriteBinding{texture = g.ripple[next_rip], cycle = false}
-		rip_samplers := [4]sdl.GPUTextureSamplerBinding{
-			{g.ripple[g.ripple_idx], g.clamp_nomip},
-			{g.water_floor, g.nearest},
-			{g.water_dyn, g.nearest},
-			{g.water_flags, g.nearest},
-		}
-		cpass := sdl.BeginGPUComputePass(cmd, &rw_rip, 1, nil, 0)
-		sdl.BindGPUComputePipeline(cpass, g.cs_ripple_step)
-		sdl.BindGPUComputeSamplers(cpass, 0, &rip_samplers[0], 4)
-		sdl.BindGPUComputeStorageBuffers(cpass, 0, &g.impulses_buf, 1)
-		sdl.PushGPUComputeUniformData(cmd, 0, &ru, size_of(ru))
-		sdl.DispatchGPUCompute(cpass, RIPPLE_N/16, RIPPLE_N/16, 1)
-		sdl.EndGPUComputePass(cpass)
-		g.ripple_idx = next_rip
-
-		// Secondary advection: read g.secondary[idx] + ripple[cur], write g.secondary[1 - idx] (cycle = false!).
 		next_sec := 1 - g.sec_idx
 		rw_sec := sdl.GPUStorageTextureReadWriteBinding{texture = g.secondary[next_sec], cycle = false}
 		sec_samplers := [5]sdl.GPUTextureSamplerBinding{
@@ -1758,20 +1910,27 @@ run_water_compute :: proc(
 			{g.water_flags, g.nearest},
 			{g.ripple[g.ripple_idx], g.clamp_nomip},
 		}
-		cpass = sdl.BeginGPUComputePass(cmd, &rw_sec, 1, nil, 0)
+		cpass := sdl.BeginGPUComputePass(cmd, &rw_sec, 1, nil, 0)
 		sdl.BindGPUComputePipeline(cpass, g.cs_secondary_advect)
 		sdl.BindGPUComputeSamplers(cpass, 0, &sec_samplers[0], 5)
-		sdl.PushGPUComputeUniformData(cmd, 0, &ru, size_of(ru))
+		sdl.PushGPUComputeUniformData(cmd, 0, &ru_sec, size_of(ru_sec))
 		sdl.DispatchGPUCompute(cpass, RIPPLE_N/16, RIPPLE_N/16, 1)
 		sdl.EndGPUComputePass(cpass)
 		g.sec_idx = next_sec
+		if !has_noncalm_in_win do g.sec_live_sec = max(g.sec_live_sec - f32(DT_SUB), 0)
 
 		g.ripple_origin = new_origin
 		g.ripple_inited = true
 	}
 
-	g.ripple_active = has_wet_in_win && g.ripple_inited
+	g.ripple_active = run_sec && g.ripple_inited
+	g.ripple_live = g.ripple_active && g.ripple_pde_inited && g.ripple_live_sec > 0
+}
 
+run_water_spray :: proc(
+	g: ^Gpu, cmd: ^sdl.GPUCommandBuffer, v: View,
+	phases: Water_Clock_Phases, swell_dir: [2]f32, emitter_count: int,
+) {
 	// 4. Age the spray on water ticks. Newly visible falls populate a range
 	// of ages in one pass, even when the camera arrives during a pause.
 	retained := g.mist_active if g.mist_inited else u32(0)
@@ -1852,72 +2011,87 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 
 	Clear_Slot :: struct { slot: int, tx, tz: u32 }
 	clear_slots := make([dynamic]Clear_Slot, 0, 16, context.temp_allocator)
-	for s in 0..<WATER_SLOTS {
-		if g.slot_loaded[s] && w.water.chunks[s] == nil {
-			tx := u32((s & (WATER_SPAN - 1)) * CHUNK)
-			tz := u32((s >> 5) * CHUNK)
-			append(&clear_slots, Clear_Slot{s, tx, tz})
-			g.slot_loaded[s] = false
+	if w.water.rt != nil && len(w.water.rt.unloaded_slots) > 0 {
+		for si in w.water.rt.unloaded_slots {
+			s := int(si)
+			if g.slot_loaded[s] && w.water.chunks[s] == nil {
+				tx := u32((s & (WATER_SPAN - 1)) * CHUNK)
+				tz := u32((s >> 5) * CHUNK)
+				append(&clear_slots, Clear_Slot{s, tx, tz})
+				g.slot_loaded[s] = false
+			}
 		}
+		clear(&w.water.rt.unloaded_slots)
 	}
 
 	for &u in tile_uploads {
 		s := int(u.slot)
 		g.slot_loaded[s] = true
 		if c := w.water.chunks[s]; c != nil {
-			// Raise calm threshold strictly to >= 5 m across every cell of the chunk.
-			calm := u.calm
-			if calm {
-				for d in u.dyn_data^ do if f32(d[0]) < 5.0 { calm = false; break }
-			}
-			c.calm = calm
+			// Worker already guarantees calm strictly requires depth >= 5.0 m across all 1024 cells!
+			c.calm = u.calm
+			w.water.wet_blocks[s] = u.wet_blocks
+			w.water.min_floor[s] = u.min_floor
+			w.water.max_top[s] = u.max_top
 			was_unbuilt := w.water.unbuilt[s]
 			if was_unbuilt {
 				w.water.unbuilt[s] = false
 				w.water.mask_stale = true
 			}
 			w.water.stale[s] = false
-			if (u.wet_mask_changed || was_unbuilt) && plants_drowned(&w.water, c) != c.drowned {
+			if (u.wet_mask_changed || was_unbuilt) && len(c.plants) > 0 && plants_drowned(&w.water, c) != c.drowned {
 				c.drowned = plants_upload(g, c, &w.water)
 				g.cmd_cache.valid = false
 			}
 		}
 	}
-	// Clear any remaining unbuilt/stale flags on unchanged/dry chunks (do NOT overwrite c.calm!).
-	for c, s in w.water.chunks {
-		if c != nil && (w.water.unbuilt[s] || w.water.stale[s]) {
-			if w.water.unbuilt[s] {
+	if w.water.rt != nil && len(w.water.rt.unbuilt_slots) > 0 {
+		for si in w.water.rt.unbuilt_slots {
+			s := int(si)
+			if w.water.chunks[s] != nil && w.water.unbuilt[s] {
 				w.water.unbuilt[s] = false
 				w.water.mask_stale = true
 			}
 			w.water.stale[s] = false
 		}
+		clear(&w.water.rt.unbuilt_slots)
 	}
 
-	// 1b. Sparse active-cut-band underground water override.
+	// 1b. Sparse active-cut-band underground water override (O(1) skip when no spans changed or exist!).
 	sub_uploads := make([dynamic]Water_Sub_Upload, 0, 8, context.temp_allocator)
-	water_collect_sub_uploads(&w.water, f32(v.level) if cut else f32(NO_CUT), &sub_uploads)
-	sub_present: [WATER_SLOTS]bool
-	for u in sub_uploads do sub_present[u.slot] = true
 	clear_subs := make([dynamic]Clear_Slot, 0, 8, context.temp_allocator)
-	has_any_sub := false
-	for s in 0..<WATER_SLOTS {
-		if g.slot_has_sub[s] && !sub_present[s] {
-			tx := u32((s & (WATER_SPAN - 1)) * CHUNK)
-			tz := u32((s >> 5) * CHUNK)
-			append(&clear_subs, Clear_Slot{s, tx, tz})
-			g.slot_has_sub[s] = false
-		} else if sub_present[s] {
-			g.slot_has_sub[s] = true
-			has_any_sub = true
+	cur_cut_f := f32(v.level) if cut else f32(NO_CUT)
+	cur_sub_ver := w.water.rt.sub_ver_seq if w.water.rt != nil else u64(0)
+	has_any_sub := g.has_any_sub_cached
+	if cur_sub_ver != g.uploaded_sub_ver || (has_any_sub && cur_cut_f != g.uploaded_sub_cut) || (w.water.rt != nil && w.water.rt.banks[w.water.rt.read_idx].extra_span_count > 0 && cur_cut_f != g.uploaded_sub_cut) {
+		water_collect_sub_uploads(&w.water, cur_cut_f, &sub_uploads)
+		sub_present: [WATER_SLOTS]bool
+		for u in sub_uploads do sub_present[u.slot] = true
+		has_any_sub = false
+		for s in 0..<WATER_SLOTS {
+			if g.slot_has_sub[s] && !sub_present[s] {
+				tx := u32((s & (WATER_SPAN - 1)) * CHUNK)
+				tz := u32((s >> 5) * CHUNK)
+				append(&clear_subs, Clear_Slot{s, tx, tz})
+				g.slot_has_sub[s] = false
+			} else if sub_present[s] {
+				g.slot_has_sub[s] = true
+				has_any_sub = true
+			}
 		}
+		g.uploaded_sub_ver = cur_sub_ver
+		g.uploaded_sub_cut = cur_cut_f
+		g.has_any_sub_cached = has_any_sub
 	}
 
 	// 1d. Off-thread packed step sheets + parabolic drops + underground sub-quads.
-	sheets_src, sheets_orig := water_packed_sheets(&w.water)
-	subq_src, subq_orig     := water_packed_sub_quads(&w.water)
+	// Upload ONLY when version changed (eliminates 500 KB/frame redundant staging copies!).
+	sheets_src, sheets_orig, sheets_ver := water_packed_sheets(&w.water)
+	subq_src, subq_orig, subq_ver       := water_packed_sub_quads(&w.water)
 	g.sheets_count, g.sheets_origin       = u32(len(sheets_src)), sheets_orig
 	g.sub_quads_count, g.sub_quads_origin = u32(len(subq_src)), subq_orig
+	upload_sheets := len(sheets_src) > 0 && sheets_ver != g.uploaded_sheets_ver
+	upload_subq   := len(subq_src) > 0 && subq_ver != g.uploaded_subq_ver
 
 	// 1e. Live discharge-scaled curved waterfalls & spray emitters for the nearest island.
 	near := island_near(v.eye.x, v.eye.z)
@@ -1996,8 +2170,8 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 		return off
 	}
 
-	off_sheets := alloc_stage(&cursor, u32(len(sheets_src)*size_of(Water_Quad)))
-	off_subq  := alloc_stage(&cursor, u32(len(subq_src)*size_of(Water_Quad)))
+	off_sheets := alloc_stage(&cursor, u32(len(sheets_src)*size_of(Water_Quad)) if upload_sheets else 0)
+	off_subq   := alloc_stage(&cursor, u32(len(subq_src)*size_of(Water_Quad)) if upload_subq else 0)
 	off_live_falls := alloc_stage(&cursor, u32(len(live_falls)*size_of(Water_Quad)))
 	off_imp   := alloc_stage(&cursor, u32(len(gpu_impulses)*size_of(Gpu_Impulse)))
 	off_emit  := alloc_stage(&cursor, u32(len(emitters)*size_of(Gpu_Spray_Emitter)))
@@ -2008,7 +2182,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	for u, i in tile_uploads {
 		if u.floor_dirty do tile_offs[i].fl  = alloc_stage(&cursor, TILE_FL_BYTES)
 		if u.dyn_dirty   do tile_offs[i].dyn = alloc_stage(&cursor, TILE_DYN_BYTES)
-		if u.dyn_dirty   do tile_offs[i].flg = alloc_stage(&cursor, TILE_FLG_BYTES)
+		if u.wet_mask_changed || u.floor_dirty do tile_offs[i].flg = alloc_stage(&cursor, TILE_FLG_BYTES)
 	}
 	Sub_Offs :: struct { fl, dp: u32 }
 	sub_offs := make([]Sub_Offs, len(sub_uploads), context.temp_allocator)
@@ -2025,11 +2199,11 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	if cursor > 0 {
 		ensure_staging(g, cursor)
 		mapped := cast([^]u8)sdl.MapGPUTransferBuffer(g.dev, g.stage_buf, true)
-		if len(sheets_src) > 0 {
+		if upload_sheets {
 			n := u32(len(sheets_src)*size_of(Water_Quad))
 			copy(mapped[off_sheets:off_sheets + n], (cast([^]u8)raw_data(sheets_src))[:n])
 		}
-		if len(subq_src) > 0 {
+		if upload_subq {
 			n := u32(len(subq_src)*size_of(Water_Quad))
 			copy(mapped[off_subq:off_subq + n], (cast([^]u8)raw_data(subq_src))[:n])
 		}
@@ -2052,6 +2226,8 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 			if u.floor_dirty do copy(mapped[tile_offs[i].fl:tile_offs[i].fl + TILE_FL_BYTES], slice.to_bytes(u.floor_data^[:]))
 			if u.dyn_dirty {
 				copy(mapped[tile_offs[i].dyn:tile_offs[i].dyn + TILE_DYN_BYTES], slice.to_bytes(u.dyn_data^[:]))
+			}
+			if u.wet_mask_changed || u.floor_dirty {
 				copy(mapped[tile_offs[i].flg:tile_offs[i].flg + TILE_FLG_BYTES], u.flags_data^[:])
 			}
 		}
@@ -2068,9 +2244,9 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 		sdl.UnmapGPUTransferBuffer(g.dev, g.stage_buf)
 
 		// Ensure persistent dynamic GPU vertex buffers have enough room.
-		if len(sheets_src) > 0               do ensure_gpu_buf(g.dev, &g.sheets_buf, &g.sheets_room, len(sheets_src), size_of(Water_Quad), {.VERTEX})
-		if len(subq_src) > 0                 do ensure_gpu_buf(g.dev, &g.sub_quads_buf, &g.sub_quads_room, len(subq_src), size_of(Water_Quad), {.VERTEX})
-		if len(live_falls) > 0               do ensure_gpu_buf(g.dev, &g.falls_live_buf, &g.falls_live_room, len(live_falls), size_of(Water_Quad), {.VERTEX})
+		if upload_sheets       do ensure_gpu_buf(g.dev, &g.sheets_buf, &g.sheets_room, len(sheets_src), size_of(Water_Quad), {.VERTEX})
+		if upload_subq         do ensure_gpu_buf(g.dev, &g.sub_quads_buf, &g.sub_quads_room, len(subq_src), size_of(Water_Quad), {.VERTEX})
+		if len(live_falls) > 0 do ensure_gpu_buf(g.dev, &g.falls_live_buf, &g.falls_live_room, len(live_falls), size_of(Water_Quad), {.VERTEX})
 	}
 
 	// Weather and the local ripple window for this frame.
@@ -2079,8 +2255,9 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	from := math.to_radians(home.region.shape.swell)
 	swell_dir := w.water.swell_dir
 	phases := water_clock_phases(v.clock_seconds)
-	// Check whether any wet chunk overlaps the 128 m local ripple/secondary window.
+	// Check whether any wet (and any non-calm wet) chunk overlaps the 128 m local ripple/secondary window.
 	has_wet_in_win := false
+	has_noncalm_in_win := false
 	if w.finest == 0 {
 		win_x0 := (i32(math.floor(v.focus.x)) - 64) >> CHUNK_SHIFT
 		win_x1 := (i32(math.floor(v.focus.x)) + 64) >> CHUNK_SHIFT
@@ -2091,10 +2268,13 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 				slot := water_slot(cx, cz)
 				if c := w.water.chunks[slot]; c != nil && c.key.x == cx && c.key.z == cz && w.water.wet[slot] {
 					has_wet_in_win = true
-					break
+					if !c.calm {
+						has_noncalm_in_win = true
+						break
+					}
 				}
 			}
-			if has_wet_in_win do break
+			if has_noncalm_in_win do break
 		}
 	}
 	// Camera. Positions sent to the GPU are relative to the eye.
@@ -2132,7 +2312,8 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	daylight_colours(&f)
 	has_clouds := !v.above && (f.sky_misc.y < 1.0 || near_max_lifted > base - 30.0)
 	f.sky_misc.w = 1.0 if has_clouds else 0.0
-	f.cloud_map = {0, 0, 0.5 / CLOUD_MAP_R, CLOUD_MAP_R - 128.0}
+	refl_max_h := (max(near_max_lifted, f32(0.0)) + 32.0) if near_max_lifted > -1e6 else f32(1e5)
+	f.cloud_map = {0, 0, 0.5 / CLOUD_MAP_R, refl_max_h}
 	if v.has_target {
 		f.target = {f32(f64(v.target.x) - v.eye.x), f32(f64(v.target.y) - v.eye.y), f32(f64(v.target.z) - v.eye.z), 2 if v.above else 1}
 	}
@@ -2211,6 +2392,8 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	terrain_range, scene_cap_range, leaf_pre_range, leaf_range, plant_range: Cmd_Range
 	vis_islands := make([dynamic]^Formed, 0, len(formed), context.temp_allocator)
 	g.shadow_layers = 0
+	sea_visible := true
+	far_sea_visible := true
 
 	cmd_key := Cmd_Cache_Key{
 		eye = v.eye, focus = v.focus, yaw = v.yaw, pitch = v.pitch, tan_x = tan_x, tan_y = tan_y,
@@ -2226,6 +2409,8 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 		plant_range = g.cmd_cache.plant_range
 		g.quads_drawn = g.cmd_cache.quads_drawn
 		g.plants_drawn = g.cmd_cache.plants_drawn
+		sea_visible = g.cmd_cache.sea_visible
+		far_sea_visible = g.cmd_cache.far_sea_visible
 		for idx in g.cmd_cache.vis_islands do append(&vis_islands, &formed[idx])
 	} else {
 		// Single cache-linear pass over compact 32-byte Cull_Entry array: frustum-culls the main
@@ -2268,6 +2453,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 
 		for e, idx in w.cull_list {
 			if e.quad_count == 0 && e.level != 0 do continue
+			if !need_shadow && e.level > 0 && e.child_mask == 0 do continue
 			if e.level == 0 && f64(e.y_lo) >= v.level do continue
 			x := f32(f64(e.wx) - ex)
 			z := f32(f64(e.wz) - ez)
@@ -2628,7 +2814,84 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 
 		// Keep visibility across frames. Wetness and water level may change even on a cache hit.
 		clear(&g.cmd_cache.visible_l0)
+		min_vis_y := max(i32)
+		for &it in vis {
+			e := w.cull_list[it.idx]
+			if e.y_lo < min_vis_y do min_vis_y = e.y_lo
+		}
 		for &it in seen_l0 do append(&g.cmd_cache.visible_l0, w.ready_list[it.idx])
+
+		// Conservative ocean visibility test: when looking steeply down in overhead view strictly
+		// over loaded inland chunks above sea level, intersect viewport corners against the lowest
+		// visible terrain plane (min_vis_y) rather than sea level underground!
+		sea_visible = true
+		cut_above_sea := !cut || f32(v.level) > SEA_SURFACE + 4.0
+		if v.above && cut_above_sea && len(seen_l0) > 0 && min_vis_y > 4 {
+			plane_y := min(f64(min_vis_y), v.level) if cut else f64(min_vis_y)
+			if v.eye.y > plane_y {
+				all_inland := true
+				corners := [4][2]f32{{-1, -1}, {1, -1}, {-1, 1}, {1, 1}}
+				for cr in corners {
+					rd := fwd + right*(tan_x*cr.x) + up*(tan_y*cr.y)
+					if rd.y >= -0.05 {
+						all_inland = false
+						break
+					}
+					t_g := (plane_y - v.eye.y) / f64(rd.y)
+					px := i32(math.floor(v.eye.x + f64(rd.x)*t_g)) >> CHUNK_SHIFT
+					pz := i32(math.floor(v.eye.z + f64(rd.z)*t_g)) >> CHUNK_SHIFT
+					if ch := w.chunks[Key{0, px, pz}] or_else nil; ch == nil || !ch.ready || ch.y_lo <= 4 {
+						all_inland = false
+						break
+					}
+				}
+				if all_inland do sea_visible = false
+			}
+		}
+		g.cmd_cache.sea_visible = sea_visible
+
+		// Conservative far-sea occlusion test: when all 4 viewport corner rays hit the sea/cut
+		// plane strictly inside loaded, simulated Level-0 chunks (with a 1-chunk simulated border),
+		// fs_sea is mathematically guaranteed to return 0 on 100% of pixels -> skip g.water!
+		far_sea_visible = sea_visible
+		if far_sea_visible && w.finest == 0 && v.above {
+			sea_plane := min(f64(SEA_SURFACE), v.level) if cut else f64(SEA_SURFACE)
+			if v.eye.y > sea_plane + 0.5 {
+				cx0, cx1 := max(i32), min(i32)
+				cz0, cz1 := max(i32), min(i32)
+				all_down := true
+				corners := [4][2]f32{{-1, -1}, {1, -1}, {-1, 1}, {1, 1}}
+				for cr in corners {
+					rd := fwd + right*(tan_x*cr.x) + up*(tan_y*cr.y)
+					if rd.y >= -0.05 {
+						all_down = false
+						break
+					}
+					t_s := (sea_plane - v.eye.y) / f64(rd.y)
+					px := i32(math.floor(v.eye.x + f64(rd.x)*t_s)) >> CHUNK_SHIFT
+					pz := i32(math.floor(v.eye.z + f64(rd.z)*t_s)) >> CHUNK_SHIFT
+					if px < cx0 do cx0 = px
+					if px > cx1 do cx1 = px
+					if pz < cz0 do cz0 = pz
+					if pz > cz1 do cz1 = pz
+				}
+				if all_down && cx1 - cx0 <= 12 && cz1 - cz0 <= 12 {
+					all_sim := true
+					for cz in (cz0 - 1)..=(cz1 + 1) {
+						for cx in (cx0 - 1)..=(cx1 + 1) {
+							slot := water_slot(cx, cz)
+							if ch := w.water.chunks[slot]; ch == nil || ch.key.x != cx || ch.key.z != cz || w.water.unbuilt[slot] {
+								all_sim = false
+								break
+							}
+						}
+						if !all_sim do break
+					}
+					if all_sim do far_sea_visible = false
+				}
+			}
+		}
+		g.cmd_cache.far_sea_visible = far_sea_visible
 
 		if len(idx_cmds) > 0 {
 			if len(idx_cmds) > g.idx_ind_cap {
@@ -2650,15 +2913,79 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 		g.cmd_cache.plants_drawn = g.plants_drawn
 	}
 
+	// Pack batched water surface (wet 8x8 blocks + calm sea chunks) and height-culled water_cap
+	// 8x8 blocks into a single RO SSBO uploaded inside the existing CopyPass (120+ draws -> 1-3 draws!).
+	pool_draws := make([dynamic][4]f32, 0, 512, context.temp_allocator)
+	for c in g.cmd_cache.visible_l0 {
+		slot := water_slot(c.key.x, c.key.z)
+		if !w.water.wet[slot] || c.calm do continue
+		wb := w.water.wet_blocks[slot]
+		if wb == 0 do continue
+		ox := f32(c.key.x*CHUNK - eye_i.x) - eye_f.x
+		oz := f32(c.key.z*CHUNK - eye_i.z) - eye_f.z
+		ey_neg := f32(-v.eye.y)
+		for b := u32(0); wb != 0; b += 1 {
+			if (wb & 1) != 0 {
+				bx := b & 3
+				bz := b >> 2
+				append(&pool_draws, [4]f32{ox + f32(bx*8), ey_neg, oz + f32(bz*8), 1})
+			}
+			wb >>= 1
+		}
+	}
+	pool_block_count := u32(len(pool_draws))
+	pool_calm_base := u32(len(pool_draws))
+	for c in g.cmd_cache.visible_l0 {
+		slot := water_slot(c.key.x, c.key.z)
+		if !w.water.wet[slot] || !c.calm do continue
+		ox := f32(c.key.x*CHUNK - eye_i.x) - eye_f.x
+		oz := f32(c.key.z*CHUNK - eye_i.z) - eye_f.z
+		append(&pool_draws, [4]f32{ox, f32(-v.eye.y), oz, 4})
+	}
+	pool_calm_count := u32(len(pool_draws)) - pool_calm_base
+	wcap_base := u32(len(pool_draws))
+	if cut {
+		for c in g.cmd_cache.visible_l0 {
+			slot := water_slot(c.key.x, c.key.z)
+			has_sub := g.slot_has_sub[slot]
+			surf_hit := w.water.wet[slot] && cur_cut_f > w.water.min_floor[slot] + 0.005 && cur_cut_f <= w.water.max_top[slot] + 0.005
+			if !surf_hit && !has_sub do continue
+			wb := u16(0xFFFF) if has_sub else w.water.wet_blocks[slot]
+			if wb == 0 do continue
+			ox := f32(c.key.x*CHUNK - eye_i.x) - eye_f.x
+			oz := f32(c.key.z*CHUNK - eye_i.z) - eye_f.z
+			ey_neg := f32(-v.eye.y)
+			for b := u32(0); wb != 0; b += 1 {
+				if (wb & 1) != 0 {
+					bx := b & 3
+					bz := b >> 2
+					append(&pool_draws, [4]f32{ox + f32(bx*8), ey_neg, oz + f32(bz*8), 1})
+				}
+				wb >>= 1
+			}
+		}
+	}
+	wcap_block_count := u32(len(pool_draws)) - wcap_base
+	if len(pool_draws) > 0 {
+		if len(pool_draws) > g.pool_draws_room {
+			append(&g.old_dyn[g.dyn_slot], g.pool_draws_buf)
+			for g.pool_draws_room < len(pool_draws) do g.pool_draws_room *= 2
+			g.pool_draws_buf = sdl.CreateGPUBuffer(g.dev, {usage = {.GRAPHICS_STORAGE_READ}, size = u32(g.pool_draws_room*size_of([4]f32))})
+		}
+		upload_buf(&g.uploads, g.pool_draws_buf, 0, raw_data(pool_draws), u32(len(pool_draws)*size_of([4]f32)), true)
+	}
+
 	// Both staging buffers are ready. Submit the world and water uploads together.
 	if cursor > 0 || len(g.uploads.ops) > 0 || g.uploads.mapped != nil {
 		copy_pass := sdl.BeginGPUCopyPass(cmd)
 		upload_encode(&g.uploads, g.dev, copy_pass)
-		if len(sheets_src) > 0 {
+		if upload_sheets {
 			sdl.UploadToGPUBuffer(copy_pass, {g.stage_buf, off_sheets}, {g.sheets_buf, 0, u32(len(sheets_src)*size_of(Water_Quad))}, true)
+			g.uploaded_sheets_ver = sheets_ver
 		}
-		if len(subq_src) > 0 {
+		if upload_subq {
 			sdl.UploadToGPUBuffer(copy_pass, {g.stage_buf, off_subq}, {g.sub_quads_buf, 0, u32(len(subq_src)*size_of(Water_Quad))}, true)
+			g.uploaded_subq_ver = subq_ver
 		}
 		if len(live_falls) > 0 {
 			sdl.UploadToGPUBuffer(copy_pass, {g.stage_buf, off_live_falls}, {g.falls_live_buf, 0, u32(len(live_falls)*size_of(Water_Quad))}, true)
@@ -2685,6 +3012,8 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 				sdl.UploadToGPUTexture(copy_pass,
 					{transfer_buffer = g.stage_buf, offset = tile_offs[i].dyn, pixels_per_row = CHUNK, rows_per_layer = CHUNK},
 					{texture = g.water_dyn, x = u.tx, y = u.tz, w = CHUNK, h = CHUNK, d = 1}, false)
+			}
+			if u.wet_mask_changed || u.floor_dirty {
 				sdl.UploadToGPUTexture(copy_pass,
 					{transfer_buffer = g.stage_buf, offset = tile_offs[i].flg, pixels_per_row = CHUNK, rows_per_layer = CHUNK},
 					{texture = g.water_flags, x = u.tx, y = u.tz, w = CHUNK, h = CHUNK, d = 1}, false)
@@ -2721,8 +3050,28 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	}
 	water_ack_gpu_uploads(&w.water)
 
-	run_water_compute(g, cmd, v, phases, swell_dir, cover, len(gpu_impulses), len(emitters), has_wet_in_win)
+	// Skip high-frequency ocean FFT cascades whenever camera altitude guarantees both
+	// displacement weight == 0 AND pixel-footprint anti-aliasing keep == 0 across the entire screen!
+	fft_cascades := u32(3)
+	min_sea_dist := f32(v.eye.y - f64(SEA_SURFACE))
+	min_sea_px := min_sea_dist * (2.0 * tan_y / f32(max(sh, 1)))
+	if min_sea_dist > 225.0 && min_sea_px > 0.095 {
+		fft_cascades = 2
+		if min_sea_dist > 960.0 && min_sea_px > 0.49 {
+			fft_cascades = 1
+		}
+	}
 
+	run_water_compute(g, cmd, v, phases, swell_dir, cover, len(gpu_impulses), len(emitters), has_wet_in_win, sea_visible, has_noncalm_in_win, fft_cascades)
+
+	for i in 0..<2 {
+		if redraw[i] {
+			g.shadow_has_water_casters[i] = shadow_ranges[i].count > 0 || shadow_cap_ranges[i].count > 0
+		}
+	}
+	f.gerstner0.x = 1.0 if (g.shadow_has_water_casters[0] || g.shadow_has_water_casters[1]) else 0.0
+	f.gerstner0.y = 1.0 if (w.finest == 0 && water_backlog(&w.water) == 0) else 0.0
+	f.cam_world.w = 1.0 if g.ripple_live else 0.0
 	f.water_win = {
 		f32(v.eye.x - f64(g.ripple_origin.x)) if g.ripple_active else f32(-1e6),
 		f32(v.eye.z - f64(g.ripple_origin.y)) if g.ripple_active else f32(-1e6),
@@ -2772,7 +3121,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 			g.cmap_weather = {cover, base}
 			g.cmap_lifted = near.lifted
 			g.cmap_valid = true
-			f.cloud_map = {0, 0, 0.5 / CLOUD_MAP_R, CLOUD_MAP_R - 128.0}
+			f.cloud_map = {0, 0, 0.5 / CLOUD_MAP_R, refl_max_h}
 			sdl.PushGPUFragmentUniformData(cmd, 0, &f, size_of(f))
 			to_cmap := sdl.GPUColorTargetInfo{texture = g.cloud_map, load_op = .DONT_CARE, store_op = .STORE}
 			pass := sdl.BeginGPURenderPass(cmd, &to_cmap, 1, nil)
@@ -2781,7 +3130,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 			sdl.DrawGPUPrimitives(pass, 3, 1, 0, 0)
 			sdl.EndGPURenderPass(pass)
 		} else {
-			f.cloud_map = {f32(v.eye.x - g.cmap_eye.x), f32(v.eye.z - g.cmap_eye.y), 0.5 / CLOUD_MAP_R, CLOUD_MAP_R - 128.0}
+			f.cloud_map = {f32(v.eye.x - g.cmap_eye.x), f32(v.eye.z - g.cmap_eye.y), 0.5 / CLOUD_MAP_R, refl_max_h}
 		}
 
 		ckey := Cloud_Cache_Key{
@@ -2805,8 +3154,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	}
 
 	color := sdl.GPUColorTargetInfo {
-		texture = g.color, load_op = .DONT_CARE, store_op = .RESOLVE,
-		resolve_texture = g.scene,
+		texture = g.color, load_op = .DONT_CARE, store_op = .RESOLVE, resolve_texture = g.scene,
 	}
 	depth := sdl.GPUDepthStencilTargetInfo {
 		texture = g.depth, clear_depth = 0, load_op = .CLEAR, store_op = .DONT_CARE,
@@ -2904,32 +3252,38 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 
 	// ---- Split Water Pipelines (strict draw order: pool -> river -> sea -> water_cap -> falls -> mist) ----
 
-	// 1. g.pool: Zero-VB GPU-instanced simulated water quads (depth_write = true, 0 discard!)
-	sdl.BindGPUGraphicsPipeline(pass, g.pool)
-	pool_vs_bindings := [5]sdl.GPUTextureSamplerBinding{
-		{g.water_floor, g.nearest},
-		{g.water_dyn, g.nearest},
-		{g.water_flags, g.nearest},
-		{g.fft_disp, g.repeat_nomip},
-		lifted,
-	}
-	pool_fs_bindings := [11]sdl.GPUTextureSamplerBinding{
-		lifted, seen, {g.shadow, g.shadow_sampler},
-		{g.wave_atlas, g.repeat_linear}, {g.foam_atlas, g.repeat_linear},
-		{g.water_floor, g.nearest},
-		{g.fft_disp, g.repeat_nomip}, {g.fft_grad, g.repeat_nomip},
-		{cur_ripple, g.clamp_nomip}, {cur_sec, g.clamp_nomip}, cmap,
-	}
-	sdl.BindGPUVertexSamplers(pass, 0, &pool_vs_bindings[0], 5)
-	sdl.BindGPUFragmentSamplers(pass, 0, &pool_fs_bindings[0], 11)
-	for c in g.cmd_cache.visible_l0 {
-		slot := water_slot(c.key.x, c.key.z)
-		if !w.water.wet[slot] do continue
-		count := u32(6*6 + 4*CHUNK) if c.calm else u32(WATER_CELLS)
-		origin := [4]f32{f32(c.key.x*CHUNK - eye_i.x) - eye_f.x, f32(-v.eye.y), f32(c.key.z*CHUNK - eye_i.z) - eye_f.z, 4 if c.calm else 1}
-		sdl.PushGPUVertexUniformData(cmd, 1, &origin, size_of(origin))
-		sdl.DrawGPUPrimitives(pass, 4, count, 0, 0)
-		g.water_drawn += int(count)
+	// 1. g.pool: Batched Zero-VB GPU-instanced simulated water quads (depth_write = true, 0 discard!)
+	if pool_block_count > 0 || pool_calm_count > 0 {
+		sdl.BindGPUGraphicsPipeline(pass, g.pool)
+		pool_vs_bindings := [5]sdl.GPUTextureSamplerBinding{
+			{g.water_floor, g.nearest},
+			{g.water_dyn, g.nearest},
+			{g.water_flags, g.nearest},
+			{g.fft_disp, g.repeat_nomip},
+			lifted,
+		}
+		pool_fs_bindings := [11]sdl.GPUTextureSamplerBinding{
+			lifted, seen, {g.shadow, g.shadow_sampler},
+			{g.wave_atlas, g.repeat_linear}, {g.foam_atlas, g.repeat_linear},
+			{g.water_floor, g.nearest},
+			{g.fft_disp, g.repeat_nomip}, {g.fft_grad, g.repeat_nomip},
+			{cur_ripple, g.clamp_nomip}, {cur_sec, g.clamp_nomip}, cmap,
+		}
+		sdl.BindGPUVertexSamplers(pass, 0, &pool_vs_bindings[0], 5)
+		sdl.BindGPUVertexStorageBuffers(pass, 0, &g.pool_draws_buf, 1)
+		sdl.BindGPUFragmentSamplers(pass, 0, &pool_fs_bindings[0], 11)
+		if pool_block_count > 0 {
+			param := [4]f32{0, 0, 0, 0}
+			sdl.PushGPUVertexUniformData(cmd, 1, &param, size_of(param))
+			sdl.DrawGPUPrimitives(pass, 4, pool_block_count*64, 0, 0)
+			g.water_drawn += int(pool_block_count*64)
+		}
+		if pool_calm_count > 0 {
+			param := [4]f32{f32(pool_calm_base), 1, 0, 0}
+			sdl.PushGPUVertexUniformData(cmd, 1, &param, size_of(param))
+			sdl.DrawGPUPrimitives(pass, 4, pool_calm_count*(6*6 + 4*CHUNK), 0, 0)
+			g.water_drawn += int(pool_calm_count*(6*6 + 4*CHUNK))
+		}
 	}
 
 	// 2. The far river and lake ribbons give way to the simulation one chunk at a time.
@@ -2953,21 +3307,23 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	}
 
 	// 3. g.water: Far ocean (depth_write = false, high nearshore ring density, 0 discard!)
-	sdl.BindGPUGraphicsPipeline(pass, g.water)
-	sea_vs_bindings := [2]sdl.GPUTextureSamplerBinding{{g.fft_disp, g.repeat_nomip}, lifted}
-	sea_fs_bindings := [10]sdl.GPUTextureSamplerBinding{
-		lifted, seen, {g.shadow, g.shadow_sampler},
-		{g.wave_atlas, g.repeat_linear}, {g.foam_atlas, g.repeat_linear},
-		{g.water_floor, g.nearest},
-		{g.fft_disp, g.repeat_nomip}, {g.fft_grad, g.repeat_nomip},
-		{w.water.mask, g.nearest}, cmap,
+	if far_sea_visible {
+		sdl.BindGPUGraphicsPipeline(pass, g.water)
+		sea_vs_bindings := [2]sdl.GPUTextureSamplerBinding{{g.fft_disp, g.repeat_nomip}, lifted}
+		sea_fs_bindings := [10]sdl.GPUTextureSamplerBinding{
+			lifted, seen, {g.shadow, g.shadow_sampler},
+			{g.wave_atlas, g.repeat_linear}, {g.foam_atlas, g.repeat_linear},
+			{g.water_floor, g.nearest},
+			{g.fft_disp, g.repeat_nomip}, {g.fft_grad, g.repeat_nomip},
+			{w.water.mask, g.nearest}, cmap,
+		}
+		sdl.BindGPUVertexSamplers(pass, 0, &sea_vs_bindings[0], 2)
+		sdl.BindGPUFragmentSamplers(pass, 0, &sea_fs_bindings[0], 10)
+		sdl.DrawGPUPrimitives(pass, 4, SEA_GRID*SEA_GRID, 0, 0)
 	}
-	sdl.BindGPUVertexSamplers(pass, 0, &sea_vs_bindings[0], 2)
-	sdl.BindGPUFragmentSamplers(pass, 0, &sea_fs_bindings[0], 10)
-	sdl.DrawGPUPrimitives(pass, 4, SEA_GRID*SEA_GRID, 0, 0)
 
-	// 4. g.water_cap: Zero-VB GPU-instanced ADR 0007 cut-plane water cross-section caps (depth_write = false)
-	if cut {
+	// 4. g.water_cap: Batched & height-culled ADR 0007 cut-plane water cross-section caps (depth_write = false)
+	if wcap_block_count > 0 {
 		wcap_vs_bindings := [5]sdl.GPUTextureSamplerBinding{
 			{g.water_floor, g.nearest},
 			{g.water_dyn, g.nearest},
@@ -2976,21 +3332,14 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 			{g.water_sub_depth, g.nearest},
 		}
 		wcap_fs_bindings := [2]sdl.GPUTextureSamplerBinding{lifted, seen}
-		wcap_bound := false
-		for c in g.cmd_cache.visible_l0 {
-			slot := water_slot(c.key.x, c.key.z)
-			if !w.water.wet[slot] && !g.slot_has_sub[slot] do continue
-			if !wcap_bound {
-				sdl.BindGPUGraphicsPipeline(pass, g.water_cap)
-				sdl.BindGPUVertexSamplers(pass, 0, &wcap_vs_bindings[0], 5)
-				sdl.BindGPUFragmentSamplers(pass, 0, &wcap_fs_bindings[0], 2)
-				wcap_bound = true
-			}
-			origin := [4]f32{f32(c.key.x*CHUNK - eye_i.x) - eye_f.x, f32(-v.eye.y), f32(c.key.z*CHUNK - eye_i.z) - eye_f.z, 1}
-			sdl.PushGPUVertexUniformData(cmd, 1, &origin, size_of(origin))
-			sdl.DrawGPUPrimitives(pass, 4, WATER_CELLS, 0, 0)
-			g.water_drawn += WATER_CELLS
-		}
+		sdl.BindGPUGraphicsPipeline(pass, g.water_cap)
+		sdl.BindGPUVertexSamplers(pass, 0, &wcap_vs_bindings[0], 5)
+		sdl.BindGPUVertexStorageBuffers(pass, 0, &g.pool_draws_buf, 1)
+		sdl.BindGPUFragmentSamplers(pass, 0, &wcap_fs_bindings[0], 2)
+		param := [4]f32{f32(wcap_base), 0, 0, 0}
+		sdl.PushGPUVertexUniformData(cmd, 1, &param, size_of(param))
+		sdl.DrawGPUPrimitives(pass, 4, wcap_block_count*64, 0, 0)
+		g.water_drawn += int(wcap_block_count*64)
 	}
 
 	// 5. g.falls: Curved 3D waterfalls, impact foam, step sheets, parabolic drops & underground sub-quads (depth_write = false!)
@@ -3077,8 +3426,8 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 		// one must be drawn before the next is begun, and the GPU draws this one while the next is made.
 		// A frame goes up at the first refresh after that, and the refreshes come every 1/120 s whether
 		// or not a frame is ready, so one that misses a refresh waits for the next, as on screen.
-		wait_from = sdl.GetPerformanceCounter()
 		fence := sdl.SubmitGPUCommandBufferAndAcquireFence(cmd)
+		wait_from = sdl.GetPerformanceCounter()
 		if g.drawing != nil {
 			_ = sdl.WaitForGPUFences(g.dev, true, &g.drawing, 1)
 			sdl.ReleaseGPUFence(g.dev, g.drawing)
