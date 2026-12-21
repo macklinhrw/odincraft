@@ -187,7 +187,7 @@ build :: proc(job: Job) -> (b: Built) {
 			bind(cf)
 			b.mainland = cf.region.on_continent
 		} else if home != nil do bind(home)
-		skirt := min(2*s, 2048)
+		skirt := column_skirt(s)
 		b.y_base = c.lo - skirt - 1
 		mesh_columns(c, s, b.y_base, &quads, &parts)
 		b.y_lo, b.y_hi = b.y_base, c.hi

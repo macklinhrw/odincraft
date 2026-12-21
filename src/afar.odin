@@ -404,16 +404,92 @@ continental_flank :: proc(at: [2]f32) -> (gradient: [2]f32, curvature: f32) {
 	return {mgx, mgz}, curv_macro
 }
 
+// How far above the neighbouring valleys does the site stand? Use a
+// wider circle than the fall line so the crest stays strong even where
+// opposite slopes cancel. Keep depressions and low plains quiet.
+alpine_exposure :: proc(at: [2]f32, h: f32) -> f32 {
+	if h < 380 do return 0
+	surround: f32
+	ring :: [8][2]f32{
+		{1.8, 0}, {-1.8, 0}, {0, 1.8}, {0, -1.8},
+		{1.27, 1.27}, {-1.27, 1.27}, {1.27, -1.27}, {-1.27, -1.27},
+	}
+	for d in ring {
+		surround += continent_bilerp(continent_world.h, at.x + d.x, at.y + d.y)
+	}
+	above := h - surround/8
+	// A divide must taper to the valley before it can dam the
+	// stream. At 512 m a single headwater cell drains 0.262 km².
+	area := continent_bilerp(continent_world.area, at.x, at.y)
+	drained := 1/math.sqrt(1 + max(area - 0.27, 0)*1.1)
+	high := smoothstep(1050, 2350, h)
+	return drained*smoothstep(380, 1150, h)*math.lerp(f32(0.48), 1, high)*smoothstep(-320, 150, above)
+}
+
+// Gradient noise on triangles. Unlike interpolated lattice values, a
+// zero crossing has a slope even when it passes through a grid point.
+alpine_wave :: proc(p: [2]f64, seed: u32) -> f32 {
+	directions := [8][2]f32{
+		{1, 0}, {0, 1}, {-1, 0}, {0, -1},
+		{0.707107, 0.707107}, {-0.707107, 0.707107},
+		{0.707107, -0.707107}, {-0.707107, -0.707107},
+	}
+	s := (p.x + p.y)*0.3660254037844386
+	i, j := i32(math.floor(p.x + s)), i32(math.floor(p.y + s))
+	unskew :: 0.2113248654051871
+	t := f64(i + j)*unskew
+	r := [2]f32{f32(p.x - f64(i) + t), f32(p.y - f64(j) + t)}
+	mid := [2]i32{1, 0} if r.x > r.y else [2]i32{0, 1}
+	v: f32
+	for d in ([3][2]i32{{0, 0}, mid, {1, 1}}) {
+		u := f32(d.x + d.y)*unskew
+		a := r - [2]f32{f32(d.x) - u, f32(d.y) - u}
+		w := max(0.5 - linalg.dot(a, a), 0)
+		w *= w
+		v += w*w*linalg.dot(directions[hash(i + d.x, j + d.y, seed) & 7], a)
+	}
+	return v*88
+}
+
+// Opposing faces meet on the zero contour. Each smaller notch cuts
+// deeper on the parent divide and dies away on the apron below it.
+// Rotate the finer scales so the notches cross the main wall.
+alpine_relief :: proc(wx, wz, cell: f64, exposure: f32) -> f32 {
+	if exposure <= 0 do return 0
+	p := [2]f64{0.92*wx - 0.39*wz, 0.39*wx + 0.92*wz}/5650
+	// Bend the divide off the noise lattice before cutting the spurs.
+	a, _, _ := noise(wx/2250, wz/2250, world_seed + 6548)
+	b, _, _ := noise(wx/2250, wz/2250, world_seed + 6549)
+	p += [2]f64{f64(a), f64(b)}*0.14
+	amp, parent := f32(910), f32(1)
+	wavelength := f64(3050)
+	dh: f32
+	for i in 0..<6 {
+		w := band(wavelength, cell)
+		if w == 0 do break
+		n := abs(alpine_wave(p, world_seed + 6570 + u32(i)))
+		dh += w*amp*parent*(0.455 - n)
+		parent = 1.05 - 0.73*min(n, 1)
+		amp *= 0.377
+		wavelength *= 0.46
+		p = [2]f64{0.8*p.x - 0.6*p.y, 0.6*p.x + 0.8*p.y}/0.46
+	}
+	// Keep the troughs graded. Leave only a shallow cut in the
+	// existing surface where two neighbouring shoulders fall away.
+	return exposure*(0.60*dh + 0.40*(math.sqrt(dh*dh + 14400) - 120))*band(1000, cell)
+}
+
 // Bimodal province-driven micro-relief below the 512 m macro cell size, fading smoothly to 0
 // by `cell >= 512` so distant terrain matches the average of nearer terrain (ADR 0001).
 // Alluvial plains, piedmont fans, deltas and flat playas stay razor-flat (~0 m), while slopes
 // and uplands show distinct mesas/cuestas, strike-aligned hogbacks, karst dolines, domes or crags.
-continental_relief :: proc(wx, wz, cell: f64, h, slope, sed: f32, prov: Province_Kind, st, gradient: [2]f32) -> f32 {
+continental_relief :: proc(wx, wz, cell: f64, h, slope, sed: f32, prov: Province_Kind, st, gradient: [2]f32, exposure: f32) -> f32 {
 	if h <= 0 || cell >= f64(CONTINENT_CELL) do return 0
 	b1 := band(420, cell)
 	b2 := band(160, cell)
 	b3 := band(56, cell)
-	if b1 <= 0 && b2 <= 0 && b3 <= 0 do return 0
+	alpine := alpine_relief(wx, wz, cell, exposure)
+	if b1 <= 0 do return alpine
 
 	shore := smoothstep(0, 16, h)
 	// Strictly flat on alluvial floodplains, deltas, piedmont fans, and playa basins.
@@ -500,10 +576,10 @@ continental_relief :: proc(wx, wz, cell: f64, h, slope, sed: f32, prov: Province
 		fall := gradient/grade
 		high := smoothstep(65, 360, h)*smoothstep(0.07, 0.26, grade)
 		gully := strike_field(wx, wz, fall, 245, world_seed + 6130)
-		depth := min(126*grade, 88)*high*plain_keep*band(350, cell)
+		depth := min(82*grade, 64)*high*plain_keep*band(350, cell)
 		relief += depth*(1.6*min(abs(gully), 0.94) - 0.65)
 	}
-	return relief
+	return alpine + relief*(1 - 0.76*exposure)
 }
 
 // Compute incised terraced river valley profile parameters for a river reach.
@@ -562,21 +638,24 @@ far_ground :: proc(wx, wz, cell: f64) -> f32 {
 	ll, near_lake := lake_level_near(at.x, at.y)
 	rdist, rhalf, ry, rdepth, _, rgrade, _, near_riv := river_near_km(at.x, at.y)
 	eff_half, terrace_outer, valley_outer := river_valley_profile(rhalf, rgrade, cell)
-	if !near_lake || h > ll + 4.0 {
+	if !near_lake || h >= ll {
 		if h > 0 && cell < f64(CONTINENT_CELL) {
 			sl := continent_bilerp(w.slope, at.x, at.y)
 			sed := continent_bilerp(w.sediment, at.x, at.y)
 			prov := far_province(wx, wz, at, cell, w.province[mc])
 			st := continent_strike_km(at.x, at.y) if (prov == .Fold_Belt || prov == .Craton_Shield) else [2]f32{1, 0}
 			riv_damp := smoothstep(eff_half*0.85, terrace_outer, rdist) if near_riv else f32(1)
+			if near_lake do riv_damp *= smoothstep(0, 12, h - ll)
 			gradient, _ := continental_flank(at)
-			h += continental_relief(wx, wz, cell, h, sl, sed, prov, st, gradient)*riv_damp
+			exposure := alpine_exposure(at, h)
+			h += continental_relief(wx, wz, cell, h, sl, sed, prov, st, gradient, exposure)*riv_damp
+			h = tributary_floor(at, h)
 		}
-		if near_riv && rdist < valley_outer && !(near_lake && h < ll) {
+		if near_riv && rdist < valley_outer {
 			h = river_valley_carve(h, rdist, eff_half, terrace_outer, valley_outer, ry, rdepth)
 		}
-	} else if h < ll {
-		h = min(h, ll - 1.5)
+	} else {
+		h = min(h, ll - 2.0)
 	}
 	// Smooth offshore apron around formed island squares (whose edges sit at SEA_BED = -200 m).
 	APRON :: 2000.0
@@ -742,16 +821,17 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 		lake_damp := smoothstep(0, 12, h - lake_level) if lake_level > NO_LAKE*0.5 else f32(1)
 		damp := river_damp*lake_damp
 		st := continent_strike_km(at.x, at.y) if (prov == .Fold_Belt || prov == .Craton_Shield) else [2]f32{1, 0}
-		fr_c := continental_relief(wx, wz, cell, h, s.slope, s.sediment, prov, st, gradient)*damp
-		// 4-neighbor local derivative at spacing max(cell, 28 m) aligns rock/snow/aspect 100% with rendered 3D geometry.
+		exposure := alpine_exposure(at, h)
+		fr_c := continental_relief(wx, wz, cell, h, s.slope, s.sediment, prov, st, gradient, exposure)*damp
+		// Estimate the slope of the finer detail with the local exposure fixed.
 		dstep := max(cell, 28.0)
-		fr_x0 := continental_relief(wx - dstep, wz, cell, h, s.slope, s.sediment, prov, st, gradient)*damp
-		fr_x1 := continental_relief(wx + dstep, wz, cell, h, s.slope, s.sediment, prov, st, gradient)*damp
-		fr_z0 := continental_relief(wx, wz - dstep, cell, h, s.slope, s.sediment, prov, st, gradient)*damp
-		fr_z1 := continental_relief(wx, wz + dstep, cell, h, s.slope, s.sediment, prov, st, gradient)*damp
+		fr_x0 := continental_relief(wx - dstep, wz, cell, h, s.slope, s.sediment, prov, st, gradient, exposure)*damp
+		fr_x1 := continental_relief(wx + dstep, wz, cell, h, s.slope, s.sediment, prov, st, gradient, exposure)*damp
+		fr_z0 := continental_relief(wx, wz - dstep, cell, h, s.slope, s.sediment, prov, st, gradient, exposure)*damp
+		fr_z1 := continental_relief(wx, wz + dstep, cell, h, s.slope, s.sediment, prov, st, gradient, exposure)*damp
 		gx += (fr_x1 - fr_x0)/f32(2*dstep)
 		gz += (fr_z1 - fr_z0)/f32(2*dstep)
-		h += fr_c
+		h = tributary_floor(at, h + fr_c)
 		curv_micro := clamp((0.25*(fr_x0 + fr_x1 + fr_z0 + fr_z1) - fr_c)/max(f32(dstep)*0.22, 6.0), -1, 1)
 		curv = clamp(curv_macro + 0.72*curv_micro, -1, 1)
 	}
@@ -860,7 +940,10 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 	rock_cliff := local_steep > 0.84 || (local_steep > 0.58 && h > 950) || (local_steep > 0.38 && ev.aridity < 0.32)
 	scree_slope := local_steep > 0.46 && (temp_here < 7.5 || ev.aridity < 0.60 || h > 750)
 	snow_here := active_biome == .Glacier_Snow || active_biome == .Glacier_Ice || ev.snow_frac > 0.48
-	snow_crest := local_steep > 0.52 || (local_steep > 0.34 && curv < -0.14)
+	// Snow packs hollows and the shaded sides of a divide before
+	// the wind-scoured rock edge. Steeper faces shed their cover.
+	snow_hold := clamp(0.61 + 0.24*curv - 0.13*aspect_sun + 0.10*grove_n, 0.36, 0.95)
+	snow_crest := local_steep > snow_hold
 	glacier_here := (active_biome == .Glacier_Ice || (s.glacial > 0.30 && temp_here < 1.0 && curv > 0.06)) && local_steep < 0.44
 
 	// Dryland riparian corridor: lush gallery woods and green/reed banks snaking through ochre steppe/desert.

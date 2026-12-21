@@ -299,15 +299,14 @@ vertex TerrainV vs_terrain(QuadIn q [[stage_in]], uint vid [[vertex_id]],
     o.growth = d.origin.w == 1.0 ? uint(q.m.y) : 0u;
     uint lighting = d.origin.w == 1.0 ? (uint(q.b.z) >> 8u) & 31u : 0u;
     o.info = (uint(q.b.z) & 255u) | uint(k.mark == 2u ? q.m.y : q.m.x) << 8u | k.mark << 24u | lighting << 27u;
-    // Light a face partly by the slope of the hill it is cut from: half its own direction,
-    // half the smooth ground's near by, blending smoothly to the full ground slope on far
-    // terrain tops (cell >= 64 m) so distant continental ranges show crisp relief with no LOD seam.
+    // Distant treads and risers are samples of the same slope. Keeping
+    // a separate wall normal there puts a dark stripe on every step.
     float3 N = FACE_N[q.b.z & 7u];
     uint packed = q.b.w;
     float2 g = (float2(packed & 255u, packed >> 8u) - 128.0) / 127.0;
     float3 G = float3(g.x, sqrt(max(1.0 - dot(g, g), 0.0)), g.y);
-    float far_n = smoothstep(16.0, 64.0, d.origin.w);
-    o.soft = packed == 0u || k.mark == 1u ? N : ((q.b.z & 7u) == 2u ? normalize(mix(N + G, G, far_n)) : normalize(N + G));
+    float far_n = smoothstep(2.0, 12.0, d.origin.w);
+    o.soft = packed == 0u || k.mark == 1u ? N : normalize(N * (1.0 - far_n) + G);
     return o;
 }
 
@@ -454,11 +453,14 @@ fragment float4 fs_terrain(TerrainV in [[stage_in]], constant Frame &f [[buffer(
     // A distant cliff spans many beds. Reduce the contrast between
     // adjacent ledges as they become too thin to resolve individually.
     float bare = 1.0 - smoothstep(0.005, 0.035, albedo.g - max(albedo.r, albedo.b));
-    float beds = smoothstep(4.0, 32.0, in.cell) * bare * non_snow
-               * smoothstep(0.16, 0.48, length(in.soft.xz));
-    float3 dust = mix(float3(0.125, 0.125, 0.131), float3(0.175, 0.153, 0.131), macro_v);
+    float beds = smoothstep(100.0, 790.0, dist) * bare * non_snow
+               * smoothstep(0.10, 0.36, length(in.soft.xz));
+    float3 dust = mix(float3(0.082, 0.089, 0.105), float3(0.195, 0.166, 0.126), macro_v);
+    // Change with height too, so a whole cliff does not share one stain.
+    float seams = vnoise((mp + float2(0.32, -0.21) * world.y) / 87.0);
+    dust *= 0.66 + 0.43 * seams + 0.25 * patches;
     albedo = mix(albedo, float3(lum) * 0.84, 0.22 * steep_crev);
-    albedo = mix(albedo, dust, 0.67 * beds);
+    albedo = mix(albedo, dust, 0.92 * beds);
     float aspect_strength = smoothstep(0.04, 0.30, length(in.soft.xz)) * slope_mask * non_snow;
     float3 aspect_tint = mix(float3(0.94, 0.99, 1.05), float3(1.06, 1.01, 0.93), saturate(in.soft.z * 0.5 + 0.5));
     albedo *= mix(float3(1.0), aspect_tint, 0.65 * aspect_strength);
@@ -513,6 +515,7 @@ fragment float4 fs_terrain(TerrainV in [[stage_in]], constant Frame &f [[buffer(
     }
     float lit = ndl > 0.0 && outside ? shadow_at(probe, through ? sun : turned ? in.soft : N, f, shadow_map, shadow_smp, false) * shade : 0.0;   // only a leaf is seen from inside, and the inside of a crown is in its own shade
     float ao = mix(0.5, 1.0, in.ao);
+    ao = mix(ao, 1.0, 0.83 * smoothstep(2.0, 16.0, in.cell));
     float sky = 1.0 - float((in.info >> 4u) & 15u) / 15.0;   // the share of the sky a face under a roof sees (mesh.odin); far off, of the sunlight too
     sky = open_sky(sky, lighting >> 2u, in.rel, f);
     float3 col = albedo * (f.sunlight.xyz * ndl * lit * mix(1.0, ao, 0.45) * (in.cell > 1.0 ? sky : 1.0) + sky_ambient(in.soft, f) * ao * sky * mix(0.7, 1.0, shade));

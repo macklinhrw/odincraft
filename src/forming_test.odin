@@ -918,6 +918,20 @@ continent_cross_tile_chunks :: proc(t: ^testing.T) {
 	testing.expect(t, cold.top == hot.top && cold.ground == hot.ground)
 	testing.expect(t, cold.water == hot.water && cold.mat == hot.mat && cold.floor == hot.floor)
 
+	// Local erosion must leave a mountain inside the drawing overlap.
+	// Sample both sides of the border, including steep rock and channels.
+	// The surface driving the erosion and the flight column must agree.
+	worst := f32(0)
+	for j in -8..=8 do for i in -8..=8 {
+		x, z := x_border + f64(i*120), z_mid + f64(j*120)
+		h := far_ground(x, z, 8)
+		drawn := far_column(x, z, 8, FAR_LEVEL, hot, 0)
+		testing.expect(t, abs(h - drawn) < 0.1)
+		worst = max(worst, abs(height_in_world(x, z, 4) - drawn))
+	}
+	fmt.printfln("largest sampled change from 4 m to 8 m ground: %.1f m", worst)
+	testing.expect(t, worst < f32(column_skirt(8)))
+
 	// Verify refcounted acquisition finds both adjacent tiles across the shared boundary.
 	sl := tile_acquire(x_border - 16, z_mid)
 	sr := tile_acquire(x_border + 16, z_mid)

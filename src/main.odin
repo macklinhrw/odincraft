@@ -152,6 +152,28 @@ main :: proc() {
 		known_map(opt.known)
 		return
 	}
+	if opt.relief_grid != "" {
+		if !opt.has_over {
+			fmt.eprintln("--relief-grid needs --over=x,z on the mainland")
+			os.exit(2)
+		}
+		continent_form()
+		far_rivers_init()
+		// Same cell size and height as the 64 m flight ring, north first.
+		grid := make([]f32, 512*512)
+		defer delete(grid)
+		columns := new(Columns)
+		defer free(columns)
+		for z in 0..<512 do for x in 0..<512 {
+			p := opt.over + [2]f64{f64(x) - 255.5, f64(z) - 255.5}*64
+			grid[z*512 + x] = far_column(p.x, p.y, 64, 6, columns, 0)
+		}
+		if err := os.write_entire_file(opt.relief_grid, slice.to_bytes(grid)); err != nil {
+			fmt.eprintfln("cannot write %s (%v)", opt.relief_grid, err)
+			os.exit(1)
+		}
+		return
+	}
 	if opt.continent != "" || opt.continent_info {
 		continent_form()
 		fmt.printfln("continent cache: %s", continent_path())

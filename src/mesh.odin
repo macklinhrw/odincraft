@@ -258,6 +258,12 @@ wall :: proc(out: ^[dynamic]Quad, x, z, w, y, h: i32, face: int, m: Mat, slope: 
 	}
 }
 
+// A change from the eroded tile to the survey can expose a whole
+// mantle of rock. At coarser levels allow for steep, filtered ridges.
+column_skirt :: #force_inline proc(s: i32) -> i32 {
+	return 2*s if s < DETAIL_CHUNK/CHUNK else clamp(5*s, 192, 2048)
+}
+
 // Beyond the nearest ring the ground is drawn as columns: wide cells with heights still in
 // whole metres, so a far hillside keeps the same share of tops and risers as a near one
 // and takes the light the same way. Quads are grouped by quarter of the chunk, because a
@@ -284,7 +290,7 @@ mesh_columns :: proc(c: ^Columns, s, y_base: i32, out: ^[dynamic]Quad, ranges: ^
 	// 16-bit Quad coordinates never overflow even at s = 2048 m (quad_corner multiplies xz by cell).
 	hs := i32(1) if s >= 8 else s
 	max_run := u16(max(4096/s, 1)) if s >= 8 else u16(4096)   // cap merged top length to <= 4,096 m (ADR 0006 sagitta <= 0.28 m)
-	skirt := min(2*s, 2048)
+	skirt := column_skirt(s)
 
 	for q in 0..<4 {
 		x0, z0 := i32(q & 1)*HALF, i32(q >> 1)*HALF
@@ -312,7 +318,7 @@ mesh_columns :: proc(c: ^Columns, s, y_base: i32, out: ^[dynamic]Quad, ranges: ^
 				}
 
 				// Risers down to each lower neighbour. On the edge of a quarter the riser runs
-				// to two cells (capped at 2048 m) below the ground, because what lies beyond may be drawn at another
+				// below the ground, because what lies beyond may be drawn at another
 				// level: lower ground, or open air around a trunk where this level has a
 				// solid crown.
 				sides := [4][3]i32{{1, 0, 0}, {-1, 0, 1}, {0, 1, 4}, {0, -1, 5}}
@@ -321,7 +327,17 @@ mesh_columns :: proc(c: ^Columns, s, y_base: i32, out: ^[dynamic]Quad, ranges: ^
 					bottom := n
 					edge := (side.x == 1 && i == x0 + HALF - 1) || (side.x == -1 && i == x0) ||
 					        (side.y == 1 && j == z0 + HALF - 1) || (side.y == -1 && j == z0)
-					if edge do bottom = min(c.ground[(j + side.y + 1)*P + i + side.x + 1], c.ground[(j + 1)*P + i + 1]) - skirt
+					if edge {
+						base := min(c.ground[(j + side.y + 1)*P + i + side.x + 1], ground)
+						bottom = base - min(2*s, 2048)
+						u := c.under[(j + 1)*P + i + 1]
+						if u.roof >= 1e8 {
+							bottom = base - skirt
+						} else if s == DETAIL_CHUNK/CHUNK && region != nil && region.on_continent {
+							// One buried face instead of sampling a bed per metre.
+							wall(out, i*hs, j*hs, hs, base - skirt - y_base, skirt - 2*s, int(side.z), rock_in(f32(bottom), u, level), slope)
+						}
+					}
 					// Under opaque far sea (s > COARSE), clamp submerged wall skirts cleanly beneath sea level.
 					if s > COARSE && n < SEA_LEVEL - 256 && bottom < SEA_LEVEL - 256 do bottom = SEA_LEVEL - 256
 					// A riser too steep to hold soil, or cut in bare rock, shows the beds at

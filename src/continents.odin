@@ -145,20 +145,6 @@ tile_macro_smooth :: #force_inline proc(wx, wz: f64) -> (h, slope, area_km2, sed
 	return
 }
 
-// Start the local erosion grid on the same spurs, knobs and saddles
-// as the flight view. Leave the larger rivers and lake beds room to drain.
-@(private="file")
-tile_micro_relief :: proc(wx, wz: f64, lake_level: f32) -> f32 {
-	h, slope, area, sed := tile_macro_smooth(wx, wz)
-	if h <= 2 || h < lake_level + 4 || area >= 12 do return 0
-	at := known_point(wx, wz)
-	prov := far_province(wx, wz, at, 64, continent_province_km(at.x, at.y))
-	st := continent_strike_km(at.x, at.y) if prov == .Fold_Belt || prov == .Craton_Shield else [2]f32{1, 0}
-	mask := smoothstep(2, 22, h)*smoothstep(12, 2, area)*(1 - 0.85*smoothstep(6, 22, sed))
-	gradient, _ := continental_flank(at)
-	return mask*continental_relief(wx, wz, 64, h, slope, sed, prov, st, gradient)
-}
-
 // Allocate an empty continental Grid with world-space lattice, jitter, soft, rock base & bodies, and lake floor.
 @(private="file")
 tile_grid_alloc :: proc(n: int, d: f32) -> ^Grid {
@@ -216,7 +202,8 @@ tile_grid_init :: proc(n: int, d: f32) -> ^Grid {
 				g.sea[c] = true
 				g.weathered[c] = 0
 			} else {
-				g.z[c] = max(mh, 0.25) + tile_micro_relief(wx, wz, s.lake_level)
+				// Start on the same ridges and valley floors seen in flight.
+				g.z[c] = max(far_ground(wx, wz, f64(g.d)), 0.25)
 				g.sea[c] = false
 				g.weathered[c] = clamp(0.65 - 0.45*smoothstep(0.15, 0.75, mslope), 0.15, 0.85)
 			}
@@ -421,8 +408,7 @@ tile_held_apply :: proc(g: ^Grid, phase_idx: int) {
 // two high shoulders still needs a way through. Lower the saddle to a
 // V-shaped profile along the surveyed drainage link, leaving space for
 // the fine grid to choose its own bed.
-@(private="file")
-tile_tributary_floor :: proc(at: [2]f32, height: f32) -> f32 {
+tributary_floor :: proc(at: [2]f32, height: f32) -> f32 {
 	w := &continent_world
 	p := (at*1000 + f32(CONTINENT_SIDE/2))/w.cell - 0.5
 	x, z := int(math.round(p.x)), int(math.round(p.y))
@@ -431,7 +417,7 @@ tile_tributary_floor :: proc(at: [2]f32, height: f32) -> f32 {
 	for j in z - 1..=z + 1 do for i in x - 1..=x + 1 {
 		c := j*w.n + i
 		r := int(w.next[c])
-		if r < 0 || w.area[c] < 4 || w.flow[c] >= FAR_RIVER_MIN_FLOW do continue
+		if r < 0 || w.area[c] < 1.5 || w.flow[c] >= FAR_RIVER_MIN_FLOW do continue
 		d := [2]f32{f32(r%w.n - i), f32(r/w.n - j)}
 		a := p - [2]f32{f32(i), f32(j)}
 		t := clamp(linalg.dot(a, d)/max(linalg.dot(d, d), 1), 0, 1)
@@ -448,7 +434,7 @@ tile_tributary_floor :: proc(at: [2]f32, height: f32) -> f32 {
 // The local river pass cuts its own narrower wet channel below this bank.
 @(private="file")
 Valley_Floor :: struct {
-	height, weight, channel: f32,
+	height, weight, channel, bedrock: f32,
 }
 
 @(private="file")
@@ -464,7 +450,7 @@ tile_valley_floors :: proc(g: ^Grid) -> []Valley_Floor {
 			mh, _, area, sed := tile_macro_smooth(wx, wz)
 			weight := max(smoothstep(4, 28, area), 0.75*smoothstep(10, 28, sed))
 			at := known_point(wx, wz)
-			cut := tile_tributary_floor(at, mh)
+			cut := tributary_floor(at, mh)
 			if cut < mh {
 				mh = cut
 				weight = 1
@@ -478,7 +464,15 @@ tile_valley_floors :: proc(g: ^Grid) -> []Valley_Floor {
 				mh = math.lerp(mh, stage + FREEBOARD + 0.018*dist, channel)
 				g.z[c] = math.lerp(g.z[c], mh, channel)
 			}
-			s.floors[c] = {max(mh, 0.25), weight, channel}
+			// Local streams work in a mantle over the mountain already cut
+			// by the continental drainage. Otherwise the slope limit in erode
+			// planes off the whole ridge again from the valley bottom up.
+			bedrock := f32(0)
+			if mh > 100 && channel < 1 {
+				surface := far_ground(wx, wz, f64(g.d))
+				bedrock = max(surface - 24, 0)*smoothstep(100, 300, mh)
+			}
+			s.floors[c] = {max(mh, 0.25), weight, channel, bedrock}
 		}
 	})
 	return floors
@@ -489,7 +483,7 @@ tile_trunk_anchor :: proc(g: ^Grid, floors: []Valley_Floor, strength: f32) {
 	for floor, c in floors {
 		if floor.height == 0 do continue
 		w := max(floor.weight, smoothstep(4, 16, g.area[c]/1e6))
-		g.z[c] = math.lerp(g.z[c], floor.height, max(strength*w, floor.channel))
+		g.z[c] = max(floor.bedrock, math.lerp(g.z[c], floor.height, max(strength*w, floor.channel)))
 	}
 }
 

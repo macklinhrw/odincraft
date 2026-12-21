@@ -58,6 +58,7 @@ import "core:strings"
 //                   continent they lie off, and exit
 //   known=file.png  save a map of the known world as its regional history of the plates left it, and exit
 //   continent=file.png   form the 1,000 km continent macro world (or load its cache), print stats, save a map and exit
+//   relief-grid=file.f32  write 512 × 512 mainland heights (64 m cells) centred on --over=x,z
 //   continent-info  form the 1,000 km continent macro world (or load its cache), print world stats and exit
 //   overlay=name    with map: paint one field over the relief (names in FIELDS, fields.odin);
 //                   with continent: all (default), relief, rivers, rain, climate, biomes, rock, lakes
@@ -97,6 +98,7 @@ Options :: struct {
 	archipelago:   string,
 	known:         string,
 	continent:     string,
+	relief_grid:   string,
 	continent_info: bool,
 	overlay:       string,
 	above:         bool,
@@ -163,6 +165,7 @@ options :: proc(args: []string) -> Options {
 		case "speed": ok = numbers(value, ",", v[:1]); o.speed, has_speed = v.x, true
 		case "known": o.known = value
 		case "continent": o.continent = value; ok = value != ""
+		case "relief-grid": o.relief_grid = value; ok = value != ""
 		case "continent-info": o.continent_info = true; ok = value == ""
 		case "shot":  o.shot = value
 		case "video": o.video = value; ok = value != ""

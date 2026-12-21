@@ -6,6 +6,15 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
+**2026-12-20, mountain and valley review** (engineering choices for visual review)
+
+- Use the same ground resolution for the photographs' regions and the playable world's mountain windows. Export the 64 m mainland columns over 32.768 km at a chosen point, before rounding or adding vegetation. Compare those windows in fixed lighting and repeat a fixed set of flight cameras. Record the locations so a change cannot quietly replace a disappointing view with a better one.
+- Preserve the surveyed mountain through local erosion. In the northern valley the detailed surface was as much as 859 m lower at the sampled points, and a player saw sky through the switch at 8 m cells. Let the streams cut the surface layer, leave a resistant core under high ground, keep the tributary and river cuts, and cover the difference at the edge of a drawing level.
+- Carry relief across high divides even where the local slope goes to zero. Use the height above surrounding valleys to place opposing faces and finer notches in the common height function. These shapes approximate the measured ridges. They do not simulate ice flow.
+- Keep the rock beds in the blocks. As a hillside recedes, light its steps by the continuous slope and let outcrop-scale colour take over from individual beds. Let snow stay farther up shaded hollows than on convex rock faces.
+- Protect the paths of streams draining 1.5 km² and up at both scales. Ease the divide into those channels in proportion to the surveyed catchment. The first high-relief pass blocked valleys that the original survey drained.
+- A thick continental bed can form a ledge, but its entire thickness need not stand as one step. Give snow and exposed rock first claim on freezing mainland slopes, using the same surface rows that decide whether a tree has soil.
+
 **2026-12-20, mainland review** (engineering choices, pending the owner's visual judgment)
 
 - The regional plate history ends 24 km short of the continental grid on each side. Where high land ran into that strip it repeated the last sample and ended in a straight wall. Give the outer margin a varying shelf before erosion and drainage, including a strip of open sea. Keep the interior and the island recipes.

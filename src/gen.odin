@@ -407,6 +407,9 @@ ledges :: proc(h, steep: f32, u: Under, x, z, cell: f64) -> (l: Ledge) {
 	bed, floor := beds[n], flr[n]
 	below := beds[n - 1].kind if (region.on_continent || n != rocks.cover_from) else rock_in(h - (y - floor) - 0.5, u, 0)   // a cover's first bed lies on whatever bed the worn surface cut
 	fade := band(2*f64(bed.thick/max(steep, 0.1)), cell)
+	// Thick continental beds can extend across whole valleys. Only
+	// part of a bed weathers back into a ledge at a single contact.
+	if region.on_continent do fade *= min(0.72, 9/max(bed.thick, 1))
 	// A tread on this bed's top: under a weaker bed, or on a thick hard bed standing at the
 	// steepest slope it holds, which breaks as a face whatever lies above it.
 	massive := smoothstep(0.4, 0.6, MATERIALS[bed.kind].strength)*smoothstep(25, 40, bed.thick)*smoothstep(0.85, 1, steep/rocks.law[bed.kind].limit)
@@ -658,6 +661,8 @@ SURFACES := [?]Surface{
 	{"shingle", "the waves round the stones the shore gives them and throw them up in a bank", .Shingle, {{.Beach, 0.3, ANY, 0}}},
 	{"washed rock", "the waves wash the rock bare to this height, and a little way under the sea, where sand cannot settle for them", .Air, {{.Surf, 0.1, ANY, 0}, {.Washed, 0, ANY, 0}, {.Height, -1.5, ANY, 0}}},
 	{"lake bed", "silt settles out of the still water of a lake or pond", .Silt, {{.Under_Water, 0, ANY, 0}}},
+	{"alpine face", "snow sheds from the steepest faces above the tree line", .Air, {{.Continental, 0.5, ANY, 0}, {.Steepness, 0.78, ANY, 0}, {.Temperature, -ANY, 0, 0}}},
+	{"permanent snow", "snow covers the cold slope throughout the year", .Snow, {{.Continental, 0.5, ANY, 0}, {.Temperature, -ANY, -2, 0}, {.Steepness, -ANY, 0.78, 0}, {.Glacial, -ANY, 0.34, 0}}},
 	{"loose rock", "rock fallen from the face above lies at its angle of rest", .Air, {{.Fallen, 0, ANY, 0}}},
 	{"bare rock", "soil cannot hold on ground this steep, so the beds show", .Air, {{.Too_Steep, 0, ANY, 0}}},
 	{"sea floor", "sand settles under the sea where the waves do not stir it", .Sand, {{.Height, -ANY, 0.5, 0}}},

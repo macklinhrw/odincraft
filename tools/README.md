@@ -105,3 +105,18 @@ The tool reads `continent-<seed>-*.bin` directly from `<worlds_dir>`, supporting
 When the game binary uses the same worlds directory, the tool reads the cache named by the game for each rendered seed. Without that information it falls back to the newest cache for the seed. A run with `--before` reuses saved mountain crop coordinates by seed, so a shifting peak stays in the same frame. A baseline without coordinates starts a new set of windows.
 
 Crest spacing measures the distance between successive peaks of at least 200 m prominence on east–west and north–south profiles spaced 4.096 km apart. The profiles are smoothed over roughly one cell. A break at or below sea level excludes that interval. The three quartiles describe the scale and spread of relief along those profiles. A long ridge contributes to many profiles, so this measure cannot count independent mountain ranges. It is separate from the 25 target bands.
+
+## Alpine terrain at 64 m
+
+Compare the same four mainland windows each time with four real mountain regions. Use the standard Linux build for the seed 7 locations in this survey. The comparison uses NumPy, SciPy and Pillow and the same C hydrology helper as the continent comparison. Without a C compiler it omits the enclosed-area column.
+
+```sh
+python3 tools/alpine_compare.py build/odincraft /tmp/odincraft-earth-data out/alpine
+build/odincraft --relief-grid=out/alpine/north.f32 --over=153780,-718970 --seed=7
+build/odincraft --fly --near=0 --above=153780,80,-712850 --look=12,6 --hour=8.4 --weather=0.12 --shot=out/alpine/valley.png
+build/odincraft --fly --near=0 --pos=158500,3270,-720210 --look=100,-8 --hour=15.6 --weather=0.07 --shot=out/alpine/ridge.png
+```
+
+The survey writes 512 × 512 native float32 heights in metres, north row first. It samples the 64 m flight columns before integer rounding and vegetation. The other windows sample [Mapzen Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) in Terrarium format at zoom 12, smoothed at 0.85 source pixels and resampled on a local equal-area grid. See the [source data attribution](https://github.com/tilezen/joerd/blob/master/docs/attribution.md). Each image covers 32.768 km square under the same light. Individual windows illustrate mountain types and do not represent whole continents.
+
+In `metrics.csv`, steep ground exceeds 30° and flat upper ground is the fraction of the highest quarter below 10°. A crest is a profile peak of at least 400 m prominence after smoothing at one sample. The tool takes east-west and north-south profiles every 512 m, excluding peaks within 512 m of either end. It reports crossings per 100 km of profile and the median drop to the mean of the two points 512 m either side. Enclosed area measures the fraction more than 20 m below a spill path to the window boundary, including natural lake beds. It is a check on drainage in the sampled heights. It does not measure the water volume or the detailed stream simulation.
