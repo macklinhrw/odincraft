@@ -60,6 +60,7 @@ Segment :: struct {
 	old_a, old_b:   [2]f32, // channel before lateral erosion
 	moved:          bool,
 	rise_a, rise_b: f32, // seasonal rise of the surface, in metres
+	flow:           f32, // reach discharge, m³/s (for D7 upstream supply & steady-state init)
 }
 
 // A place on a river bank, for choosing where to start.
@@ -70,12 +71,26 @@ Spot :: struct {
 	rank: f32,   // mean flow, or negative distance inland on a dry island
 }
 
-Drop :: struct { lip, dir: [2]f32, top, foot, half, speed: f32, feature: int }   // where the water leaves the lip, which way and how fast, and the levels it falls between
+Drop :: struct { lip, dir: [2]f32, top, foot, half, speed, flow: f32, feature: int }   // where the water leaves the lip, which way and how fast, and the levels it falls between
 
 River_Seg_Fast :: struct {
 	min_x, max_x, min_z, max_z: f32,   // segment AABB padded by max(half_a, half_b) + 1e-3
 	ax, az, abx, abz, ab2, mh:  f32,   // inline segment geometry to avoid random Segment reads on rejects
 	flags:                      u32,   // bit 0: moved, bit 1: drop > FALL_MIN
+}
+
+// Slice ranges into `rivers.falls_curved` for one waterfall, so Stage 2 can scale each fall's
+// primary curtain, parallax veil, and impact foam live by coupled SWE discharge.
+Fall_Range :: struct {
+	drop_index:  i32,
+	sheet_first: u32,
+	sheet_count: u32,
+	veil_first:  u32,
+	veil_count:  u32,
+	foam_first:  u32,
+	foam_count:  u32,
+	height:      f32,
+	design_q:    f32,
 }
 
 Rivers :: struct {
@@ -87,10 +102,13 @@ Rivers :: struct {
 	fast_segs:    []River_Seg_Fast, // 44 B once per segment
 	side:         int,
 	ribbon:       [dynamic][4]f32,   // the water surface as one triangle strip: x, y, z relative to the region's middle, and -1 to 1 across the channel or 2 + depth in a lake
+	ribbon_flow:  [dynamic][4]f32,   // parallel to `ribbon`: flow_x, flow_z (m/s), depth (m), slope_churn (0..1)
 	rise:         [dynamic]f32,      // same order as the ribbon, ending before the lakes
 	spots:        [dynamic]Spot,
-	falls:        [dynamic]Water_Quad,   // the falling water, relative to the region's middle, drawn near and far
-	drops:        [dynamic]Drop,         // each fall, for the spray it throws
+	falls:        [dynamic]Water_Quad,   // legacy falling water, relative to the region's middle (preserved for forming_test GOLDEN)
+	falls_curved: [dynamic]Water_Quad,   // curved 3D bowed waterfall ribbons + parallax veil + impact-foam rings
+	falls_ranges: [dynamic]Fall_Range,   // per-drop ranges in `falls_curved`
+	drops:        [dynamic]Drop,         // each fall, for the spray it throws and SWE lip-to-pool coupling
 }
 
 // A channel's width grows as the root of its flow and its depth as the flow to the power 0.4
@@ -390,6 +408,12 @@ rivers_trace :: proc() {
 	}
 	rivers_index_build()
 	lakes_draw()
+	// Keep `ribbon_flow` 1:1 with `ribbon` after lakes are appended: lakes are still water with their depth in v.w - 2.
+	for len(rivers.ribbon_flow) < len(rivers.ribbon) {
+		v := rivers.ribbon[len(rivers.ribbon_flow)]
+		lake_depth := max(v.w - 2, 0) if v.w >= 2 else 0
+		append(&rivers.ribbon_flow, [4]f32{0, 0, lake_depth, 0})
+	}
 	mouths_make()
 	shrink_dyn(&rivers.segments)
 	shrink_dyn(&rivers.ribbon)
@@ -420,13 +444,15 @@ section_rise :: proc(level, flood: f32) -> f32 {
 
 // Join strips with repeated vertices. The repeats must rise too, or the
 // bridge between two rivers becomes a visible triangle at high water.
-river_pair :: proc(r: ^Rivers, rise: f32, bridge: bool, left, right: [4]f32) {
+river_pair :: proc(r: ^Rivers, rise: f32, bridge: bool, left, right: [4]f32, flow_l := [4]f32{}, flow_r := [4]f32{}) {
 	if bridge && len(r.ribbon) > 0 {
 		append(&r.ribbon, r.ribbon[len(r.ribbon) - 1], left)
 		append(&r.rise, r.rise[len(r.rise) - 1], rise)
+		if len(r.ribbon_flow) > 0 do append(&r.ribbon_flow, r.ribbon_flow[len(r.ribbon_flow) - 1], flow_l)
 	}
 	append(&r.ribbon, left, right)
 	append(&r.rise, rise, rise)
+	append(&r.ribbon_flow, flow_l, flow_r)
 }
 
 // Once at upload. The island keeps its ordinary surface whatever day was
@@ -437,6 +463,23 @@ river_surface :: proc(r: ^Rivers, flood: f32) -> [][4]f32 {
 	for rise, i in r.rise do points[i].y += flood*rise
 	if n := len(r.rise); n < len(points) do points[n] = points[n - 1]
 	return points
+}
+
+// Parallel far-river flow/depth/churn vertex data matching `river_surface(r, flood)` 1:1.
+// Encodes {flow_x, flow_z, depth, slope_churn} per ribbon vertex so Stage 2 eliminates the 256 m seam.
+river_surface_flow :: proc(r: ^Rivers, flood: f32) -> [][4]f32 {
+	if flood == 0 || len(r.rise) == 0 || len(r.ribbon_flow) == 0 do return r.ribbon_flow[:]
+	flows := slice.clone(r.ribbon_flow[:], context.temp_allocator)
+	boost := 1 + 0.35*flood
+	for rise, i in r.rise {
+		if i >= len(flows) do break
+		flows[i].x *= boost
+		flows[i].y *= boost
+		flows[i].z += flood*rise
+		flows[i].w = clamp(flows[i].w + 0.15*flood, 0, 1)
+	}
+	if n := len(r.rise); n < len(flows) && n > 0 do flows[n] = flows[n - 1]
+	return flows
 }
 
 // One reach, from a spring or confluence down to the next confluence or the sea.
@@ -560,22 +603,36 @@ reach_build :: proc(traced: []River_Point, id: u32) {
 		bank := from[i] if i < last else to[last - 1]
 		rise[i] = section_rise(bank - FREEBOARD, p.flood)
 	}
+	section_flow :: proc(pts: []River_Point, flow: [][2]f32, half, slope: []f32, i, last: int, drop_step: bool) -> [4]f32 {
+		d := river_depth(half[i])
+		sp := clamp(pts[i].flow/max(2*half[i]*max(d, 0.2), 0.1), 0.15, 6.0)
+		sl := slope[min(i, last - 1)]
+		churn := clamp((sl - 0.02)/0.25, 0, 1)
+		if drop_step do churn = max(churn, 0.85)
+		return {flow[i].x*sp, flow[i].y*sp, d, churn}
+	}
 	at_sea := false
 	for i in 0..=last {
 		if i > 0 && !at_sea {
 			before, water := from[i - 1] - FREEBOARD, to[i - 1] - FREEBOARD
+			fl := section_flow(pts, flow, half, slope, i, last, false)
 			if water > MEETS {
-				river_pair(rivers, rise[i], false, across(pts[i].p, flow[i], wide[i], water))
+				rl, ll := across(pts[i].p, flow[i], wide[i], water)
+				river_pair(rivers, rise[i], false, rl, ll, fl, fl)
 			} else {
 				t := clamp((before - MEETS)/max(before - water, 0.001), 0, 1)
-				river_pair(rivers, 0, false, across(math.lerp(pts[i - 1].p, pts[i].p, t), flow[i], math.lerp(wide[i - 1], wide[i], t), MEETS))
+				rl, ll := across(math.lerp(pts[i - 1].p, pts[i].p, t), flow[i], math.lerp(wide[i - 1], wide[i], t), MEETS)
+				river_pair(rivers, 0, false, rl, ll, {fl.x*0.35, fl.y*0.35, fl.z, 0}, {fl.x*0.35, fl.y*0.35, fl.z, 0})
 				at_sea = true
 			}
 		}
 		if i < last && !at_sea && (i == 0 || from[i] < to[i - 1] - 0.01) {
 			water := from[i] - FREEBOARD
 			bridge := i == 0 || to[i - 1] - from[i] > FALL_MIN
-			river_pair(rivers, rise[i], bridge, across(pts[i].p, flow[i], wide[i], max(water, MEETS)))
+			step_drop := i > 0 && to[i - 1] - from[i] > 0.01
+			fl := section_flow(pts, flow, half, slope, i, last, step_drop)
+			rl, ll := across(pts[i].p, flow[i], wide[i], max(water, MEETS))
+			river_pair(rivers, rise[i], bridge, rl, ll, fl, fl)
 			at_sea = water <= MEETS
 		}
 		if i == last do break
@@ -592,7 +649,7 @@ reach_build :: proc(traced: []River_Point, id: u32) {
 		pool = max(plunge(pool, a.flow, half[i]) - river_depth(half[i]), 0) if pool > FALL_MIN else 0
 		old_a, old_b := former[i].p, former[i + 1].p
 		moved := max(linalg.length(old_a - a.p), linalg.length(old_b - b.p)) > 1
-		append(&rivers.segments, Segment{a.p, b.p, from[i], to[i], half[i] + 0.5*pool, half[i + 1], max(stones[i], half[i] + 0.5*pool), stones[i + 1], bend[i], bend[i + 1], drop, pool, gorge[i], old_a, old_b, moved, rise[i], rise[i + 1]})
+		append(&rivers.segments, Segment{a.p, b.p, from[i], to[i], half[i] + 0.5*pool, half[i + 1], max(stones[i], half[i] + 0.5*pool), stones[i + 1], bend[i], bend[i + 1], drop, pool, gorge[i], old_a, old_b, moved, rise[i], rise[i + 1], 0.5*(a.flow + b.flow)})
 	}
 	free_all(context.temp_allocator)
 }
@@ -675,7 +732,8 @@ falls_make :: proc(pts: []River_Point, along, slope, half, from, to: []f32, flow
 		side := [2]f32{-dir.y, dir.x}
 		start := pts[i + 1].p + dir*0.6
 		ROWS :: 14
-		append(&rivers.drops, Drop{start, dir, top, foot, lip, v, len(region.features) - 1})
+		drop_idx := i32(len(rivers.drops))
+		append(&rivers.drops, Drop{start, dir, top, foot, lip, v, q, len(region.features) - 1})
 		// The sheet is as wide as the stream that feeds it and begins on that stream, a stride back
 		// from the lip, so the two are one water; then it falls freely.
 		wide := max(lip, 0.5) + 0.15
@@ -696,12 +754,12 @@ falls_make :: proc(pts: []River_Point, along, slope, half, from, to: []f32, flow
 		}
 		// White water where it lands, fading out over a few metres.
 		at, spread := start + dir*v*fall, 1.2*lip + 0.6 + 0.08*h
-		for q in 0..<4 {
+		for q_idx in 0..<4 {
 			corner :: proc(at, dir, side: [2]f32, spread, y: f32, u, v: int) -> [3]f32 {
 				p := at + (dir*f32(u - 1) + side*f32(v - 1))*spread
 				return {p.x, y, p.y}
 			}
-			u, v := q & 1, q >> 1
+			u, v := q_idx & 1, q_idx >> 1
 			quad: Water_Quad
 			for k in 0..<4 {
 				cu, cv := u + (k & 1), v + (k >> 1)
@@ -709,6 +767,171 @@ falls_make :: proc(pts: []River_Point, along, slope, half, from, to: []f32, flow
 				quad.more[k] = {dir.x, dir.y, 1, -3 if cu == 1 && cv == 1 else -2}
 			}
 			append(&rivers.falls, quad)
+		}
+
+		// Tier 1 curved 3D bowed waterfall ribbon + secondary parallax veil (tall falls > 5 m)
+		// + circular multi-ring impact foam (stored in `rivers.falls_curved` + `rivers.falls_ranges`).
+		fr := Fall_Range{drop_index = drop_idx, height = h, design_q = q}
+		fr.sheet_first = u32(len(rivers.falls_curved))
+		COLS :: 4   // 4 columns across lip width -> smooth cylindrical arc bowed outward by +0.25*lip*(1 - u^2)
+		bow_point :: proc(center, dir, side: [2]f32, y, w, lip, bow_scale, extra_out, u: f32) -> [3]f32 {
+			bow := (0.25*lip*(1 - u*u))*bow_scale + extra_out
+			p := center + side*(w*u) + dir*bow
+			return {p.x, y, p.y}
+		}
+		prev_row: [COLS + 1][3]f32
+		for col in 0..=COLS {
+			u := -1 + 2*f32(col)/f32(COLS)
+			prev_row[col] = bow_point(back, dir, side, top + 0.05, wide, lip, 0.25, 0, u)
+		}
+		prev_age := -1.6/v
+		for r in 0..=ROWS {
+			t := fall*f32(r)/ROWS
+			c, y := start + dir*v*t, top + 0.05 - 4.9*t*t
+			w := wide + min(0.04*(top - y), lip + 0.5)
+			bow_s := smoothstep(-0.2, 0.35, t/max(fall, 0.1))
+			cur_row: [COLS + 1][3]f32
+			for col in 0..=COLS {
+				u := -1 + 2*f32(col)/f32(COLS)
+				cur_row[col] = bow_point(c, dir, side, y, w, lip, 0.35 + 0.65*bow_s, 0, u)
+			}
+			for col in 0..<COLS {
+				u0 := -1 + 2*f32(col)/f32(COLS)
+				u1 := -1 + 2*f32(col + 1)/f32(COLS)
+				sheet := Water_Quad{
+					p = {prev_row[col], prev_row[col + 1], cur_row[col], cur_row[col + 1]},
+					more = {
+						{u0, prev_age, wide, -4 - unit},
+						{u1, prev_age, wide, -4 - unit},
+						{u0, t,        wide, -4 - unit},
+						{u1, t,        wide, -4 - unit},
+					},
+				}
+				append(&rivers.falls_curved, sheet)
+			}
+			prev_row, prev_age = cur_row, t
+		}
+		fr.sheet_count = u32(len(rivers.falls_curved)) - fr.sheet_first
+
+		// Secondary offset parallax veil for tall falls (> 5 m) to give real 3D curtain volume.
+		fr.veil_first = u32(len(rivers.falls_curved))
+		if h > 5.0 {
+			VEIL_COLS :: 3
+			VEIL_ROWS :: 10
+			v_wide := wide*1.08 + 0.12
+			v_prev: [VEIL_COLS + 1][3]f32
+			for col in 0..=VEIL_COLS {
+				u := -1 + 2*f32(col)/f32(VEIL_COLS)
+				v_prev[col] = bow_point(start, dir, side, top + 0.02, v_wide, lip, 0.6, 0.22, u)
+			}
+			v_prev_age := f32(0)
+			for r in 1..=VEIL_ROWS {
+				t := fall*f32(r)/VEIL_ROWS
+				c, y := start + dir*(v*1.05)*t, top + 0.02 - 4.9*t*t
+				w := v_wide + min(0.06*(top - y), lip + 0.85)
+				v_cur: [VEIL_COLS + 1][3]f32
+				for col in 0..=VEIL_COLS {
+					u := -1 + 2*f32(col)/f32(VEIL_COLS)
+					v_cur[col] = bow_point(c, dir, side, y, w, lip, 1.0, 0.24 + 0.12*t/max(fall, 0.1), u)
+				}
+				for col in 0..<VEIL_COLS {
+					u0 := -1 + 2*f32(col)/f32(VEIL_COLS)
+					u1 := -1 + 2*f32(col + 1)/f32(VEIL_COLS)
+					veil := Water_Quad{
+						p = {v_prev[col], v_prev[col + 1], v_cur[col], v_cur[col + 1]},
+						more = {
+							{u0, v_prev_age, v_wide + 0.37, -4 - unit*0.45},
+							{u1, v_prev_age, v_wide + 0.37, -4 - unit*0.45},
+							{u0, t,          v_wide + 0.37, -4 - unit*0.45},
+							{u1, t,          v_wide + 0.37, -4 - unit*0.45},
+						},
+					}
+					append(&rivers.falls_curved, veil)
+				}
+				v_prev, v_prev_age = v_cur, t
+			}
+		}
+		fr.veil_count = u32(len(rivers.falls_curved)) - fr.veil_first
+
+		// Circular multi-ring impact foam (8 radial sectors x 2 rings -> no square corners).
+		fr.foam_first = u32(len(rivers.falls_curved))
+		SECTORS :: 8
+		r_mid := spread*0.48
+		r_out := spread*1.05
+		fy := foot + 0.06
+		for s_idx in 0..<SECTORS {
+			a0 := math.TAU*f32(s_idx)/f32(SECTORS)
+			a1 := math.TAU*f32(s_idx + 1)/f32(SECTORS)
+			d0 := dir*math.cos(a0) + side*math.sin(a0)
+			d1 := dir*math.cos(a1) + side*math.sin(a1)
+			p_ctr := [3]f32{at.x, fy, at.y}
+			p_m0 := [3]f32{at.x + d0.x*r_mid, fy, at.y + d0.y*r_mid}
+			p_m1 := [3]f32{at.x + d1.x*r_mid, fy, at.y + d1.y*r_mid}
+			p_o0 := [3]f32{at.x + d0.x*r_out, fy, at.y + d0.y*r_out}
+			p_o1 := [3]f32{at.x + d1.x*r_out, fy, at.y + d1.y*r_out}
+			// Inner core sector (degenerate apex quad: p0=p1=center, p2=m0, p3=m1)
+			append(&rivers.falls_curved, Water_Quad{
+				p = {p_ctr, p_ctr, p_m0, p_m1},
+				more = {
+					{dir.x, dir.y, 1, -3.0},
+					{dir.x, dir.y, 1, -3.0},
+					{d0.x,  d0.y,  1, -2.55},
+					{d1.x,  d1.y,  1, -2.55},
+				},
+			})
+			// Outer dissipating foam ring (m0, m1 -> o0, o1)
+			append(&rivers.falls_curved, Water_Quad{
+				p = {p_m0, p_m1, p_o0, p_o1},
+				more = {
+					{d0.x, d0.y, 1, -2.55},
+					{d1.x, d1.y, 1, -2.55},
+					{d0.x, d0.y, 1, -2.0},
+					{d1.x, d1.y, 1, -2.0},
+				},
+			})
+		}
+		fr.foam_count = u32(len(rivers.falls_curved)) - fr.foam_first
+		append(&rivers.falls_ranges, fr)
+	}
+}
+
+// Build live discharge-scaled curved waterfall quads from `r.falls_curved` using per-drop scales
+// (`scale = live_q / design_q` from `water_fall_discharge_scale`). Dry falls (`scale < 0.02`) are omitted.
+falls_build_live_quads :: proc(r: ^Rivers, scales: []f32, out: ^[dynamic]Water_Quad) {
+	for fr in r.falls_ranges {
+		s := scales[fr.drop_index] if int(fr.drop_index) < len(scales) else f32(1)
+		if s < 0.02 do continue
+		s = clamp(s, 0, 2.5)
+		// Scale primary curtain discharge density
+		for k in fr.sheet_first..<fr.sheet_first + fr.sheet_count {
+			q := r.falls_curved[k]
+			for &m in q.more {
+				unit := max(-m.w - 4.0, 0)
+				m.w = -4.0 - unit*s
+			}
+			append(out, q)
+		}
+		// Secondary veil fades out first when discharge drops
+		if s > 0.25 {
+			vs := smoothstep(0.25, 0.85, s)
+			for k in fr.veil_first..<fr.veil_first + fr.veil_count {
+				q := r.falls_curved[k]
+				for &m in q.more {
+					unit := max(-m.w - 4.0, 0)
+					m.w = -4.0 - unit*vs
+				}
+				append(out, q)
+			}
+		}
+		// Impact foam scales down smoothly with falling discharge
+		fs := smoothstep(0.02, 0.65, s)
+		for k in fr.foam_first..<fr.foam_first + fr.foam_count {
+			q := r.falls_curved[k]
+			for &m in q.more {
+				foam_a := max(-m.w - 2.0, 0)
+				m.w = -2.0 - foam_a*fs
+			}
+			append(out, q)
 		}
 	}
 }
@@ -770,6 +993,7 @@ River_Near :: struct {
 	gorge:  bool,  // in a fall's gorge
 	bed:    f32,   // half the width of the bed of stones round the channel
 	rise, former: f32,
+	seg_id: i32,     // segment index
 }
 
 // The nearest river to a point, judged from the water's edge, if one is within reach.
@@ -828,7 +1052,7 @@ river_near :: proc(x, z: f32) -> (r: River_Near, ok: bool) #no_bounds_check {
 				ab_len := math.sqrt(e.ab2)
 				lip := s.drop > 0.01 && (1 - t)*ab_len < 1.6
 				pool := s.pool*smoothstep(s.half_a*1.5, 0, t*ab_len)
-				r, ok = {d, half, math.lerp(s.bank_a, s.bank_b, t), side*math.lerp(s.bend_a, s.bend_b, t), lip, lip && s.drop > FALL_MIN, pool, s.gorge, math.lerp(s.bed_a, s.bed_b, t), math.lerp(s.rise_a, s.rise_b, t), r.former}, true
+				r, ok = {d, half, math.lerp(s.bank_a, s.bank_b, t), side*math.lerp(s.bend_a, s.bend_b, t), lip, lip && s.drop > FALL_MIN, pool, s.gorge, math.lerp(s.bed_a, s.bed_b, t), math.lerp(s.rise_a, s.rise_b, t), r.former, id}, true
 			}
 		}
 		return
@@ -863,10 +1087,36 @@ river_near :: proc(x, z: f32) -> (r: River_Near, ok: bool) #no_bounds_check {
 			ab_len := linalg.length(ab)
 			lip := s.drop > 0.01 && (1 - t)*ab_len < 1.6
 			pool := s.pool*smoothstep(s.half_a*1.5, 0, t*ab_len)
-			r, ok = {d, half, math.lerp(s.bank_a, s.bank_b, t), side*math.lerp(s.bend_a, s.bend_b, t), lip, lip && s.drop > FALL_MIN, pool, s.gorge, math.lerp(s.bed_a, s.bed_b, t), math.lerp(s.rise_a, s.rise_b, t), r.former}, true
+			r, ok = {d, half, math.lerp(s.bank_a, s.bank_b, t), side*math.lerp(s.bend_a, s.bend_b, t), lip, lip && s.drop > FALL_MIN, pool, s.gorge, math.lerp(s.bed_a, s.bed_b, t), math.lerp(s.rise_a, s.rise_b, t), r.former, id}, true
 		}
 	}
 	return
+}
+
+// Steady-state cross-channel parabolic velocity and unit discharge for initializing incoming
+// level-0 river chunks in dynamic equilibrium (zero surges at 120 m/s panning under D7).
+river_steady_velocity :: proc(x, z, depth: f32, flood := f32(0)) -> (vel: [2]f32, q_unit: f32, ok: bool) {
+	r, found := river_near(x, z)
+	if !found do return
+	edge := r.half*(1.2 + 0.6*max(r.inside, 0))
+	if r.d >= edge + 1.0 do return
+	// Only the solver needs current and slope. Keep terrain queries to a segment index.
+	seg := &rivers.segments[r.seg_id]
+	ab := seg.b - seg.a
+	seg_len := max(linalg.length(ab), 0.001)
+	slope := max(seg.bank_a - seg.bank_b, 0)/seg_len
+	q_eff := seg.flow*(1 + 0.35*flood)
+	q_unit = q_eff/max(2*r.half, 0.5)
+	h_eff := max(depth, 0.2)
+	// Cross-channel parabolic profile, calibrated against Manning velocity on local slope so
+	// fresh chunks enter near equilibrium without spilling undisturbed banks.
+	u_q := q_unit/h_eff
+	u_manning := (math.pow(h_eff, f32(2.0/3.0))*math.sqrt(max(slope, 1e-4)))/MANNING_N if slope > 1e-5 else u_q
+	u_center := clamp(min(max(u_q, 0.15), max(u_manning, u_q)*1.25), 0.0, WATER_U_MAX)
+	frac := clamp(r.d/max(edge, 0.5), 0, 1)
+	profile := max(1 - frac*frac, 0.15)
+	vel = ab/seg_len*(u_center*profile)
+	return vel, q_unit, true
 }
 
 // Cut a river into the ground at a point: a bed, banks rising to the bank top, the bed of stones

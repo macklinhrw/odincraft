@@ -285,6 +285,12 @@ main :: proc() {
 	g.uncapped = opt.uncapped
 	if !early_waited do islands_done(early, others[:soon])
 	water_init(&w.water, g.dev)
+	water_set_flood(&w.water, w.flood)
+	w.water.coastal_swash_enabled = opt.surf
+	swell_rad := math.to_radians(f32(home.region.shape.swell))
+	// Island bearings say where waves come from. Swash, spray and drifting foam travel away from it.
+	w.water.swell_dir = {-math.sin(swell_rad), math.cos(swell_rad)}
+	creatures_box_spray = false
 
 	clock := Clock{speed = 2 if opt.pace == 4 else max(opt.pace - 1, 0), paused = opt.pace == 0}
 	late_started := soon >= len(others) || (opt.shot != "" && opt.after == 0 && opt.bench == 0)
@@ -409,6 +415,7 @@ main :: proc() {
 		// The camera: the player's eye, or the view from above, and the point the world streams round.
 		eye, centre: [3]f64
 		yaw, pitch, fov: f32
+		prev_pos := p.pos
 		if afoot {
 			if filming {
 				movie_move(&movie, &p.pos, &p.yaw, opt.speed, opt.sweep)
@@ -431,9 +438,16 @@ main :: proc() {
 			yaw, fov = a.yaw, ABOVE_FOV
 		}
 		passed := clock_step(&clock, dt)   // the world's time this frame
+		// 1-frame-pipelined async SIMD SWE: join previous frame's off-thread batch -> S_read,
+		// load/edit chunks cleanly against S_read, then launch next frame's ticks into S_write
+		// while creatures_pose + render() read immutable S_read in parallel.
+		water_steps := water_begin_frame(&w.water, passed)
 		gpu_tick(&g)
 		world_update(w, &g, centre)
-		water_update(&w.water, &g, passed)
+		if afoot && !p.fly && passed > 0 && dt > 1e-4 {
+			vel_xz := [2]f32{f32((p.pos.x - prev_pos.x)/dt), f32((p.pos.z - prev_pos.z)/dt)}
+			water_emit_wade_impulse(&w.water, p.pos.xz, vel_xz)
+		}
 
 		// The block aimed at in first person, which can be broken and built on; from above, the block
 		// under the pointer, picked through the cut, and the box of blocks marked with it.
@@ -512,13 +526,17 @@ main :: proc() {
 			} else if seconds > 120 {
 				fmt.eprintln("video timed out waiting for the world to load")
 				break
-			} else if backlog > 0 {
+			} else if world_backlog(w) > 0 {
 				gpu_flush_standalone(&g)
 				free_all(context.temp_allocator)
 				sdl.Delay(1)
 				continue
 			}
 		}
+
+		// Launch next frame's fixed SWE ticks asynchronously onto the worker pool into S_write
+		// while creatures_pose and render() read immutable S_read (zero frame-thread water_step stall).
+		water_dispatch_async(&w.water, water_steps)
 
 		// The creatures' clock runs from the day and hour; a picture is taken `after` seconds into it, so two
 		// runs show the same animals, and two pictures with different `after` show them moved on.
@@ -528,8 +546,39 @@ main :: proc() {
 		near := eye if afoot else [3]f64{a.at.x, eye.y, a.at.z}
 		boxes := creatures_pose(near, posed, f32(passed), hour, opt.day, &w.water)
 		for &b in boxes do b.centre += {f32(near.x - eye.x), 0, f32(near.z - eye.z)}
+		// Render Lagrangian floating debris / supplies via g.box alongside creatures.
+		float_items := water_floating_items(&w.water)
+		all_boxes: [dynamic]Box
+		if len(float_items) > 0 {
+			has_float := false
+			for it in float_items do if it.active { has_float = true; break }
+			if has_float {
+				all_boxes = make([dynamic]Box, 0, len(boxes) + 32, context.temp_allocator)
+				append(&all_boxes, ..boxes)
+				for it in float_items {
+					if !it.active do continue
+					cy, sy := math.cos(it.yaw), math.sin(it.yaw)
+					r := max(it.radius, 0.15)
+					len_x := r*1.8 if it.kind == 0 else r
+					len_y := max(it.draft*1.3, 0.12)
+					top_col := f32(0x7c5838) if it.kind == 0 else f32(0x9b7444)
+					bot_col := f32(0x4b3420) if it.kind == 0 else f32(0x634828)
+					append(&all_boxes, Box{
+						centre = {f32(it.pos.x - eye.x), f32(it.pos.y - eye.y), f32(it.pos.z - eye.z)},
+						upper  = top_col,
+						x      = {cy*len_x, 0, sy*len_x},
+						under  = bot_col,
+						y      = {0, len_y, 0},
+						wet    = 0,
+						z      = {-sy*r, 0, cy*r},
+					})
+				}
+				boxes = all_boxes[:]
+			}
+		}
 		view := View {
-			eye = eye, yaw = yaw, pitch = pitch, hour = hour, day = opt.day, weather = opt.weather, seconds = f32(clock.seconds),
+			eye = eye, yaw = yaw, pitch = pitch, hour = hour, day = opt.day, weather = opt.weather,
+			seconds = f32(clock.seconds), clock_seconds = clock.seconds, dt = f32(passed), water_steps = water_steps, surf = opt.surf,
 			target = hit, has_target = aiming, crosshair = shot == "" && !filming, boxes = boxes,
 			fov = fov, focus = eye if afoot else a.at, above = !afoot, level = NO_CUT if afoot else above_level(&a), bare = !afoot && a.bare, has_mark = !afoot && a.marked,
 		}
@@ -636,13 +685,15 @@ main :: proc() {
 		fmt.printfln("travelled %.0f m to %.1f %.1f %.1f, ground %.1f", math.hypot(at.x - start.x, at.z - start.z), at.x, at.y, at.z, height_in_world(at.x, at.z, 1))
 	}
 	if opt.has_probe {
+		water_join_async(&w.water)
 		for z in opt.probe[1]..=opt.probe[3] {
 			for x in opt.probe[0]..=opt.probe[2] {
-				i := water_cell(x, z)
-				fmt.printfln("%d %d: ground %.0f  water %.2f deep%s", x, z, w.water.floor[i], w.water.depth[i], "  supplied" if w.water.hold[i] > w.water.floor[i] else "")
+				fl, dp, _, supplied := water_probe(&w.water, x, z)
+				fmt.printfln("%d %d: ground %.0f  water %.2f deep%s", x, z, fl, dp, "  supplied" if supplied else "")
 			}
 		}
 	}
+	water_destroy(&w.water, g.dev)
 	world_destroy(w)
 }
 

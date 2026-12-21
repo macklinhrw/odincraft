@@ -1,164 +1,817 @@
 package main
 
-import "base:intrinsics"
+import "base:builtin"
+import "core:hash"
 import "core:math"
+import "core:os"
 import "core:simd"
 import "core:slice"
+import "core:sync"
+import "core:thread"
 import sdl "vendor:sdl3"
 
-// Water near the player. Every column of the block volume holds a depth of water standing
-// on its ground. Each step, water crosses each edge from the higher surface to the lower,
-// faster the bigger the drop, so it runs downhill, settles level in hollows and pours
-// into anything dug beside it.
-//
-// The land's own water is where it comes from. A column the generator says is river is
-// held at the river's level, and a sea column at sea level, both ways. So a breached bank lets the river out and the river keeps coming,
-// while water with no supply behind it slowly sinks away.
-//
-// The columns live in a square window that wraps around: a column's place in the arrays
-// is its world position modulo the window, so the window follows the player without any
-// data moving. Chunks that are loaded own their part of it; the rest is wall.
+// Each loaded chunk has a static tile. Wet chunks also carry depth, momentum,
+// foam and turbidity in two banks. The renderer reads one while workers step
+// the other in 1/60 s ticks. Each worker gathers a one-cell halo and evaluates
+// the same four faces in the same order, independent of the thread count.
+// Underground water uses sparse spans in the same banks.
 
-WATER_N    :: 1024              // columns across the window
-WATER_SPAN :: WATER_N/CHUNK     // chunks across the window
-WATER_STEP :: 1.0/30            // seconds per step
-RUN        :: 1.8               // metres a second water runs down a drop of one in one: a front a walker can watch come
-DRY_UP     :: 0.004             // metres a second a puddle with no supply sinks away
-SHOWN      :: 0.015             // water shallower than this is not drawn
-CALM       :: [4]f32{0, 0, 10, 0}   // the corners of calm sea's quads (water_scan_chunk): still, deep and level
-WALL       :: 1e6
+WATER_N              :: 1024                // columns across the toroidal window
+WATER_SPAN           :: WATER_N / CHUNK     // 32 chunks across the window (1024 slots)
+WATER_SLOTS          :: WATER_SPAN * WATER_SPAN
+WATER_CELLS          :: CHUNK * CHUNK       // 1024 cells per chunk tile
+DT_SUB               :: 1.0 / 60.0          // fixed simulation substep (seconds of world time)
+WATER_MAX_CATCHUP    :: 6.0 * DT_SUB        // 6 substeps/frame max so 4x pace never drifts at 60 Hz
+WATER_GRAVITY        :: f32(9.81)
+WATER_H_EFF_MAX      :: f32(2.5)            // celerity cap depth (c <= 4.952 m/s, CFL <= 0.0193 s everywhere)
+WATER_U_MAX          :: f32(8.0)            // horizontal velocity cap (m/s)
+WATER_H_DRY          :: f32(1e-4)           // dry cell threshold (m)
+MANNING_N            :: f32(0.045)          // semi-implicit Manning bed roughness
+VORT_EPS             :: f32(0.15)           // mild vorticity confinement coefficient
+DRY_UP               :: f32(0.004)          // isolated puddle sink rate (m/s)
+SHOWN                :: f32(0.015)          // minimum visible depth (m)
+FALL_DROP_MIN        :: f32(1.5)            // drops > 1.5 m trigger ballistic lip-to-pool transfer
+PREISSMANN_ALPHA     :: f32(0.05)           // Preissmann virtual slot fraction for pressurized tunnels
+PREISSMANN_SUBSTEPS  :: 3                   // M_p = 3 -> dt_p = 1/180 s, Cr = 0.626 < 1.0
+PREISSMANN_H_EFF_MAX :: f32(2.5)
+PREISSMANN_U_MAX     :: f32(6.0)
+DARCY_K_PERM         :: f32(0.006)          // Darcy seepage rate (m/s per m head) on exposed .Passes rock
+MAX_FLOATING         :: 500                 // max Lagrangian floating debris / supply items
+MAX_IMPULSES         :: 256                 // wake / splash / fall impulse stamps per frame
+TILE_PAD             :: 16                  // 64-byte inter-array padding to prevent 4 KiB L1D set aliasing
+WALL                 :: f32(1e6)
 
-#assert(WATER_N % CHUNK == 0)
-#assert(CHUNK == 32)
+// Optical water palette types matching `src/water_textures.odin` and `docs/foundations/water.md` §4.
+Water_Type :: enum u8 {
+	Ocean   = 0,   // Open ocean
+	River   = 1,   // Clear river / coast
+	Karst   = 2,   // Karst / groundwater blue pool
+	Peat    = 3,   // Peat / bog / reed marsh
+	Silty   = 4,   // Silty / flood river
+	Glacial = 5,   // Glacial / cold melt
+}
 
-@(private="file")
-F4 :: #simd[4]f32
-@(private="file")
-F8 :: #simd[8]f32
-@(private="file")
-U8 :: #simd[8]u32
-@(private="file")
-B8 :: #simd[8]u8
+// Per-cell bit flags (exact layout for GPU `R8_UINT` `water_flags` texture).
+WF_WET        :: u8(1 << 0)   // depth > SHOWN
+WF_SEA        :: u8(1 << 1)   // sea column
+WF_STILL      :: u8(1 << 2)   // lake / pond (finite volume)
+WF_ROOF       :: u8(1 << 3)   // under rock roof
+WF_TYPE_SHIFT :: u8(4)        // bits 4..6 = Water_Type (0..5)
+WF_TYPE_MASK  :: u8(0x70)
+WF_SPRING     :: u8(1 << 7)   // interior spring source column
 
-@(private="file")
-EDGE_W :: u8(1 << 0)   // -X (lx = 0)
-@(private="file")
-EDGE_E :: u8(1 << 1)   // +X (lx = CHUNK - 1)
-@(private="file")
-EDGE_N :: u8(1 << 2)   // -Z (lz = 0)
-@(private="file")
-EDGE_S :: u8(1 << 3)   // +Z (lz = CHUNK - 1)
-
-// One piece of water surface: four corners, and at each corner how the water is moving,
-// how deep it is and how broken it is.
+// One piece of water surface: four corners, and at each corner flow, depth, and churn/roof/fall encoding.
 Water_Quad :: struct {
-	p:    [4][3]f32,   // x and z from the chunk's corner, y in the world
-	more: [4][4]f32,   // flow x and z in metres a second, depth, and 0 for level water to 1 for falling
+	p:    [4][3]f32,   // x and z from the chunk's corner (or packed origin), y in the world
+	more: [4][4]f32,   // flow x and z in metres a second, depth, and 0..1 churn (+2*quarters roof, or <0 falls)
 }
 #assert(size_of(Water_Quad) == 112)
 
-Water_Piece :: struct {
-	chunk: ^Chunk,
-	first: int,
-	count: int,
+// ---- Tier 2 Multi-Layer Underground Spans ---------------------------------------------------
+
+SPAN_PRESSURIZED :: u8(1 << 0)
+SPAN_SEEPING     :: u8(1 << 1)   // exposed .Passes rock face below local water table
+
+Extra_Span :: struct {
+	lx, lz:     u8,      // local column inside chunk (0..31)
+	flags:      u8,
+	water_type: u8,      // Water_Type
+	y_floor:    f32,     // cavern/tunnel floor elevation (m)
+	y_ceil:     f32,     // ceiling elevation (m); cavity height H_cav = y_ceil - y_floor
+	h:          f32,     // water depth (m); h > H_cav => pressurized Preissmann slot
+	qx, qz:     f32,     // discharge (m²/s)
+	seep_head:  f32,     // max(0, y_water_table - y_face) for .Passes seepage
+	foam:       f16,
+	turb:       f16,
+}
+
+// ---- Coupled Waterfall Parcels & Live Discharge Tracking ------------------------------------
+
+Fall_Parcel :: struct {
+	arrive_tick:  u64,
+	land_x:       i32,
+	land_z:       i32,
+	lip_x:        i32,
+	lip_z:        i32,
+	volume:       f32,
+	dir_x, dir_z: f32,
+	impact_speed: f32,
+}
+
+Fall_Tracker :: struct {
+	lip_cx, lip_cz: i32,
+	lip_x, lip_z:   i32,
+	smoothed_q:     f32,   // m³/s smoothed live discharge passing this lip cell
+	last_tick:      u64,
+}
+
+// ---- Floating Debris / Supplies & GPU Ripple Impulses ---------------------------------------
+
+Floating_Item :: struct {
+	active:  bool,
+	kind:    u16,
+	pos:     [3]f64,   // world position
+	vel:     [3]f32,   // m/s
+	yaw:     f32,
+	ang_vel: f32,
+	radius:  f32,
+	draft:   f32,
+}
+
+Water_Impulse_Kind :: enum u8 {
+	Wake_Dipole,
+	Splash,
+	Waterfall_Impact,
+	Swash_Break,
+}
+
+Water_Impulse :: struct {
+	pos:      [2]f32,   // world x, z
+	dir:      [2]f32,   // unit travel / impact direction
+	radius:   f32,      // footprint radius (m)
+	strength: f32,      // wave height impulse amplitude
+	kind:     Water_Impulse_Kind,
+}
+
+// ---- f64-Wrapped Shader Clock Phases (zero long-session f32 drift) --------------------------
+
+WATER_FFT_PERIOD  :: 256.0
+WATER_FLOW_PERIOD :: 1.8
+WATER_FALL_PERIOD :: 64.0
+GERSTNER_OMEGA    :: [8]f64{1.15, 1.48, 1.87, 2.31, 2.84, 3.45, 4.18, 5.05}
+
+Water_Clock_Phases :: struct {
+	fft_t:    f32,       // clock mod 256 s (<= 30 us ULP forever)
+	flow_t:   f32,       // clock mod 1.8 s (dual-phase flow)
+	fall_t:   f32,       // clock mod 64 s (waterfall strands)
+	gerstner: [8]f32,    // (omega_i * clock) mod 2pi (< 1e-6 rad error forever)
+}
+
+water_clock_phases :: proc(clock_seconds: f64) -> (p: Water_Clock_Phases) {
+	wrap :: #force_inline proc(x, period: f64) -> f32 {
+		r := math.mod(x, period)
+		if r < 0 do r += period
+		return f32(r)
+	}
+	p.fft_t = wrap(clock_seconds, WATER_FFT_PERIOD)
+	p.flow_t = wrap(clock_seconds, WATER_FLOW_PERIOD)
+	p.fall_t = wrap(clock_seconds, WATER_FALL_PERIOD)
+	omegas := GERSTNER_OMEGA
+	for i in 0..<8 do p.gerstner[i] = wrap(clock_seconds*omegas[i], math.TAU)
+	return
+}
+
+// ---- GPU Export Descriptors (Stage 2 `render-author`) ---------------------------------------
+
+Water_Tile_Upload :: struct {
+	slot:             i32,
+	cx, cz:           i32,
+	tx, tz:           u32,                   // toroidal texture origin: ((cx & 31)*32, (cz & 31)*32)
+	floor_dirty:      bool,                  // upload R32_FLOAT `floor_data`
+	dyn_dirty:        bool,                  // upload RGBA16F `dyn_data` + R8_UINT `flags_data`
+	wet_mask_changed: bool,                  // true only when a cell crossed SHOWN wet/dry threshold or newly loaded
+	calm:             bool,
+	wet:              bool,
+	floor_data:       ^[WATER_CELLS]f32,     // exact world elevation (R32_FLOAT)
+	dyn_data:         ^[WATER_CELLS][4]f16,  // (depth, vx, vz, packed_foam_turb) (RGBA16F)
+	flags_data:       ^[WATER_CELLS]u8,      // bit0=wet, bit1=sea, bit2=still, bit3=roof, bits4..6=type
+}
+
+Water_Sub_Upload :: struct {
+	slot:      i32,
+	cx, cz:    i32,
+	tx, tz:    u32,
+	has_wet:   bool,
+	sub_floor: [WATER_CELLS]f32,        // R32_FLOAT underground span floor near cut_level
+	sub_depth: [WATER_CELLS]f16,        // R16_FLOAT underground span depth
+}
+
+// Pack foam [0..1] and turbidity [0..1] into one IEEE-754 f16:
+//   turb_q = round(clamp(turb, 0, 1) * 15)  -> even integer 0, 2, ..., 30
+//   packed = f16(turb_q * 2 + clamp(foam, 0, 1))
+// When turb == 0, packed == foam directly at full 10-bit precision.
+// Unpack in Metal/GLSL:
+//   float turb = floor(packed * 0.5) / 15.0;
+//   float foam = saturate(packed - floor(packed * 0.5) * 2.0);
+water_pack_foam_turb :: #force_inline proc "contextless" (foam, turb: f32) -> f16 {
+	f := clamp(foam, 0, 1)
+	tq := math.round(clamp(turb, 0, 1)*15.0)
+	return f16(tq*2.0 + f)
+}
+
+water_unpack_foam_turb :: #force_inline proc "contextless" (packed: f16) -> (foam, turb: f32) {
+	v := max(f32(packed), 0)
+	t_bucket := math.floor(v*0.5)
+	turb = clamp(t_bucket/15.0, 0, 1)
+	foam = clamp(v - t_bucket*2.0, 0, 1)
+	return
+}
+
+// ---- Chunk-Tiled SoA Tiles & Double-Buffered Banks ------------------------------------------
+
+Water_Static_Tile :: struct {
+	cx, cz:      i32,
+	floor:       [WATER_CELLS]f32,
+	_pad0:       [TILE_PAD]f32,
+	hold:        [WATER_CELLS]f32,
+	_pad1:       [TILE_PAD]f32,
+	init_vx:     [WATER_CELLS]f16,
+	init_vz:     [WATER_CELLS]f16,
+	q_cap:       [WATER_CELLS]f16,
+	flags:       [WATER_CELLS]u8,
+	load_tick:   u64,
+	floor_dirty: bool,
+	has_swash:   bool,
+	swash_rows:  [CHUNK]u32, // one bit per exposed shallow sea column
+}
+
+Water_Dyn_Tile :: struct {
+	h:     [WATER_CELLS]f32,
+	_pad0: [TILE_PAD]f32,
+	qx:    [WATER_CELLS]f32,
+	_pad1: [TILE_PAD]f32,
+	qz:    [WATER_CELLS]f32,
+	foam:  [WATER_CELLS]f16,
+	turb:  [WATER_CELLS]f16,
+}
+
+Water_Gpu_Scratch :: struct {
+	dyn:   [WATER_CELLS][4]f16,
+	flags: [WATER_CELLS]u8,
+}
+
+Water_Bank :: struct {
+	tick:             u64,
+	tiles:            [WATER_SLOTS]^Water_Dyn_Tile,
+	extra_spans:      [WATER_SLOTS][dynamic]Extra_Span,
+	falls_queue:      [dynamic]Fall_Parcel,
+	fall_trackers:    [dynamic]Fall_Tracker,
+	impacts:          [dynamic]Water_Impulse,   // published with the completed batch
+	floating:         [MAX_FLOATING]Floating_Item,
+	floating_count:   int,
+	packed_sheets:    [dynamic]Water_Quad,
+	packed_sub_quads: [dynamic]Water_Quad,
+	sheets_origin:    [2]i32,
+	awake:            [WATER_SLOTS]bool,
+	wet:              [WATER_SLOTS]bool,
+	calm_flags:       [WATER_SLOTS]bool,
+	wake_edges:       [WATER_SLOTS]u8,       // bit0=-x, bit1=+x, bit2=-z, bit3=+z
+	slot_gpu_dirty:   [WATER_SLOTS]bool,     // true only when visual/flow state materially changed
+	slot_wet_toggled: [WATER_SLOTS]bool,     // true only when a cell crossed SHOWN wet/dry threshold
+	changed_slots:    [dynamic]i32,
+}
+
+// Canonical tick-boundary input event (sorted by (tick, cx, cz, cell_index, kind)).
+Water_Input_Kind :: enum u8 {
+	Refloor,
+	Add_Span,
+	Set_Depth,
+}
+
+Water_Input :: struct {
+	tick:       u64,
+	cx, cz:     i32,
+	cell_index: i32,
+	kind:       Water_Input_Kind,
+	floor:      f32,
+	ceil:       f32,
+	depth:      f32,
+	seep_head:  f32,
+	water_type: u8,
+	roofed:     bool,
+}
+
+// Per-worker stack-free 34x34 halo + face flux scratch (padded stride 40 for uniform 4-wide SIMD).
+H_STRIDE :: 40
+H_ROWS   :: 36
+H_SIZE   :: H_STRIDE * H_ROWS
+
+Water_Halo :: struct {
+	z, h, qx, qz, u, v: [H_SIZE]f32,
+	foam, turb:         [H_SIZE]f32,
+	// X-edges: 32 rows (lz = 0..31), 33 edges (ix = 0..32) padded to H_STRIDE
+	fx_Lh, fx_Lqn, fx_Lqt: [CHUNK * H_STRIDE]f32,
+	fx_Rh, fx_Rqn, fx_Rqt: [CHUNK * H_STRIDE]f32,
+	sx_L, sx_R:            [CHUNK * H_STRIDE]f32,
+	// Z-edges: 33 rows (iz = 0..32), 32 cols (lx = 0..31)
+	fz_Lh, fz_Lqn, fz_Lqt: [(CHUNK + 1) * CHUNK]f32,
+	fz_Rh, fz_Rqn, fz_Rqt: [(CHUNK + 1) * CHUNK]f32,
+	sz_L, sz_R:            [(CHUNK + 1) * CHUNK]f32,
+}
+
+Water_Work_Item :: struct {
+	slot: i32,
+	cx:   i32,
+	cz:   i32,
+}
+
+Water_Worker_Arg :: struct {
+	wt: ^Water,
+	id: int,
+}
+
+// Heap-allocated simulation runtime (keeps `Water` small ~14 KiB on the stack for fast compilation & zero-init).
+Water_Runtime :: struct {
+
+	gpu_dirty:        [WATER_SLOTS]bool,
+	wet_mask_changed: [WATER_SLOTS]bool,
+	sync_dirty:       [2][WATER_SLOTS]bool,
+	geom_dirty:       [WATER_SLOTS]bool,
+	geom_sheets:      [WATER_SLOTS][dynamic]Water_Quad,
+	geom_sub:         [WATER_SLOTS][dynamic]Water_Quad,
+	static_tiles:     [WATER_SLOTS]^Water_Static_Tile,
+	static_free:      [dynamic]^Water_Static_Tile,
+	dyn_free:         [dynamic]^Water_Dyn_Tile,
+	banks:            [2]Water_Bank,
+	read_idx:         int,
+	scratch_tiles:    [WATER_SLOTS]^Water_Dyn_Tile,
+	gpu_scratch:      [dynamic]Water_Gpu_Scratch,
+
+	// Wake / splash / fall impulse ring buffer (up to MAX_IMPULSES/frame for GPU 512^2 ripple PDE).
+	impulse_head:  int,
+	impulses:      [MAX_IMPULSES]Water_Impulse,
+	impulse_count: int,
+
+	// Async worker pool state (1-frame-pipelined stepping).
+	pool_started:       bool,
+	pool_quit:          bool,
+	pool_mutex:         sync.Mutex,
+	driver_wake:        sync.Cond,
+	worker_wake:        sync.Cond,
+	workers_done_cond:  sync.Cond,
+	done_cond:          sync.Cond,
+	threads:            [dynamic]^thread.Thread,
+	worker_args:        [dynamic]Water_Worker_Arg,
+	halos:              [dynamic]Water_Halo,
+	async_busy:         bool,
+	async_steps:        int,
+	async_completed:    bool,
+
+	// Per-tick parallel job descriptor shared across worker pool.
+	job_gen:            u64,
+	job_src:            ^Water_Bank,
+	job_dst:            ^Water_Bank,
+	job_work:           [dynamic]Water_Work_Item,
+	job_n_work:         int,
+	job_next:           int,
+	job_active_workers: int,
+	job_parcels:        [dynamic][dynamic]Fall_Parcel,
+	job_impulses:       [dynamic][dynamic]Water_Impulse,
+	job_changed:        [dynamic]bool,
+	job_wet_out:        [dynamic]bool,
+	job_calm_out:       [dynamic]bool,
+	job_wake_out:       [dynamic]bool,
+	job_wake_edges:     [dynamic]u8,
+	job_gpu_dirty:      [dynamic]bool,
+	job_wet_toggled:    [dynamic]bool,
 }
 
 Water :: struct {
-	floor:          []f32,    // top of the ground in each column; WALL where no chunk is loaded
-	depth:          []f32,
-	hold:           []f32,    // level of the river or sea the generator put here, or NO_WATER
-	sea:            []bool,
-	still:          []bool,   // a lake or pond: it starts full and is neither topped up nor dried, so a breach drains it
-	roof:           []bool,   // under a roof of rock, where the sky is not mirrored
-	flow_x, flow_z: []f32,    // depth that crossed to the +x and +z neighbour in the last step
-	before, shown:  []f32,    // depth a step ago, and when the surface was last built
-	chunks:         [WATER_SPAN*WATER_SPAN]^Chunk,   // the chunk loaded in each square of the window
-	awake:          [WATER_SPAN*WATER_SPAN]bool,     // something is still moving here
-	wet:            [WATER_SPAN*WATER_SPAN]bool,     // there is water here
-	wet_rows:       [WATER_SPAN*WATER_SPAN]u32,      // bit lz: row lz may have depth > 0, before != 0, or standing > 0
-	flow_rows:      [WATER_SPAN*WATER_SPAN]u32,      // bit lz: row lz may have non-zero flow_x or flow_z
-	shown_rows:     [WATER_SPAN*WATER_SPAN]u32,      // bit lz: row lz may have non-zero shown depth
-	has_sea:        [WATER_SPAN*WATER_SPAN]bool,     // chunk contains at least one sea column
-	has_still:      [WATER_SPAN*WATER_SPAN]bool,     // chunk contains at least one still (lake/pond) column
-	all_sea:        [WATER_SPAN*WATER_SPAN]bool,     // every column is deep unroofed sea (candidate for all_calm)
-	calm_rest:      [WATER_SPAN*WATER_SPAN]bool,     // verified all-calm sea chunk at rest, unedited since scan
-	stale:          [WATER_SPAN*WATER_SPAN]bool,     // the surface no longer matches the water
-	refresh:        [WATER_SPAN*WATER_SPAN]bool,     // rebuild after first solving newly opened edges
-	unbuilt:        [WATER_SPAN*WATER_SPAN]bool,     // loaded, and its surface has not been built yet
-	turn:           int,      // where the next round of rebuilding starts
-	behind:         f64,      // seconds of stepping owed
-	mask:           ^sdl.GPUTexture,   // which squares have simulated water drawn, for the far water to give way to
-	mask_stale:     bool,
-	ver:            int,               // incremented whenever any water/plant GPU span or calm state changes
-	quad_scratch:   [dynamic]Water_Quad,
-	piece_scratch:  [dynamic]Water_Piece,
-	work_scratch:   [dynamic]^Chunk,
-	moved_scratch:  [dynamic]u32,
-	edge_scratch:   [dynamic]u8,
+	ver: int, // invalidate paused creature poses when the readable water changes
+	// Legacy compatibility slices (kept nil = 0 B during runtime; allows existing unit tests
+	// like forest_test.odin to construct synthetic `Water{depth=..., roof=...}` untouched).
+	floor:      []f32,
+	depth:      []f32,
+	hold:       []f32,
+	roof:       []bool,
+
+	// Chunk tracking (kept compatible with render.odin, world.odin, main.odin, render_test.odin).
+	chunks:     [WATER_SLOTS]^Chunk,
+	awake:      [WATER_SLOTS]bool,
+	wet:        [WATER_SLOTS]bool,
+	stale:      [WATER_SLOTS]bool,
+	refresh:    [WATER_SLOTS]bool,
+	unbuilt:    [WATER_SLOTS]bool,
+	behind:     f64,
+	mask:       ^sdl.GPUTexture,
+	mask_stale: bool,
+
+	// Simulation parameters & toggles.
+	initialized:           bool,
+	num_threads:           int,      // configurable worker count (default up to 4)
+	flood_pulse:           f32,      // seasonal flood multiplier (0..1)
+	coastal_swash_enabled: bool,     // toggleable wave-forced nearshore SWE swash (owner-gated)
+	swell_dir:             [2]f32,   // unit wave propagation direction
+	swell_amp:             f32,      // coastal swell amplitude (m)
+	swell_wavelength:      f32,      // coastal swell wavelength (m)
+	swell_period:          f32,      // coastal swell period (s)
+
+	// Canonical input queue (committed sorted at tick boundary).
+	inputs: [dynamic]Water_Input,
+
+	// Heap-allocated tiled simulation runtime (`water_init` / `water_destroy`).
+	rt: ^Water_Runtime,
 }
 
-water_cell :: #force_inline proc(x, z: i32) -> int {
+// ---- Indexing Helpers -----------------------------------------------------------------------
+
+water_cell :: #force_inline proc "contextless" (x, z: i32) -> int {
 	return int(x & (WATER_N - 1)) + int(z & (WATER_N - 1))*WATER_N
 }
 
-water_slot :: #force_inline proc(cx, cz: i32) -> int {
+water_slot :: #force_inline proc "contextless" (cx, cz: i32) -> int {
 	return int(cx & (WATER_SPAN - 1)) + int(cz & (WATER_SPAN - 1))*WATER_SPAN
 }
 
-@(private="file")
-load_f8 :: #force_inline proc(s: []f32, idx: int) -> F8 {
-	return intrinsics.unaligned_load((^F8)(&s[idx]))
+water_local :: #force_inline proc "contextless" (lx, lz: i32) -> int {
+	return int(lx) + int(lz)*CHUNK
 }
 
 @(private="file")
-store_f8 :: #force_inline proc(s: []f32, idx: int, v: F8) {
-	intrinsics.unaligned_store((^F8)(&s[idx]), v)
+water_read_bank :: #force_inline proc(wt: ^Water) -> ^Water_Bank {
+	return &wt.rt.banks[wt.rt.read_idx]
 }
 
 @(private="file")
-load_b8_mask :: #force_inline proc(s: []bool, idx: int) -> U8 {
-	b := intrinsics.unaligned_load((^B8)(&s[idx]))
-	return simd.lanes_ne(cast(U8)b, U8(0))
+water_write_bank :: #force_inline proc(wt: ^Water) -> ^Water_Bank {
+	return &wt.rt.banks[1 - wt.rt.read_idx]
 }
 
 @(private="file")
-mask8_bits :: #force_inline proc(m: U8) -> u32 {
-	when ODIN_ARCH == .arm64 {
-		return simd.reduce_add_bisect(simd.bit_and(m, U8{1, 2, 4, 8, 16, 32, 64, 128}))
-	} else {
-		return u32(transmute(u8)simd.extract_msbs(m))
+alloc_static_tile :: proc(wt: ^Water) -> ^Water_Static_Tile {
+	if n := len(wt.rt.static_free); n > 0 {
+		t := wt.rt.static_free[n - 1]
+		builtin.resize(&wt.rt.static_free, n - 1)
+		t^ = {}
+		return t
 	}
+	return new(Water_Static_Tile)
 }
 
+@(private="file")
+free_static_tile :: proc(wt: ^Water, t: ^Water_Static_Tile) {
+	if t != nil do append(&wt.rt.static_free, t)
+}
+
+@(private="file")
+alloc_dyn_tile :: proc(wt: ^Water) -> ^Water_Dyn_Tile {
+	if n := len(wt.rt.dyn_free); n > 0 {
+		t := wt.rt.dyn_free[n - 1]
+		builtin.resize(&wt.rt.dyn_free, n - 1)
+		t^ = {}
+		return t
+	}
+	return new(Water_Dyn_Tile)
+}
+
+@(private="file")
+free_dyn_tile :: proc(wt: ^Water, t: ^Water_Dyn_Tile) {
+	if t != nil do append(&wt.rt.dyn_free, t)
+}
+
+@(private="file")
+ensure_dyn_tile :: proc(wt: ^Water, bank: ^Water_Bank, s: int) -> ^Water_Dyn_Tile {
+	if bank.tiles[s] == nil do bank.tiles[s] = alloc_dyn_tile(wt)
+	return bank.tiles[s]
+}
+
+// ---- Initialization & Teardown --------------------------------------------------------------
+
+// Initialize `Water`. Pass `dev = nil` for headless / unit test initialization (zero GPU objects).
 water_init :: proc(wt: ^Water, dev: ^sdl.GPUDevice) {
-	n :: WATER_N*WATER_N
-	// Stagger the 4 MB arrays by 256 bytes (4 cache lines) so rows at the same
-	// 4 KB page offset across arrays do not contend for the same L1 cache sets
-	// or trigger 4K aliasing stalls.
-	S :: 64
-	fbuf := make([]f32, 7*n + 6*S)
-	wt.floor  = fbuf[0*n + 0*S : 1*n + 0*S]
-	wt.depth  = fbuf[1*n + 1*S : 2*n + 1*S]
-	wt.hold   = fbuf[2*n + 2*S : 3*n + 2*S]
-	wt.flow_x = fbuf[3*n + 3*S : 4*n + 3*S]
-	wt.flow_z = fbuf[4*n + 4*S : 5*n + 4*S]
-	wt.before = fbuf[5*n + 5*S : 6*n + 5*S]
-	wt.shown  = fbuf[6*n + 6*S : 7*n + 6*S]
-	bbuf := make([]bool, 3*n + 2*256)
-	wt.sea   = bbuf[0*n + 0*256 : 1*n + 0*256]
-	wt.still = bbuf[1*n + 1*256 : 2*n + 1*256]
-	wt.roof  = bbuf[2*n + 2*256 : 3*n + 2*256]
-	slice.fill(wt.floor, WALL)
+	if wt.rt == nil do wt.rt = new(Water_Runtime)
+	wt.initialized = true
+	if wt.num_threads <= 0 {
+		wt.num_threads = clamp(os.get_processor_core_count()/2, 1, 4)
+	}
+	if wt.swell_dir == {} do wt.swell_dir = {0.7071, 0.7071}
+	if wt.swell_amp == 0 do wt.swell_amp = 0.28
+	if wt.swell_wavelength == 0 do wt.swell_wavelength = 24.0
+	if wt.swell_period == 0 do wt.swell_period = 4.2
+	if len(wt.rt.halos) == 0 {
+		builtin.resize(&wt.rt.halos, max(wt.num_threads, 1) + 1)
+	}
+	wt.mask_stale = true
+
+	if dev == nil do return
+
 	wt.mask = sdl.CreateGPUTexture(dev, {
 		type = .D2, format = .R8_UNORM, usage = {.SAMPLER},
 		width = WATER_SPAN, height = WATER_SPAN, layer_count_or_depth = 1, num_levels = 1,
 	})
-	wt.mask_stale = true
 }
 
+water_destroy :: proc(wt: ^Water, dev: ^sdl.GPUDevice = nil) {
+	if wt.mask != nil {
+		sdl.ReleaseGPUTexture(dev, wt.mask)
+		wt.mask = nil
+	}
+	if wt.rt == nil {
+		delete(wt.inputs)
+		return
+	}
+	water_join_async(wt)
+	if wt.rt.pool_started {
+		sync.lock(&wt.rt.pool_mutex)
+		wt.rt.pool_quit = true
+		sync.unlock(&wt.rt.pool_mutex)
+		sync.cond_broadcast(&wt.rt.driver_wake)
+		sync.cond_broadcast(&wt.rt.worker_wake)
+		for t in wt.rt.threads do thread.join(t)
+		delete(wt.rt.threads)
+		delete(wt.rt.worker_args)
+		wt.rt.pool_started = false
+		wt.rt.pool_quit = false
+	}
+	for s in 0..<WATER_SLOTS {
+		if wt.rt.static_tiles[s] != nil { free(wt.rt.static_tiles[s]); wt.rt.static_tiles[s] = nil }
+		if wt.rt.scratch_tiles[s] != nil { free(wt.rt.scratch_tiles[s]); wt.rt.scratch_tiles[s] = nil }
+		for b in 0..<2 {
+			if wt.rt.banks[b].tiles[s] != nil { free(wt.rt.banks[b].tiles[s]); wt.rt.banks[b].tiles[s] = nil }
+			delete(wt.rt.banks[b].extra_spans[s])
+		}
+	}
+	for t in wt.rt.static_free do free(t)
+	for t in wt.rt.dyn_free do free(t)
+	delete(wt.rt.static_free)
+	delete(wt.rt.dyn_free)
+	for b in 0..<2 {
+		delete(wt.rt.banks[b].impacts)
+		delete(wt.rt.banks[b].falls_queue)
+		delete(wt.rt.banks[b].fall_trackers)
+		delete(wt.rt.banks[b].packed_sheets)
+		delete(wt.rt.banks[b].packed_sub_quads)
+		delete(wt.rt.banks[b].changed_slots)
+	}
+	for s in 0..<WATER_SLOTS {
+		delete(wt.rt.geom_sheets[s])
+		delete(wt.rt.geom_sub[s])
+	}
+	delete(wt.rt.gpu_scratch)
+	delete(wt.inputs)
+	delete(wt.rt.halos)
+	delete(wt.rt.job_work)
+	for &p in wt.rt.job_parcels do delete(p)
+	delete(wt.rt.job_parcels)
+	for &im in wt.rt.job_impulses do delete(im)
+	delete(wt.rt.job_impulses)
+	delete(wt.rt.job_changed)
+	delete(wt.rt.job_wet_out)
+	delete(wt.rt.job_calm_out)
+	delete(wt.rt.job_wake_out)
+	delete(wt.rt.job_wake_edges)
+	delete(wt.rt.job_gpu_dirty)
+	delete(wt.rt.job_wet_toggled)
+	free(wt.rt)
+	wt.rt = nil
+	wt.initialized = false
+}
+
+water_set_flood :: proc(wt: ^Water, flood: f32) {
+	wt.flood_pulse = clamp(flood, 0, 2)
+}
+
+// ---- Worker Pool (1-Frame-Pipelined Async Stepping) -----------------------------------------
+
+@(private="file")
+water_ensure_pool :: proc(wt: ^Water) {
+	if wt.rt.pool_started do return
+	n := max(wt.num_threads, 1)
+	if len(wt.rt.halos) < n + 1 do builtin.resize(&wt.rt.halos, n + 1)
+	wt.rt.worker_args = make([dynamic]Water_Worker_Arg, n)
+	wt.rt.threads = make([dynamic]^thread.Thread, n)
+	wt.rt.pool_started = true
+	for i in 0..<n {
+		wt.rt.worker_args[i] = Water_Worker_Arg{wt = wt, id = i}
+		if i == 0 {
+			wt.rt.threads[i] = thread.create_and_start_with_poly_data(&wt.rt.worker_args[i], water_driver_thread)
+		} else {
+			wt.rt.threads[i] = thread.create_and_start_with_poly_data(&wt.rt.worker_args[i], water_helper_thread)
+		}
+	}
+}
+
+@(private="file")
+water_driver_thread :: proc(arg: ^Water_Worker_Arg) {
+	wt := arg.wt
+	for {
+		sync.lock(&wt.rt.pool_mutex)
+		for !wt.rt.async_busy && !wt.rt.pool_quit do sync.cond_wait(&wt.rt.driver_wake, &wt.rt.pool_mutex)
+		if wt.rt.pool_quit {
+			sync.unlock(&wt.rt.pool_mutex)
+			return
+		}
+		steps := wt.rt.async_steps
+		sync.unlock(&wt.rt.pool_mutex)
+
+		dst := water_write_bank(wt)
+		for _ in 0..<steps {
+			water_exec_tick(wt, dst, true)
+		}
+		water_build_packed_geometry(wt, dst)
+		free_all(context.temp_allocator)
+
+		sync.lock(&wt.rt.pool_mutex)
+		wt.rt.async_busy = false
+		wt.rt.async_completed = true
+		sync.unlock(&wt.rt.pool_mutex)
+		sync.cond_broadcast(&wt.rt.done_cond)
+	}
+}
+
+@(private="file")
+water_helper_thread :: proc(arg: ^Water_Worker_Arg) {
+	wt, id := arg.wt, arg.id
+	seen_gen: u64 = 0
+	for {
+		sync.lock(&wt.rt.pool_mutex)
+		for wt.rt.job_gen == seen_gen && !wt.rt.pool_quit do sync.cond_wait(&wt.rt.worker_wake, &wt.rt.pool_mutex)
+		if wt.rt.pool_quit {
+			sync.unlock(&wt.rt.pool_mutex)
+			return
+		}
+		seen_gen = wt.rt.job_gen
+		src, dst := wt.rt.job_src, wt.rt.job_dst
+		n_work := wt.rt.job_n_work
+		sync.unlock(&wt.rt.pool_mutex)
+
+		water_run_worker_chunks(wt, src, dst, n_work, id)
+		free_all(context.temp_allocator)
+
+		// Strict completion barrier: signal driver only after exiting water_run_worker_chunks!
+		sync.lock(&wt.rt.pool_mutex)
+		wt.rt.job_active_workers -= 1
+		if wt.rt.job_active_workers == 0 do sync.cond_signal(&wt.rt.workers_done_cond)
+		sync.unlock(&wt.rt.pool_mutex)
+	}
+}
+
+@(private="file")
+water_run_worker_chunks :: proc(wt: ^Water, src, dst: ^Water_Bank, n_work, worker_id: int) {
+	halo := &wt.rt.halos[worker_id]
+	for {
+		idx := sync.atomic_add(&wt.rt.job_next, 1)
+		if idx >= n_work do break
+		water_step_chunk_simd(wt, src, dst, idx, halo)
+	}
+}
+
+@(private="file")
+water_wake_edges :: proc(wt: ^Water, bank: ^Water_Bank, cx, cz: i32, edges: u8, mirror_wt: bool) {
+	wake_one :: #force_inline proc(wt: ^Water, bank: ^Water_Bank, ncx, ncz: i32, mirror_wt: bool) {
+		ns := water_slot(ncx, ncz)
+		bank.awake[ns] = true
+		if mirror_wt do wt.awake[ns] = true
+	}
+	if edges & 1 != 0 do wake_one(wt, bank, cx - 1, cz, mirror_wt)
+	if edges & 2 != 0 do wake_one(wt, bank, cx + 1, cz, mirror_wt)
+	if edges & 4 != 0 do wake_one(wt, bank, cx, cz - 1, mirror_wt)
+	if edges & 8 != 0 do wake_one(wt, bank, cx, cz + 1, mirror_wt)
+	if (edges & 5) == 5 do wake_one(wt, bank, cx - 1, cz - 1, mirror_wt)
+	if (edges & 6) == 6 do wake_one(wt, bank, cx + 1, cz - 1, mirror_wt)
+	if (edges & 9) == 9 do wake_one(wt, bank, cx - 1, cz + 1, mirror_wt)
+	if (edges & 10) == 10 do wake_one(wt, bank, cx + 1, cz + 1, mirror_wt)
+}
+
+@(private="file")
+water_finish_batch_swap :: proc(wt: ^Water) {
+	wt.ver += 1
+	wt.rt.read_idx = 1 - wt.rt.read_idx
+	rb := water_read_bank(wt)
+	for imp in rb.impacts do water_push_impulse(wt, imp)
+	for s in rb.changed_slots {
+		wt.awake[s] = rb.awake[s]
+		wt.wet[s] = rb.wet[s]
+		if rb.slot_gpu_dirty[s] || (wt.refresh[s] && rb.wet[s]) {
+			wt.rt.gpu_dirty[s] = true
+			wt.stale[s] = true
+		}
+		if rb.slot_wet_toggled[s] {
+			wt.rt.wet_mask_changed[s] = true
+		}
+		wt.refresh[s] = false
+	}
+	// Edge-only neighbor waking for still-awake chunks (keeps calm deep sea & quiet neighbors asleep).
+	for s in rb.changed_slots {
+		if rb.awake[s] && rb.wake_edges[s] != 0 && wt.rt.static_tiles[s] != nil {
+			st := wt.rt.static_tiles[s]
+			water_wake_edges(wt, rb, st.cx, st.cz, rb.wake_edges[s], true)
+		}
+	}
+}
+
+// Wait for any in-flight async water batch to finish.
+water_join_async :: proc(wt: ^Water) {
+	if wt.rt == nil || !wt.rt.pool_started do return
+	sync.lock(&wt.rt.pool_mutex)
+	for wt.rt.async_busy do sync.cond_wait(&wt.rt.done_cond, &wt.rt.pool_mutex)
+	completed := wt.rt.async_completed
+	wt.rt.async_completed = false
+	sync.unlock(&wt.rt.pool_mutex)
+
+	if completed {
+		water_finish_batch_swap(wt)
+	}
+}
+
+// Sync boundary at the start of frame N: joins previous async batch, commits canonically sorted
+// inputs into `S_read`, advances `wt.behind` (capped at 6 * DT_SUB), and returns ticks to step.
+water_begin_frame :: proc(wt: ^Water, dt: f64) -> (steps: int) {
+	if !wt.initialized do water_init(wt, nil)
+	water_join_async(wt)
+	water_commit_inputs(wt)
+	wt.behind = min(wt.behind + max(dt, 0), WATER_MAX_CATCHUP)
+	steps = int(wt.behind / DT_SUB)
+	wt.behind -= f64(steps) * DT_SUB
+	return
+}
+
+// Copy changed tiles from immutable `S_read` into `S_write` and launch `steps` ticks off-thread.
+water_dispatch_async :: proc(wt: ^Water, steps: int) {
+	if steps <= 0 do return
+	if !wt.initialized do water_init(wt, nil)
+	water_join_async(wt)
+	water_sync_read_to_write(wt)
+	if wt.num_threads <= 1 {
+		// Single-threaded synchronous fallback when explicitly configured with 1 thread.
+		dst := water_write_bank(wt)
+		for _ in 0..<steps do water_exec_tick(wt, dst, false)
+		water_build_packed_geometry(wt, dst)
+		water_finish_batch_swap(wt)
+		return
+	}
+	water_ensure_pool(wt)
+	sync.lock(&wt.rt.pool_mutex)
+	wt.rt.async_steps = steps
+	wt.rt.async_busy = true
+	wt.rt.async_completed = false
+	sync.unlock(&wt.rt.pool_mutex)
+	sync.cond_signal(&wt.rt.driver_wake)
+}
+
+// Deterministic synchronous single-tick step for headless simulation & unit tests.
+// Produces bit-for-bit identical results across 1 and N threads.
+water_step_sync_tick :: proc(wt: ^Water) {
+	if !wt.initialized do water_init(wt, nil)
+	water_join_async(wt)
+	water_commit_inputs(wt)
+	water_sync_read_to_write(wt)
+	dst := water_write_bank(wt)
+	use_pool := wt.num_threads > 1
+	if use_pool do water_ensure_pool(wt)
+	water_exec_tick(wt, dst, use_pool)
+	water_build_packed_geometry(wt, dst)
+	water_finish_batch_swap(wt)
+}
+
+@(private="file")
+water_mark_geom_dirty :: proc(wt: ^Water, cx, cz: i32) {
+	wt.rt.geom_dirty[water_slot(cx, cz)] = true
+	wt.rt.geom_dirty[water_slot(cx - 1, cz)] = true
+	wt.rt.geom_dirty[water_slot(cx + 1, cz)] = true
+	wt.rt.geom_dirty[water_slot(cx, cz - 1)] = true
+	wt.rt.geom_dirty[water_slot(cx, cz + 1)] = true
+}
+
+@(private="file")
+water_sync_read_to_write :: proc(wt: ^Water) {
+	w_idx := 1 - wt.rt.read_idx
+	rb, wb := water_read_bank(wt), water_write_bank(wt)
+	wb.tick = rb.tick
+	wb.awake = rb.awake
+	wb.wet = rb.wet
+	wb.calm_flags = rb.calm_flags
+	wb.wake_edges = {}
+	wb.slot_gpu_dirty = {}
+	wb.slot_wet_toggled = {}
+	wb.floating = rb.floating
+	wb.floating_count = rb.floating_count
+	wb.sheets_origin = rb.sheets_origin
+
+	clear(&wb.impacts)
+	clear(&wb.falls_queue)
+	append(&wb.falls_queue, ..rb.falls_queue[:])
+	clear(&wb.fall_trackers)
+	append(&wb.fall_trackers, ..rb.fall_trackers[:])
+	clear(&wb.changed_slots)
+
+	// Incremental sync: copy ONLY slots dirtied since this bank was last synced (4 MB -> ~150 KB!).
+	dirty := &wt.rt.sync_dirty[w_idx]
+	for s in 0..<WATER_SLOTS {
+		if !dirty[s] do continue
+		dirty[s] = false
+		if rb.tiles[s] == nil {
+			if wb.tiles[s] != nil {
+				free_dyn_tile(wt, wb.tiles[s])
+				wb.tiles[s] = nil
+			}
+		} else {
+			if wb.tiles[s] == nil do wb.tiles[s] = alloc_dyn_tile(wt)
+			wb.tiles[s]^ = rb.tiles[s]^
+		}
+		if len(rb.extra_spans[s]) > 0 {
+			clear(&wb.extra_spans[s])
+			append(&wb.extra_spans[s], ..rb.extra_spans[s][:])
+		} else if len(wb.extra_spans[s]) > 0 {
+			clear(&wb.extra_spans[s])
+		}
+	}
+}
+
+// ---- Floor, Multi-Layer Spans & Chunk Lifecycle ---------------------------------------------
+
 // Top of the ground in a column of a chunk's blocks: the highest block that is not part
-// of a tree, or where the sea or a cave stream runs under rock, the floor beneath it. Water lies on
-// this, and under any crown.
+// of a tree, or where the sea or a cave stream runs under rock, the floor beneath it.
 column_floor :: proc(blocks: []Mat, h, y_base, x, z: i32, supply := f32(NO_WATER)) -> (floor: f32, roofed: bool) {
 	P2 :: P*P
 	col := int(x + 1) + int(z + 1)*P
@@ -180,192 +833,240 @@ column_floor :: proc(blocks: []Mat, h, y_base, x, z: i32, supply := f32(NO_WATER
 	return f32(y_base), false
 }
 
-water_wake :: proc(wt: ^Water, cx, cz: i32, changed := false) {
-	for dz in i32(-1)..=1 do for dx in i32(-1)..=1 {
-		s := water_slot(cx + dx, cz + dz)
-		if wt.chunks[s] == nil do continue
-		wt.awake[s] = true
-		if changed {
-			wt.refresh[s] = true
-			wt.calm_rest[s] = false
-			wt.all_sea[s] = false
+// Current authoritative simulation tick of immutable `S_read`.
+water_current_tick :: #force_inline proc(wt: ^Water) -> u64 {
+	return water_read_bank(wt).tick if wt.rt != nil else 0
+}
+
+// Scan a block column for subterranean enclosed air spans (bridges, culverts, caves, mines) below
+// Layer 0 and detect exposed `.Passes` permeable rock below the water table for Darcy seepage.
+water_scan_column_extra_spans :: proc(blocks: []Mat, h, y_base, lx, lz: i32, layer0_floor: f32, water_table_y: f32, out: ^[dynamic]Extra_Span) {
+	if len(blocks) == 0 || h <= 2 do return
+	at :: #force_inline proc(blocks: []Mat, x, y, z: i32) -> Mat { return blocks[int(x + 1) + int(z + 1)*P + int(y)*P*P] }
+	solid :: #force_inline proc(m: Mat) -> bool { return m != .Air && !is(m, PLANT_BLOCKS) }
+
+	// Walk downward below the Layer 0 solid cap looking for enclosed air cavities.
+	top_y := min(i32(math.floor(layer0_floor)) - 1 - y_base, h - 1)
+	if top_y <= 1 do return
+	y := top_y
+	for y >= 1 {
+		// Skip solid rock cap
+		for y >= 1 && solid(at(blocks, lx, y, lz)) do y -= 1
+		if y < 1 do break
+		ceil_ly := y + 1
+		// Walk down through air cavity
+		for y >= 0 && !solid(at(blocks, lx, y, lz)) do y -= 1
+		floor_ly := y + 1
+		if ceil_ly - floor_ly >= 1 {
+			yf := f32(y_base + floor_ly)
+			yc := f32(y_base + ceil_ly)
+			// Check exposed neighbor rock faces for `.Passes` permeability
+			passes := false
+			for yy in floor_ly..<ceil_ly {
+				for o in ([4][2]i32{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}) {
+					m := at(blocks, lx + o[0], yy, lz + o[1])
+					if is(m, PASSES) do passes = true
+				}
+			}
+			if floor_ly > 0 && is(at(blocks, lx, floor_ly - 1, lz), PASSES) do passes = true
+			if ceil_ly < h && is(at(blocks, lx, ceil_ly, lz), PASSES) do passes = true
+
+			seep := max(water_table_y - (yf + 0.5), 0) if passes && water_table_y > yf + 0.25 else f32(0)
+			flags := SPAN_SEEPING if seep > 0 else u8(0)
+			append(out, Extra_Span{
+				lx         = u8(lx),
+				lz         = u8(lz),
+				flags      = flags,
+				water_type = u8(Water_Type.Karst),
+				y_floor    = yf,
+				y_ceil     = yc,
+				h          = 0,
+				seep_head  = seep,
+			})
 		}
 	}
 }
 
-@(private="file")
-cell_calm_level :: #force_inline proc(wt: ^Water, j: int) -> bool {
-	f, d := wt.floor[j], wt.depth[j]
-	if d == 0 && f >= SEA_SURFACE do return true
-	return wt.sea[j] && d > SHOWN && !wt.roof[j] && abs(f + d - SEA_SURFACE) <= 0.001 && abs(wt.flow_x[j]) <= 1e-4 && abs(wt.flow_z[j]) <= 1e-4
+water_wake :: proc(wt: ^Water, cx, cz: i32, changed := false) {
+	rb := water_read_bank(wt) if wt.rt != nil else nil
+	for dz in i32(-1)..=1 do for dx in i32(-1)..=1 {
+		s := water_slot(cx + dx, cz + dz)
+		wt.awake[s] = true
+		if rb != nil do rb.awake[s] = true
+		wt.refresh[s] ||= changed
+	}
 }
 
-// Whether every cell on chunk (cx, cz)'s shared border or corner facing neighbour (cx+dx, cz+dz)
-// satisfies cell_calm_ok (the exact halo predicate of water_scan_chunk).
+// Classify a column's geological optical water type (0..5).
 @(private="file")
-chunk_border_calm_ok :: proc(wt: ^Water, cx, cz, dx, dz: i32) -> bool {
-	bx := int(cx & (WATER_SPAN - 1))*CHUNK
-	bz := int(cz & (WATER_SPAN - 1))*CHUNK
-	if dx != 0 && dz != 0 {
-		lx := 0 if dx < 0 else CHUNK - 1
-		lz := 0 if dz < 0 else CHUNK - 1
-		return cell_calm_ok(wt, (bz + lz)*WATER_N + bx + lx)
-	}
-	if dx != 0 {
-		lx := 0 if dx < 0 else CHUNK - 1
-		for lz in 0..<CHUNK do if !cell_calm_ok(wt, (bz + lz)*WATER_N + bx + lx) do return false
-		return true
-	}
-	lz := 0 if dz < 0 else CHUNK - 1
-	row := (bz + lz)*WATER_N + bx
-	for lx in 0..<CHUNK do if !cell_calm_ok(wt, row + lx) do return false
-	return true
-}
-
-// Whether every cell on chunk (cx, cz)'s shared cardinal border facing (cx+dx, cz+dz)
-// is calm-sea compatible AND produces zero net depth change with calm sea at SEA_SURFACE.
-@(private="file")
-chunk_border_calm_level :: proc(wt: ^Water, cx, cz, dx, dz: i32) -> bool {
-	bx := int(cx & (WATER_SPAN - 1))*CHUNK
-	bz := int(cz & (WATER_SPAN - 1))*CHUNK
-	if dx != 0 {
-		lx := 0 if dx < 0 else CHUNK - 1
-		for lz in 0..<CHUNK do if !cell_calm_level(wt, (bz + lz)*WATER_N + bx + lx) do return false
-		return true
-	}
-	lz := 0 if dz < 0 else CHUNK - 1
-	row := (bz + lz)*WATER_N + bx
-	for lx in 0..<CHUNK do if !cell_calm_level(wt, row + lx) do return false
-	return true
-}
-
-// Ground moved under a column. Water standing on ground that rose is pushed out.
-water_set_floor :: #force_inline proc(wt: ^Water, i: int, floor: f32) {
-	if floor > wt.floor[i] do wt.depth[i] = max(wt.depth[i] - (floor - wt.floor[i]), 0)
-	wt.floor[i] = floor
+classify_water_type :: proc(floor: f32, sea, roofed, spring: bool, bed_mat: Mat, flood: f32) -> Water_Type {
+	if sea do return .Ocean
+	if roofed || spring || bed_mat == .Limestone || bed_mat == .Reef || bed_mat == .Marble || bed_mat == .Chalk do return .Karst
+	if bed_mat == .Peat do return .Peat
+	if flood > 0.45 && (bed_mat == .Silt || bed_mat == .Red_Clay || bed_mat == .Mudstone_Gravel) do return .Silty
+	if floor > 450 || bed_mat == .Snow do return .Glacial
+	return .River
 }
 
 // A chunk has arrived, for the first time or rebuilt after an edit.
 water_load :: proc(wt: ^Water, c: ^Chunk, b: ^Built) {
-	cx, cz := c.key.x, c.key.z
-	s := water_slot(cx, cz)
+	wt.ver += 1
+	if !wt.initialized do water_init(wt, nil)
+	water_join_async(wt)
+	s := water_slot(c.key.x, c.key.z)
 	fresh := wt.chunks[s] != c
 	wt.chunks[s] = c
-	wt.calm_rest[s] = false
-	bx := int(cx & (WATER_SPAN - 1))*CHUNK
-	bz := int(cz & (WATER_SPAN - 1))*CHUNK
+
+	st := wt.rt.static_tiles[s]
+	if st == nil {
+		st = alloc_static_tile(wt)
+		wt.rt.static_tiles[s] = st
+	}
+	st.cx, st.cz = c.key.x, c.key.z
+	st.floor_dirty = true
+	rb := water_read_bank(wt)
 	if fresh {
-		wrows: u32
-		sea_any, still_any := U8(0), U8(0)
-		sea_calm_all := U8(0xFFFF_FFFF)
-		deep_v := F8(1.5)
-		zero := F8(0)
-		for lz in 0..<CHUNK {
-			row := (bz + lz)*WATER_N + bx
-			k := lz*CHUNK
-			copy(wt.floor[row:row + CHUNK], b.floor[k:k + CHUNK])
-			copy(wt.hold[row:row + CHUNK], b.hold[k:k + CHUNK])
-			copy(wt.sea[row:row + CHUNK], b.sea[k:k + CHUNK])
-			copy(wt.still[row:row + CHUNK], b.still[k:k + CHUNK])
-			copy(wt.roof[row:row + CHUNK], b.roof[k:k + CHUNK])
-			rm := U8(0)
-			for lx := 0; lx < CHUNK; lx += 8 {
-				d := simd.max(load_f8(b.hold, k + lx) - load_f8(b.floor, k + lx), zero)
-				rm = simd.bit_or(rm, simd.lanes_gt(d, zero))
-				sm := load_b8_mask(b.sea, k + lx)
-				sea_any = simd.bit_or(sea_any, sm)
-				still_any = simd.bit_or(still_any, load_b8_mask(b.still, k + lx))
-				roof_m := load_b8_mask(b.roof, k + lx)
-				sea_calm_all = simd.bit_and(sea_calm_all, simd.bit_and_not(simd.bit_and(sm, simd.lanes_ge(d, deep_v)), roof_m))
-				store_f8(wt.depth, row + lx, d)
-				store_f8(wt.before, row + lx, d)
-				store_f8(wt.shown, row + lx, zero)
-				store_f8(wt.flow_x, row + lx, zero)
-				store_f8(wt.flow_z, row + lx, zero)
-			}
-			if simd.reduce_or(rm) != 0 do wrows |= u32(1) << u32(lz)
+		st.has_swash, st.swash_rows = false, {}
+		st.load_tick = rb.tick
+	}
+	has_wet := false
+	for k in 0..<WATER_CELLS {
+		if b.hold[k] > b.floor[k] || b.sea[k] {
+			has_wet = true
+			break
 		}
-		wt.wet_rows[s] = wrows
-		wt.wet[s] = wrows != 0
-		wt.has_sea[s] = simd.reduce_or(sea_any) != 0
-		wt.has_still[s] = simd.reduce_or(still_any) != 0
-		wt.flow_rows[s] = 0
-		wt.shown_rows[s] = 0
-		wt.mask_stale = true
+	}
 
-		all_sea_calm := simd.reduce_and(sea_calm_all) != 0
-		wt.all_sea[s] = all_sea_calm
-		if wrows == 0 {
-			// Fresh completely dry chunk: shown is already 0 and no water surface exists.
-			wt.unbuilt[s] = false
-			wt.stale[s] = false
-			wt.refresh[s] = false
-			need_self_wake := false
-			for dz in i32(-1)..=1 do for dx in i32(-1)..=1 {
-				if dx == 0 && dz == 0 do continue
-				ns := water_slot(cx + dx, cz + dz)
-				n := wt.chunks[ns]
-				if n == nil || !wt.wet[ns] do continue
-				cardinal := dx == 0 || dz == 0
-				if wt.calm_rest[ns] || (wt.unbuilt[ns] && wt.all_sea[ns]) {
-					ok := chunk_border_calm_level(wt, cx, cz, dx, dz) if cardinal else chunk_border_calm_ok(wt, cx, cz, dx, dz)
-					if ok do continue
-					wt.stale[ns] = true
-					wt.calm_rest[ns] = false
-				}
-				wt.awake[ns] = true
-				wt.refresh[ns] = true
-				if cardinal do need_self_wake = true
+	dt := rb.tiles[s]
+	if has_wet && dt == nil {
+		dt = alloc_dyn_tile(wt)
+		rb.tiles[s] = dt
+	}
+
+	// Bind the island once for steady-state river velocity, spring & water-table queries.
+	was := here
+	defer bind(was)
+	wx0, wz0 := c.key.x*CHUNK, c.key.z*CHUNK
+	has_island := bind_at(f64(wx0 + CHUNK/2), f64(wz0 + CHUNK/2))
+
+	if fresh {
+		clear(&rb.extra_spans[s])
+		if b.has_spans && len(b.extra_spans) > 0 {
+			append(&rb.extra_spans[s], ..b.extra_spans)
+		}
+	}
+	has_pre_vel := len(b.init_vel) >= WATER_CELLS
+	has_pre_qcap := len(b.q_caps) >= WATER_CELLS
+
+	for lz in 0..<i32(CHUNK) {
+		for lx in 0..<i32(CHUNK) {
+			k := int(lz*CHUNK + lx)
+			wx, wz := wx0 + lx, wz0 + lz
+			fl := b.floor[k]
+			hd := b.hold[k]
+			bed_mat := Mat.Stone
+			if len(c.blocks) > 0 && c.h > 0 {
+				ly := clamp(i32(math.floor(fl)) - 1 - c.y_base, 0, c.h - 1)
+				bed_mat = c.blocks[int(lx + 1) + int(lz + 1)*P + int(ly)*P*P]
 			}
-			wt.awake[s] = need_self_wake
-		} else {
-			wt.unbuilt[s] = true
-			wt.stale[s] = true
-			wt.refresh[s] = false
-			need_self_wake := !all_sea_calm
-			for dz in i32(-1)..=1 do for dx in i32(-1)..=1 {
-				if dx == 0 && dz == 0 do continue
-				ns := water_slot(cx + dx, cz + dz)
-				n := wt.chunks[ns]
-				if n == nil do continue
-				cardinal := dx == 0 || dz == 0
-				if !wt.wet[ns] {
-					if cardinal && (!all_sea_calm || !chunk_border_calm_level(wt, n.key.x, n.key.z, -dx, -dz)) {
-						wt.awake[ns] = true
-						need_self_wake = true
+			if fresh {
+				st.floor[k] = fl
+				st.hold[k] = hd
+				f: u8 = 0
+				if b.sea[k] do f |= WF_SEA
+				if b.still[k] do f |= WF_STILL
+				if b.roof[k] do f |= WF_ROOF
+
+				d0 := max(hd - fl, 0)
+				if wt.coastal_swash_enabled && b.sea[k] && d0 >= 2 && d0 <= 6 {
+					exposed := true
+					if has_island && land != nil && land.n > 0 {
+						rx := f64(wx - region.origin.x) + 0.5
+						rz := f64(wz - region.origin.y) + 0.5
+						exposed = len(land.surf) > 0 && land_at(land.surf, land.n, rx, rz) > 0.10 ||
+						          len(land.swell) > 0 && land_at(land.swell, land.n, rx, rz) > 0.10
 					}
-					continue
+					if exposed {
+						st.swash_rows[lz] |= u32(1) << u32(lx)
+						st.has_swash = true
+					}
 				}
-				if wt.calm_rest[ns] || (wt.unbuilt[ns] && wt.all_sea[ns]) {
-					ok := chunk_border_calm_level(wt, cx, cz, dx, dz) if cardinal else chunk_border_calm_ok(wt, cx, cz, dx, dz)
-					if ok do continue
-					wt.stale[ns] = true
-					wt.calm_rest[ns] = false
+				vx, vz, q_unit := f32(0), f32(0), f32(0)
+				if has_pre_vel do vx, vz = b.init_vel[k].x, b.init_vel[k].y
+				if has_pre_qcap do q_unit = b.q_caps[k]
+				spring := false
+				if d0 > 0 && !b.sea[k] && !b.still[k] && has_island && rivers != nil && len(rivers.segments) > 0 {
+					rx := f32(wx - region.origin.x) + 0.5
+					rz := f32(wz - region.origin.y) + 0.5
+					if !has_pre_vel {
+						if vel, qu, ok := river_steady_velocity(rx, rz, d0, wt.flood_pulse); ok {
+							vx, vz, q_unit = vel.x, vel.y, qu
+						}
+					}
+					// Mark spring source columns near island spring features
+					for feat in region.features {
+						if feat.kind == .Spring {
+							dx := f64(rx) - feat.at.x
+							dz := f64(rz) - feat.at.y
+							if dx*dx + dz*dz <= 9.0 {
+								spring = true
+								q_unit = max(q_unit, feat.size)
+								break
+							}
+						}
+					}
 				}
-				wt.awake[ns] = true
-				wt.refresh[ns] = true
-				if cardinal && all_sea_calm && !chunk_border_calm_level(wt, n.key.x, n.key.z, -dx, -dz) {
-					need_self_wake = true
+				if spring do f |= WF_SPRING
+				wtype := classify_water_type(fl, b.sea[k], b.roof[k], spring, bed_mat, wt.flood_pulse)
+				f |= (u8(wtype) << WF_TYPE_SHIFT) & WF_TYPE_MASK
+				if d0 > SHOWN do f |= WF_WET
+				st.flags[k] = f
+				st.init_vx[k] = f16(vx)
+				st.init_vz[k] = f16(vz)
+				st.q_cap[k] = f16(q_unit)
+
+				if dt != nil {
+					dt.h[k] = d0
+					dt.qx[k] = d0 * vx
+					dt.qz[k] = d0 * vz
+					dt.foam[k] = 0
+					dt.turb[k] = f16(clamp(wt.flood_pulse*0.45, 0, 0.8)) if wtype == .Silty else 0
 				}
+			} else {
+				// Chunk rebuilt after block edit: preserve water mass, push out displaced water.
+				old_fl := st.floor[k]
+				if fl > old_fl && dt != nil {
+					dt.h[k] = max(dt.h[k] - (fl - old_fl), 0)
+					if dt.h[k] <= WATER_H_DRY do dt.qx[k], dt.qz[k] = 0, 0
+				}
+				st.floor[k] = fl
+				if b.roof[k] do st.flags[k] |= WF_ROOF
+				else do st.flags[k] &= ~WF_ROOF
 			}
-			wt.awake[s] = need_self_wake
+
+			// Scan for subterranean multi-layer spans (caves, bridges, mines) on fresh chunks if not pre-scanned off-thread.
+			if fresh && !b.has_spans && len(c.blocks) > 0 && c.h > 2 {
+				wt_y := f32(NO_WATER)
+				if has_island && land != nil && len(land.table) > 0 {
+					rx := f64(wx - region.origin.x) + 0.5
+					rz := f64(wz - region.origin.y) + 0.5
+					if tbl := land_at(land.table, land.n, rx, rz); tbl < 500 {
+						wt_y = land_at(land.z[0], land.n, rx, rz) - tbl
+					}
+				}
+				water_scan_column_extra_spans(c.blocks, c.h, c.y_base, lx, lz, fl, wt_y, &rb.extra_spans[s])
+			}
 		}
-		return
 	}
 
-	wt.all_sea[s] = false
-
-	for lz in 0..<CHUNK {
-		row := (bz + lz)*WATER_N + bx
-		k := lz*CHUNK
-		copy(wt.roof[row:row + CHUNK], b.roof[k:k + CHUNK])
-		for lx in 0..<CHUNK do water_set_floor(wt, row + lx, b.floor[k + lx])
-	}
-	wt.wet_rows[s] = 0xFFFF_FFFF
-	wt.wet[s] = true   // until a step finds otherwise
-	wt.shown_rows[s] = 0xFFFF_FFFF
-	wt.stale[s], wt.mask_stale = true, true
-	water_wake(wt, cx, cz, true)
+	wt.stale[s], wt.mask_stale, wt.rt.gpu_dirty[s] = true, true, true
+	wt.rt.wet_mask_changed[s] = true
+	wt.rt.sync_dirty[0][s], wt.rt.sync_dirty[1][s] = true, true
+	water_mark_geom_dirty(wt, c.key.x, c.key.z)
+	rb.wet[s] = has_wet || (dt != nil)
+	wt.wet[s] = rb.wet[s]
+	if fresh do wt.unbuilt[s] = true
+	water_wake(wt, c.key.x, c.key.z, true)
 }
 
 // Chunks whose water has not been drawn yet.
@@ -374,1215 +1075,2267 @@ water_backlog :: proc(wt: ^Water) -> (n: int) {
 	return
 }
 
-water_unload :: proc(wt: ^Water, g: ^Gpu, c: ^Chunk) {
-	arena_free(&g.water_arena, c.water_span)
-	c.water_span, c.water_count = {}, 0
+water_unload :: proc(wt: ^Water, c: ^Chunk) {
+	wt.ver += 1
+	if wt.rt == nil do return
+	water_join_async(wt)
 	s := water_slot(c.key.x, c.key.z)
 	if wt.chunks[s] != c do return
-	was_wet := wt.wet[s]
-	was_wrows := wt.wet_rows[s]
-	wt.chunks[s], wt.unbuilt[s], wt.wet[s], wt.wet_rows[s], wt.flow_rows[s] = nil, false, false, 0, 0
-	wt.shown_rows[s], wt.has_sea[s], wt.has_still[s], wt.all_sea[s], wt.calm_rest[s] = 0, false, false, false, false
-	wt.awake[s], wt.stale[s], wt.refresh[s] = false, false, false
-	bx := int(c.key.x & (WATER_SPAN - 1))*CHUNK
-	bz := int(c.key.z & (WATER_SPAN - 1))*CHUNK
-	wall_v, zero_v := F8(WALL), F8(0)
-	for lz in 0..<CHUNK {
-		row := (bz + lz)*WATER_N + bx
-		for lx := 0; lx < CHUNK; lx += 8 {
-			store_f8(wt.floor, row + lx, wall_v)
-			store_f8(wt.depth, row + lx, zero_v)
-			store_f8(wt.flow_x, row + lx, zero_v)
-			store_f8(wt.flow_z, row + lx, zero_v)
-		}
+	wt.chunks[s], wt.unbuilt[s], wt.stale[s], wt.wet[s], wt.awake[s] = nil, false, false, false, false
+	wt.rt.gpu_dirty[s] = true
+	wt.rt.wet_mask_changed[s] = true
+	wt.rt.sync_dirty[0][s], wt.rt.sync_dirty[1][s] = true, true
+	clear(&wt.rt.geom_sheets[s])
+	clear(&wt.rt.geom_sub[s])
+	water_mark_geom_dirty(wt, c.key.x, c.key.z)
+	if wt.rt.static_tiles[s] != nil {
+		free_static_tile(wt, wt.rt.static_tiles[s])
+		wt.rt.static_tiles[s] = nil
 	}
-	// Newly opened rims only affect neighbours with water (or drained still lakes whose rim
-	// reverts to standing). Calm sea chunks stay calm against WALL, and dry neighbours stay dry.
-	cx, cz := c.key.x, c.key.z
-	if ns := water_slot(cx, cz - 1); wt.chunks[ns] != nil && !wt.calm_rest[ns] {
-		if wt.has_still[ns] {
-			wt.wet_rows[ns] |= u32(1) << (CHUNK - 1)
-			wt.wet[ns] = true
-		} else if !wt.wet[ns] && (was_wrows & 1) != 0 && (wt.flow_rows[ns] & (u32(1) << (CHUNK - 1))) != 0 {
-			nbx := int(cx & (WATER_SPAN - 1))*CHUNK
-			nbz := int((cz - 1) & (WATER_SPAN - 1))*CHUNK
-			nrow := (nbz + CHUNK - 1)*WATER_N + nbx
-			slice.zero(wt.flow_z[nrow:nrow + CHUNK])
-			wt.flow_rows[ns] &~= u32(1) << (CHUNK - 1)
+	for b in 0..<2 {
+		if wt.rt.banks[b].tiles[s] != nil {
+			free_dyn_tile(wt, wt.rt.banks[b].tiles[s])
+			wt.rt.banks[b].tiles[s] = nil
 		}
+		clear(&wt.rt.banks[b].extra_spans[s])
+		wt.rt.banks[b].wet[s] = false
+		wt.rt.banks[b].awake[s] = false
+		wt.rt.banks[b].calm_flags[s] = false
 	}
-	if ss := water_slot(cx, cz + 1); wt.chunks[ss] != nil && !wt.calm_rest[ss] {
-		if wt.has_still[ss] {
-			wt.wet_rows[ss] |= 1
-			wt.wet[ss] = true
-		}
-	}
-	if ws := water_slot(cx - 1, cz); wt.chunks[ws] != nil && !wt.calm_rest[ws] {
-		if wt.has_still[ws] {
-			wt.wet_rows[ws] = 0xFFFF_FFFF
-			wt.wet[ws] = true
-		} else if !wt.wet[ws] && was_wet && wt.flow_rows[ws] != 0 {
-			wbx := int((cx - 1) & (WATER_SPAN - 1))*CHUNK
-			wbz := int(cz & (WATER_SPAN - 1))*CHUNK
-			for bits := wt.flow_rows[ws]; bits != 0; bits &= bits - 1 {
-				lz := int(intrinsics.count_trailing_zeros(bits))
-				wt.flow_x[(wbz + lz)*WATER_N + wbx + CHUNK - 1] = 0
-			}
-			wt.flow_rows[ws] = 0
-		}
-	}
-	if es := water_slot(cx + 1, cz); wt.chunks[es] != nil && !wt.calm_rest[es] {
-		if wt.has_still[es] {
-			wt.wet_rows[es] = 0xFFFF_FFFF
-			wt.wet[es] = true
-		}
-	}
-	for dz in i32(-1)..=1 do for dx in i32(-1)..=1 {
-		if dx == 0 && dz == 0 do continue
-		ns := water_slot(cx + dx, cz + dz)
-		if wt.chunks[ns] == nil || wt.calm_rest[ns] || !wt.wet[ns] do continue
-		wt.awake[ns] = true
-		wt.refresh[ns] = true
+	if wt.rt.scratch_tiles[s] != nil {
+		free_dyn_tile(wt, wt.rt.scratch_tiles[s])
+		wt.rt.scratch_tiles[s] = nil
 	}
 	wt.mask_stale = true
+	water_wake(wt, c.key.x, c.key.z, true)
 }
 
-// A block changed at a column: find its ground again.
+// A block changed at a column: enqueue canonical refloor input (and refresh spans if mined).
 water_refloor :: proc(wt: ^Water, x, z: i32) {
+	wt.ver += 1
+	if wt.rt == nil do return
+	water_join_async(wt)
 	cx, cz := x >> CHUNK_SHIFT, z >> CHUNK_SHIFT
 	s := water_slot(cx, cz)
 	c := wt.chunks[s]
-	if c == nil || c.key.x != cx || c.key.z != cz do return
-	i := water_cell(x, z)
-	floor, roofed := column_floor(c.blocks, c.h, c.y_base, x & (CHUNK - 1), z & (CHUNK - 1), wt.hold[i])
-	water_set_floor(wt, i, floor)
-	wt.roof[i] = roofed
-	wt.wet_rows[s] |= u32(1) << u32(z & (CHUNK - 1))
-	wt.wet[s] = true
-	wt.all_sea[s] = false
-	wt.calm_rest[s] = false
-	wt.stale[s] = true
+	st := wt.rt.static_tiles[s]
+	if c == nil || st == nil || c.key.x != cx || c.key.z != cz do return
+	lx, lz := x & (CHUNK - 1), z & (CHUNK - 1)
+	k := water_local(lx, lz)
+	floor, roofed := column_floor(c.blocks, c.h, c.y_base, lx, lz, st.hold[k])
+	rb := water_read_bank(wt)
+	append(&wt.inputs, Water_Input{
+		tick       = rb.tick,
+		cx         = cx,
+		cz         = cz,
+		cell_index = i32(k),
+		kind       = .Refloor,
+		floor      = floor,
+		roofed     = roofed,
+	})
+	// Immediately apply so subsequent raycasts/collision/edits see updated floor right away,
+	// while still preserving deterministic ordering when multiple edits arrive in one tick.
+	water_commit_inputs(wt)
+
+	// Re-scan subterranean spans for this edited column (e.g., player dug a mine or tunnel!).
+	if len(c.blocks) > 0 && c.h > 2 {
+		was := here
+		defer bind(was)
+		wt_y := f32(NO_WATER)
+		if bind_at(f64(x) + 0.5, f64(z) + 0.5) && land != nil && len(land.table) > 0 {
+			rx, rz := f64(x - region.origin.x) + 0.5, f64(z - region.origin.y) + 0.5
+			if tbl := land_at(land.table, land.n, rx, rz); tbl < 500 {
+				wt_y = land_at(land.z[0], land.n, rx, rz) - tbl
+			}
+		}
+		// Keep existing water depth in matching spans while updating geometry.
+		old_spans := make([dynamic]Extra_Span, context.temp_allocator)
+		spans := &rb.extra_spans[s]
+		for i := len(spans) - 1; i >= 0; i -= 1 {
+			if i32(spans[i].lx) == lx && i32(spans[i].lz) == lz {
+				append(&old_spans, spans[i])
+				ordered_remove(spans, i)
+			}
+		}
+		first := len(spans)
+		water_scan_column_extra_spans(c.blocks, c.h, c.y_base, lx, lz, floor, wt_y, spans)
+		for &ns in spans[first:] {
+			for os in old_spans {
+				if max(ns.y_floor, os.y_floor) < min(ns.y_ceil, os.y_ceil) {
+					ns.h += os.h
+					ns.qx += os.qx
+					ns.qz += os.qz
+				}
+			}
+		}
+	}
+	wt.stale[s], wt.rt.gpu_dirty[s], wt.rt.wet_mask_changed[s] = true, true, true
+	wt.rt.sync_dirty[0][s], wt.rt.sync_dirty[1][s] = true, true
+	water_mark_geom_dirty(wt, cx, cz)
 	water_wake(wt, cx, cz, true)
 }
 
-// Depth of water crossing from column a to column b in one step; negative the other way.
-// Only the water above both floors can cross, and never so much that the levels pass
-// each other or a column runs dry.
-water_cross :: #force_inline proc(wt: ^Water, a, b: int) -> f32 {
-	fa, fb := wt.floor[a], wt.floor[b]
-	ha, hb := fa + wt.depth[a], fb + wt.depth[b]
-	open := max(ha, hb) - max(fa, fb)
-	if open <= 0.001 do return 0
-	if abs(wt.hold[a] - wt.hold[b]) > FALL_MIN && wt.hold[a] > fa && wt.hold[b] > fb do return 0   // a fall: the land holds the water above it and below, and the fall carries what crosses (falls_make)
-	drop := abs(ha - hb)
-	donor := wt.depth[a] if ha > hb else wt.depth[b]
-	amount := min(open*min(RUN*math.sqrt(drop), 3)*WATER_STEP, drop/4, donor/4)
-	return amount if ha > hb else -amount
+// Add or update a subterranean `Extra_Span` directly (used by gameplay, culverts, bridges & tests).
+water_add_extra_span :: proc(wt: ^Water, wx, wz: i32, y_floor, y_ceil, init_h: f32, seep_head: f32 = 0, water_type: Water_Type = .Karst) {
+	if !wt.initialized do water_init(wt, nil)
+	water_join_async(wt)
+	cx, cz := wx >> CHUNK_SHIFT, wz >> CHUNK_SHIFT
+	lx, lz := wx & (CHUNK - 1), wz & (CHUNK - 1)
+	rb := water_read_bank(wt)
+	append(&wt.inputs, Water_Input{
+		tick       = rb.tick,
+		cx         = cx,
+		cz         = cz,
+		cell_index = i32(water_local(lx, lz)),
+		kind       = .Add_Span,
+		floor      = y_floor,
+		ceil       = y_ceil,
+		depth      = init_h,
+		seep_head  = seep_head,
+		water_type = u8(water_type),
+	})
+	water_commit_inputs(wt)
+}
+
+// Directly set depth at `(wx, wz)` through the canonical sorted input queue.
+water_set_depth_queued :: proc(wt: ^Water, wx, wz: i32, depth: f32) {
+	if !wt.initialized do water_init(wt, nil)
+	water_join_async(wt)
+	cx, cz := wx >> CHUNK_SHIFT, wz >> CHUNK_SHIFT
+	lx, lz := wx & (CHUNK - 1), wz & (CHUNK - 1)
+	rb := water_read_bank(wt)
+	append(&wt.inputs, Water_Input{
+		tick       = rb.tick,
+		cx         = cx,
+		cz         = cz,
+		cell_index = i32(water_local(lx, lz)),
+		kind       = .Set_Depth,
+		depth      = max(depth, 0),
+	})
+}
+
+// Commit queued inputs in canonical `(tick, cx, cz, cell_index, kind)` order (100% deterministic).
+@(private="file")
+water_commit_inputs :: proc(wt: ^Water) {
+	if len(wt.inputs) == 0 do return
+	slice.sort_by(wt.inputs[:], proc(a, b: Water_Input) -> bool {
+		if a.tick != b.tick do return a.tick < b.tick
+		if a.cx != b.cx do return a.cx < b.cx
+		if a.cz != b.cz do return a.cz < b.cz
+		if a.cell_index != b.cell_index do return a.cell_index < b.cell_index
+		return a.kind < b.kind
+	})
+	rb := water_read_bank(wt)
+	for inp in wt.inputs {
+		s := water_slot(inp.cx, inp.cz)
+		st := wt.rt.static_tiles[s]
+		if st == nil || st.cx != inp.cx || st.cz != inp.cz do continue
+		k := int(inp.cell_index)
+		switch inp.kind {
+		case .Refloor:
+			if inp.floor > st.floor[k] && rb.tiles[s] != nil {
+				rb.tiles[s].h[k] = max(rb.tiles[s].h[k] - (inp.floor - st.floor[k]), 0)
+				if rb.tiles[s].h[k] <= WATER_H_DRY do rb.tiles[s].qx[k], rb.tiles[s].qz[k] = 0, 0
+			}
+			st.floor[k] = inp.floor
+			st.floor_dirty = true
+			if inp.roofed do st.flags[k] |= WF_ROOF
+			else do st.flags[k] &= ~WF_ROOF
+			wt.rt.gpu_dirty[s] = true
+			wt.rt.wet_mask_changed[s] = true
+			wt.rt.sync_dirty[0][s], wt.rt.sync_dirty[1][s] = true, true
+			water_mark_geom_dirty(wt, inp.cx, inp.cz)
+			water_wake(wt, inp.cx, inp.cz, true)
+		case .Add_Span:
+			lx, lz := u8(k & (CHUNK - 1)), u8(k >> CHUNK_SHIFT)
+			span := Extra_Span{
+				lx         = lx,
+				lz         = lz,
+				flags      = (SPAN_SEEPING if inp.seep_head > 0 else 0) | (SPAN_PRESSURIZED if inp.depth > max(inp.ceil - inp.floor, 0.5) else 0),
+				water_type = inp.water_type,
+				y_floor    = inp.floor,
+				y_ceil     = inp.ceil,
+				h          = max(inp.depth, 0),
+				seep_head  = max(inp.seep_head, 0),
+			}
+			append(&rb.extra_spans[s], span)
+			// Keep spans canonically sorted by (lz, lx, y_floor)
+			slice.sort_by(rb.extra_spans[s][:], proc(a, b: Extra_Span) -> bool {
+				if a.lz != b.lz do return a.lz < b.lz
+				if a.lx != b.lx do return a.lx < b.lx
+				return a.y_floor < b.y_floor
+			})
+			rb.wet[s] = true
+			wt.wet[s] = true
+			wt.rt.sync_dirty[0][s], wt.rt.sync_dirty[1][s] = true, true
+			water_mark_geom_dirty(wt, inp.cx, inp.cz)
+			water_wake(wt, inp.cx, inp.cz, true)
+		case .Set_Depth:
+			dt := ensure_dyn_tile(wt, rb, s)
+			dt.h[k] = inp.depth
+			if inp.depth <= WATER_H_DRY do dt.qx[k], dt.qz[k] = 0, 0
+			if inp.depth > 0 {
+				rb.wet[s] = true
+				wt.wet[s] = true
+			}
+			wt.rt.gpu_dirty[s] = true
+			wt.rt.wet_mask_changed[s] = true
+			wt.rt.sync_dirty[0][s], wt.rt.sync_dirty[1][s] = true, true
+			water_mark_geom_dirty(wt, inp.cx, inp.cz)
+			water_wake(wt, inp.cx, inp.cz, true)
+		}
+	}
+	clear(&wt.inputs)
+}
+
+// ---- SIMD 1st-Order Audusse Hydrostatic Reconstruction + HLL Riemann Solver -----------------
+
+// Capped hydrostatic pressure potential P(h):
+//   h <= 2.5: P(h) = 0.5 * g * h^2              -> c = sqrt(g * h)
+//   h >  2.5: P(h) = g * 2.5 * (h - 0.5 * 2.5)  -> c = sqrt(g * 2.5) = 4.952 m/s
+// Preserves EXACT Lake-at-Rest well-balancing over 20 m steps AND exact CFL stability!
+@(private="file")
+water_pressure_simd :: #force_inline proc "contextless" (h: #simd[4]f32) -> #simd[4]f32 {
+	G    :: #simd[4]f32{WATER_GRAVITY, WATER_GRAVITY, WATER_GRAVITY, WATER_GRAVITY}
+	HC   :: #simd[4]f32{WATER_H_EFF_MAX, WATER_H_EFF_MAX, WATER_H_EFF_MAX, WATER_H_EFF_MAX}
+	HALF :: #simd[4]f32{0.5, 0.5, 0.5, 0.5}
+	p_lo := HALF * G * h * h
+	p_hi := G * HC * (h - HALF * HC)
+	return simd.select(simd.lanes_le(h, HC), p_lo, p_hi)
 }
 
 @(private="file")
-water_cross_f8 :: #force_inline proc(da, db, fa, fb, ha, hb, open, drop, hoa, hob: F8, active: U8) -> F8 {
-	is_fall := simd.bit_and(
-		simd.lanes_gt(simd.abs(hoa - hob), F8(FALL_MIN)),
-		simd.bit_and(simd.lanes_gt(hoa, fa), simd.lanes_gt(hob, fb)),
-	)
-	act := simd.bit_and_not(active, is_fall)
-	if simd.reduce_or(act) == 0 do return F8(0)
-	gt := simd.lanes_gt(ha, hb)
-	donor := simd.select(gt, da, db)
-	rate := simd.min(F8(RUN)*simd.sqrt(drop), F8(3))
-	amount := simd.min(open*rate*F8(WATER_STEP), simd.min(drop*F8(0.25), donor*F8(0.25)))
-	signed := simd.select(gt, amount, -amount)
-	return simd.select(act, signed, F8(0))
+water_hll_face_simd :: #force_inline proc "contextless" (
+	zL, hL, uL, vL, zR, hR, uR, vR: #simd[4]f32,
+) -> (
+	fh, fqn, fqt, s_mom_L, s_mom_R: #simd[4]f32,
+) {
+	ZERO :: #simd[4]f32{0, 0, 0, 0}
+	TWO  :: #simd[4]f32{2, 2, 2, 2}
+	G    :: #simd[4]f32{WATER_GRAVITY, WATER_GRAVITY, WATER_GRAVITY, WATER_GRAVITY}
+	HC   :: #simd[4]f32{WATER_H_EFF_MAX, WATER_H_EFF_MAX, WATER_H_EFF_MAX, WATER_H_EFF_MAX}
+	HDRY :: #simd[4]f32{WATER_H_DRY, WATER_H_DRY, WATER_H_DRY, WATER_H_DRY}
+	EPS  :: #simd[4]f32{1e-6, 1e-6, 1e-6, 1e-6}
+	CAP  :: #simd[4]f32{0.24 / f32(DT_SUB), 0.24 / f32(DT_SUB), 0.24 / f32(DT_SUB), 0.24 / f32(DT_SUB)}
+
+	// Audusse (2004) Hydrostatic Reconstruction
+	z_star := simd.max(zL, zR)
+	hLs := simd.max(ZERO, zL + hL - z_star)
+	hRs := simd.max(ZERO, zR + hR - z_star)
+
+	wetL := simd.lanes_gt(hLs, HDRY)
+	wetR := simd.lanes_gt(hRs, HDRY)
+	both_dry := simd.lanes_le(simd.max(hLs, hRs), HDRY)
+
+	// Wave celerities strictly capped via h_eff = min(h*, 2.5)
+	cL := simd.sqrt(G * simd.min(hLs, HC))
+	cR := simd.sqrt(G * simd.min(hRs, HC))
+
+	// Einfeldt / Toro dry-bed wave speed bounds
+	sL_ww := simd.min(uL - cL, uR - cR)
+	sR_ww := simd.max(uL + cL, uR + cR)
+	sL := simd.select(wetL, simd.select(wetR, sL_ww, uL - cL), uR - TWO * cR)
+	sR := simd.select(wetR, simd.select(wetL, sR_ww, uR + cR), uL + TWO * cL)
+
+	pLs := water_pressure_simd(hLs)
+	pRs := water_pressure_simd(hRs)
+	fhL := hLs * uL
+	fhR := hRs * uR
+	fqL := fhL * uL + pLs
+	fqR := fhR * uR + pRs
+
+	denom := simd.max(sR - sL, EPS)
+	fh_mid := (sR * fhL - sL * fhR + sL * sR * (hRs - hLs)) / denom
+	fq_mid := (sR * fqL - sL * fqR + sL * sR * (fhR - fhL)) / denom
+
+	fh = simd.select(simd.lanes_ge(sL, ZERO), fhL, simd.select(simd.lanes_le(sR, ZERO), fhR, fh_mid))
+	fqn = simd.select(simd.lanes_ge(sL, ZERO), fqL, simd.select(simd.lanes_le(sR, ZERO), fqR, fq_mid))
+
+	// Positivity-preserving flux limiter (never drains > 24% of donor cell across one face)
+	fh = simd.clamp(fh, -(hR * CAP), hL * CAP)
+	fh = simd.select(both_dry, ZERO, fh)
+	fqn = simd.select(both_dry, ZERO, fqn)
+
+	// HLLC contact-wave upwind tangential momentum flux (preserves eddies cleanly)
+	fqt = fh * simd.select(simd.lanes_ge(fh, ZERO), vL, vR)
+
+	// Well-balanced bed-slope source terms (Audusse 2004): exact cancellation at Lake-at-Rest!
+	s_mom_L = pLs - water_pressure_simd(hL)
+	s_mom_R = water_pressure_simd(hR) - pRs
+	return
 }
 
-water_step :: proc(wt: ^Water) {
-	// Chunks where something is moving and there is water in reach. Most of the land is
-	// dry hillside and is skipped via a word-wide scan of awake flags.
-	clear(&wt.work_scratch)
-	in_work: [WATER_SPAN*WATER_SPAN]bool
-	awake_words := (cast(^[WATER_SPAN*WATER_SPAN/8]u64)&wt.awake[0])^
-	for aw, wi in awake_words {
-		if aw == 0 do continue
-		base := wi * 8
-		for b in 0..<8 {
-			s := base + b
-			if !wt.awake[s] do continue
-			c := wt.chunks[s]
-			if c == nil {
-				wt.awake[s] = false
-				wt.refresh[s] = false
-				continue
+// Execute one complete deterministic simulation tick on `bank` (reading `bank`, writing scratch,
+// then swapping tiles back into `bank` in O(1) pointer swaps).
+@(private="file")
+water_exec_tick :: proc(wt: ^Water, bank: ^Water_Bank, use_pool: bool) {
+	// 1. Collect active awake chunks with water in 3x3 reach, in canonical sorted (cx, cz) order!
+	clear(&wt.rt.job_work)
+	for s in 0..<WATER_SLOTS {
+		st := wt.rt.static_tiles[s]
+		if st == nil || !bank.awake[s] do continue
+		near := bank.wet[s] || len(bank.extra_spans[s]) > 0
+		if !near {
+			for dz in i32(-1)..=1 do for dx in i32(-1)..=1 {
+				ns := water_slot(st.cx + dx, st.cz + dz)
+				nst := wt.rt.static_tiles[ns]
+				if nst != nil && nst.cx == st.cx + dx && nst.cz == st.cz + dz && bank.wet[ns] {
+					near = true
+				}
 			}
-			cx, cz := c.key.x, c.key.z
-			xm := int((cx - 1) & (WATER_SPAN - 1))
-			x0 := int(cx & (WATER_SPAN - 1))
-			xp := int((cx + 1) & (WATER_SPAN - 1))
-			zm := int((cz - 1) & (WATER_SPAN - 1))*WATER_SPAN
-			z0 := int(cz & (WATER_SPAN - 1))*WATER_SPAN
-			zp := int((cz + 1) & (WATER_SPAN - 1))*WATER_SPAN
-			near := wt.wet[z0 + x0] ||
-				wt.wet[z0 + xm] || wt.wet[z0 + xp] || wt.wet[zm + x0] || wt.wet[zp + x0] ||
-				wt.flow_rows[s] != 0
-			if near {
-				append(&wt.work_scratch, c)
-				in_work[s] = true
-			} else {
-				wt.awake[s] = false
-				wt.refresh[s] = false
+		}
+		if near do append(&wt.rt.job_work, Water_Work_Item{slot = i32(s), cx = st.cx, cz = st.cz})
+	}
+	slice.sort_by(wt.rt.job_work[:], proc(a, b: Water_Work_Item) -> bool {
+		if a.cz != b.cz do return a.cz < b.cz
+		return a.cx < b.cx
+	})
+
+	// 2. Inject arriving ballistic waterfall parcels due at `bank.tick` (sorted canonically!).
+	water_apply_arriving_falls(wt, bank)
+
+	n_work := len(wt.rt.job_work)
+	other_bank := 0 if bank == &wt.rt.banks[1] else 1
+	if n_work > 0 {
+		// Ensure scratch destination tiles exist for every work chunk (deterministically before workers run).
+		if len(wt.rt.job_parcels) < n_work do builtin.resize(&wt.rt.job_parcels, n_work)
+		if len(wt.rt.job_impulses) < n_work do builtin.resize(&wt.rt.job_impulses, n_work)
+		builtin.resize(&wt.rt.job_changed, n_work)
+		builtin.resize(&wt.rt.job_wet_out, n_work)
+		builtin.resize(&wt.rt.job_calm_out, n_work)
+		builtin.resize(&wt.rt.job_wake_out, n_work)
+		builtin.resize(&wt.rt.job_wake_edges, n_work)
+		builtin.resize(&wt.rt.job_gpu_dirty, n_work)
+		builtin.resize(&wt.rt.job_wet_toggled, n_work)
+
+		for item, idx in wt.rt.job_work {
+			s := int(item.slot)
+			if wt.rt.scratch_tiles[s] == nil do wt.rt.scratch_tiles[s] = alloc_dyn_tile(wt)
+			clear(&wt.rt.job_parcels[idx])
+			clear(&wt.rt.job_impulses[idx])
+			wt.rt.job_changed[idx] = false
+			wt.rt.job_wet_out[idx] = false
+			wt.rt.job_calm_out[idx] = false
+			wt.rt.job_wake_out[idx] = false
+			wt.rt.job_wake_edges[idx] = 0
+			wt.rt.job_gpu_dirty[idx] = false
+			wt.rt.job_wet_toggled[idx] = false
+		}
+
+		// 3. Parallel or single-threaded gather-only SWE pass over `job_work` with strict condvar barrier.
+		if use_pool && wt.num_threads > 1 && n_work >= 4 {
+			sync.lock(&wt.rt.pool_mutex)
+			wt.rt.job_src = bank
+			wt.rt.job_dst = bank
+			wt.rt.job_n_work = n_work
+			wt.rt.job_next = 0
+			wt.rt.job_active_workers = wt.num_threads - 1
+			wt.rt.job_gen += 1
+			sync.unlock(&wt.rt.pool_mutex)
+			sync.cond_broadcast(&wt.rt.worker_wake)
+
+			// Calling/driver thread participates as worker 0!
+			water_run_worker_chunks(wt, bank, bank, n_work, 0)
+
+			// Strict completion barrier: wait until EVERY helper has exited water_run_worker_chunks!
+			sync.lock(&wt.rt.pool_mutex)
+			for wt.rt.job_active_workers > 0 do sync.cond_wait(&wt.rt.workers_done_cond, &wt.rt.pool_mutex)
+			sync.unlock(&wt.rt.pool_mutex)
+		} else {
+			halo := &wt.rt.halos[0]
+			for idx in 0..<n_work {
+				water_step_chunk_simd(wt, bank, bank, idx, halo)
+			}
+		}
+
+		// 4. Commit scratch tiles into `bank` via O(1) pointer swap & merge parcels in canonical order!
+		for item, idx in wt.rt.job_work {
+			s := int(item.slot)
+			was_wet := bank.wet[s]
+			if wt.rt.job_wet_out[idx] {
+				old := bank.tiles[s]
+				bank.tiles[s] = wt.rt.scratch_tiles[s]
+				wt.rt.scratch_tiles[s] = old
+			} else if bank.tiles[s] != nil {
+				free_dyn_tile(wt, bank.tiles[s])
+				bank.tiles[s] = nil
+			}
+			bank.wet[s] = wt.rt.job_wet_out[idx]
+			calm_changed := bank.calm_flags[s] != wt.rt.job_calm_out[idx]
+			bank.calm_flags[s] = wt.rt.job_calm_out[idx]
+			bank.awake[s] = wt.rt.job_wake_out[idx]
+			bank.wake_edges[s] |= wt.rt.job_wake_edges[idx]
+			if wt.rt.job_gpu_dirty[idx] || calm_changed || was_wet != bank.wet[s] {
+				bank.slot_gpu_dirty[s] = true
+				water_mark_geom_dirty(wt, item.cx, item.cz)
+			}
+			if wt.rt.job_wet_toggled[idx] || was_wet != bank.wet[s] {
+				bank.slot_wet_toggled[s] = true
+			}
+			if wt.rt.job_changed[idx] || wt.rt.job_wake_out[idx] || bank.slot_gpu_dirty[s] || wt.refresh[s] {
+				wt.rt.sync_dirty[other_bank][s] = true
+				append(&bank.changed_slots, item.slot)
+			}
+			// Merge waterfall lip parcels in canonical sorted chunk order
+			for p in wt.rt.job_parcels[idx] {
+				append(&bank.falls_queue, p)
+				water_record_fall_lip_flow(bank, p.lip_x, p.lip_z, p.volume/f32(DT_SUB))
+			}
+			// Push wake/impact impulses
+			for imp in wt.rt.job_impulses[idx] {
+				append(&bank.impacts, imp)
+			}
+		}
+		// Edge-only neighbor waking for subsequent ticks inside this batch.
+		for item, idx in wt.rt.job_work {
+			if wt.rt.job_wake_out[idx] && wt.rt.job_wake_edges[idx] != 0 {
+				water_wake_edges(wt, bank, item.cx, item.cz, wt.rt.job_wake_edges[idx], false)
 			}
 		}
 	}
-	work := wt.work_scratch[:]
-	if len(work) == 0 do return
 
-	non_zero_resize(&wt.moved_scratch, len(work))
-	non_zero_resize(&wt.edge_scratch, len(work))
-	moved_rows := wt.moved_scratch[:]
-	edge_masks := wt.edge_scratch[:]
-	slice.zero(edge_masks)
-	zero := F8(0)
-	open_eps := F8(0.001)
-	flow_eps := F8(1e-4)
+	// 5. Decay waterfall lip trackers so dammed waterfalls visibly drop to 0 discharge!
+	water_decay_fall_trackers(bank)
 
-	// Pass 1: how much crosses each edge, all from the state as it stands.
-	for c, ci in work {
-		cx, cz := c.key.x, c.key.z
-		s := water_slot(cx, cz)
-		bx := int(cx & (WATER_SPAN - 1))*CHUNK
-		bz := int(cz & (WATER_SPAN - 1))*CHUNK
-		east_bx := (bx + CHUNK) & (WATER_N - 1)
-		south_bz := (bz + CHUNK) & (WATER_N - 1)
-		old_frows := wt.flow_rows[s]
+	// 6. Tier 2: 2.5D Multi-Layer Underground Spans & Preissmann Slot (M_p = 3 local sub-cycling) + Darcy Seepage.
+	water_step_extra_spans(wt, bank)
 
-		if wt.calm_rest[s] {
-			// All 1024 interior cells are sea at SEA_SURFACE; only east/south edges touching
-			// a non-calm chunk can produce real flux.
-			new_frows: u32
-			es := water_slot(cx + 1, cz)
-			if wt.chunks[es] != nil && !wt.calm_rest[es] {
-				for lz in 0..<CHUNK {
-					zr := (bz + lz)*WATER_N
-					i := zr + bx + (CHUNK - 1)
-					fx := water_cross(wt, i, zr + east_bx)
-					wt.flow_x[i] = fx
-					if fx != 0 {
-						new_frows |= u32(1) << u32(lz)
-						if abs(fx) > 1e-4 do wt.stale[s] = true
-					}
-				}
-			} else if old_frows != 0 {
-				for bits := old_frows; bits != 0; bits &= bits - 1 {
-					lz := int(intrinsics.count_trailing_zeros(bits))
-					wt.flow_x[(bz + lz)*WATER_N + bx + (CHUNK - 1)] = 0
-				}
+	// 7. Tier 2: Step Lagrangian floating debris / supply particles.
+	water_step_floating(wt, bank)
+
+	// Deduplicate changed_slots in canonical sorted order
+	if len(bank.changed_slots) > 1 {
+		slice.sort(bank.changed_slots[:])
+		w_idx := 1
+		for r_idx in 1..<len(bank.changed_slots) {
+			if bank.changed_slots[r_idx] != bank.changed_slots[w_idx - 1] {
+				bank.changed_slots[w_idx] = bank.changed_slots[r_idx]
+				w_idx += 1
 			}
-			ss := water_slot(cx, cz + 1)
-			last_row := (bz + CHUNK - 1)*WATER_N + bx
-			if wt.chunks[ss] != nil && !wt.calm_rest[ss] {
-				south_row := south_bz*WATER_N + bx
-				fnz := U8(0)
-				disturbed := U8(0)
-				for lx := 0; lx < CHUNK; lx += 8 {
-					da := load_f8(wt.depth, last_row + lx)
-					db := load_f8(wt.depth, south_row + lx)
-					fa := load_f8(wt.floor, last_row + lx)
-					fb := load_f8(wt.floor, south_row + lx)
-					ha := fa + da
-					hb := fb + db
-					diff := simd.lanes_ne(ha, hb)
-					fz := zero
-					if simd.reduce_or(diff) != 0 {
-						open := simd.max(ha, hb) - simd.max(fa, fb)
-						act := simd.bit_and(diff, simd.lanes_gt(open, open_eps))
-						if simd.reduce_or(act) != 0 {
-							fz = water_cross_f8(da, db, fa, fb, ha, hb, open, simd.abs(ha - hb), load_f8(wt.hold, last_row + lx), load_f8(wt.hold, south_row + lx), act)
-							fnz = simd.bit_or(fnz, simd.lanes_ne(fz, zero))
-							disturbed = simd.bit_or(disturbed, simd.lanes_gt(simd.abs(fz), flow_eps))
-						}
-					}
-					store_f8(wt.flow_z, last_row + lx, fz)
-				}
-				if simd.reduce_or(fnz) != 0 do new_frows |= u32(1) << (CHUNK - 1)
-				if simd.reduce_or(disturbed) != 0 do wt.stale[s] = true
-			} else if (old_frows & (u32(1) << (CHUNK - 1))) != 0 {
-				slice.zero(wt.flow_z[last_row:last_row + CHUNK])
-			}
-			moved_rows[ci] = new_frows
-			wt.flow_rows[s] = new_frows
-			continue
 		}
+		builtin.resize(&bank.changed_slots, w_idx)
+	}
 
-		wrows := wt.wet_rows[s]
-		east_wrows := wt.wet_rows[water_slot(cx + 1, cz)]
-		south_wrows := wt.wet_rows[water_slot(cx, cz + 1)]
+	bank.tick += 1
+}
 
-		// Rows where either this row, its south row, or its east neighbour cell may have water.
-		south_adj := (wrows >> 1) | ((south_wrows & 1) << (CHUNK - 1))
-		active_rows := wrows | east_wrows | south_adj
+// Compute SWE update for one 32x32 chunk using its private 34x34 halo and 4-wide `#simd[4]f32`.
+@(private="file")
+water_step_chunk_simd :: proc(wt: ^Water, src, _dst: ^Water_Bank, work_idx: int, halo: ^Water_Halo) {
+	item := wt.rt.job_work[work_idx]
+	s := int(item.slot)
+	cx, cz := item.cx, item.cz
+	st := wt.rt.static_tiles[s]
+	dst_tile := wt.rt.scratch_tiles[s]
 
-		// Clear stale flow on rows that became completely dry.
-		for clear_bits := old_frows & ~active_rows; clear_bits != 0; clear_bits &= clear_bits - 1 {
-			lz := int(intrinsics.count_trailing_zeros(clear_bits))
-			row := (bz + lz)*WATER_N + bx
-			slice.zero(wt.flow_x[row:row + CHUNK])
-			slice.zero(wt.flow_z[row:row + CHUNK])
+	// Hoist all 8 neighbor tile pointers once outside loops (eliminates 1,156 water_slot lookups/chunk!).
+	get_nb :: #force_inline proc(wt: ^Water, src: ^Water_Bank, ncx, ncz: i32) -> (^Water_Static_Tile, ^Water_Dyn_Tile) {
+		ns := water_slot(ncx, ncz)
+		nst := wt.rt.static_tiles[ns]
+		if nst != nil && nst.cx == ncx && nst.cz == ncz {
+			return nst, src.tiles[ns]
 		}
+		return nil, nil
+	}
+	st_w, dt_w := get_nb(wt, src, cx - 1, cz)
+	st_e, dt_e := get_nb(wt, src, cx + 1, cz)
+	st_n, dt_n := get_nb(wt, src, cx, cz - 1)
+	st_s, dt_s := get_nb(wt, src, cx, cz + 1)
+	st_nw, dt_nw := get_nb(wt, src, cx - 1, cz - 1)
+	st_ne, dt_ne := get_nb(wt, src, cx + 1, cz - 1)
+	st_sw, dt_sw := get_nb(wt, src, cx - 1, cz + 1)
+	st_se, dt_se := get_nb(wt, src, cx + 1, cz + 1)
+	dt_self := src.tiles[s]
 
-		new_frows: u32
-		for bits := active_rows; bits != 0; bits &= bits - 1 {
-			lz := int(intrinsics.count_trailing_zeros(bits))
-			rbit := u32(1) << u32(lz)
-			row := (bz + lz)*WATER_N + bx
-			south_row := (bz + lz + 1)*WATER_N + bx if lz < CHUNK - 1 else south_bz*WATER_N + bx
-			east_cell := (bz + lz)*WATER_N + east_bx
+	unloaded_w := st_w == nil
+	unloaded_e := st_e == nil
+	unloaded_n := st_n == nil
+	unloaded_s := st_s == nil
 
-			if (wrows & rbit) == 0 {
-				// Row itself is completely dry; only east edge (x=31) or south edge can have flux.
-				if (old_frows & rbit) != 0 {
-					slice.zero(wt.flow_x[row:row + CHUNK])
-					if (south_adj & rbit) == 0 do slice.zero(wt.flow_z[row:row + CHUNK])
-				}
-				row_nz := false
-				if (east_wrows & rbit) != 0 {
-					i := row + (CHUNK - 1)
-					if wt.depth[east_cell] > 0 {
-						fx := water_cross(wt, i, east_cell)
-						wt.flow_x[i] = fx
-						row_nz ||= fx != 0
-					}
-				}
-				if (south_adj & rbit) != 0 {
-					fnz := U8(0)
-					for lx := 0; lx < CHUNK; lx += 8 {
-						db := load_f8(wt.depth, south_row + lx)
-						wet_z := simd.lanes_gt(db, zero)
-						if simd.reduce_or(wet_z) == 0 {
-							store_f8(wt.flow_z, row + lx, zero)
-							continue
-						}
-						fa := load_f8(wt.floor, row + lx)
-						fb := load_f8(wt.floor, south_row + lx)
-						hb := fb + db
-						open := simd.max(fa, hb) - simd.max(fa, fb)
-						drop := simd.abs(fa - hb)
-						act := simd.bit_and(wet_z, simd.bit_and(simd.lanes_gt(open, open_eps), simd.lanes_gt(drop, zero)))
-						fz := zero
-						if simd.reduce_or(act) != 0 {
-							fz = water_cross_f8(zero, db, fa, fb, fa, hb, open, drop, load_f8(wt.hold, row + lx), load_f8(wt.hold, south_row + lx), act)
-							fnz = simd.bit_or(fnz, simd.lanes_ne(fz, zero))
-						}
-						store_f8(wt.flow_z, row + lx, fz)
-					}
-					row_nz ||= simd.reduce_or(fnz) != 0
-				}
-				if row_nz do new_frows |= rbit
-				continue
+	// Helper to write a single border/corner halo cell from neighbor or mirrored rim ghost.
+	fill_border_cell :: #force_inline proc(
+		halo: ^Water_Halo, idx: int,
+		nst: ^Water_Static_Tile, ndt: ^Water_Dyn_Tile, nlk: int,
+		st: ^Water_Static_Tile, ik: int,
+	) {
+		if nst != nil {
+			halo.z[idx] = nst.floor[nlk]
+			if ndt != nil {
+				halo.h[idx] = ndt.h[nlk]
+				halo.qx[idx] = ndt.qx[nlk]
+				halo.qz[idx] = ndt.qz[nlk]
+				halo.foam[idx] = f32(ndt.foam[nlk])
+				halo.turb[idx] = f32(ndt.turb[nlk])
+			} else {
+				halo.h[idx], halo.qx[idx], halo.qz[idx] = 0, 0, 0
+				halo.foam[idx], halo.turb[idx] = 0, 0
 			}
+		} else {
+			fl := st.floor[ik]
+			hd := st.hold[ik]
+			f := st.flags[ik]
+			if f & WF_SEA != 0 {
+				h0 := max(SEA_SURFACE - fl, 0)
+				halo.z[idx] = fl
+				halo.h[idx] = h0
+				halo.qx[idx], halo.qz[idx], halo.foam[idx], halo.turb[idx] = 0, 0, 0, 0
+			} else if hd > fl && (f & WF_STILL == 0) {
+				h0 := max(hd - fl, 0)
+				vx, vz := f32(st.init_vx[ik]), f32(st.init_vz[ik])
+				halo.z[idx] = fl
+				halo.h[idx] = h0
+				halo.qx[idx] = h0 * vx
+				halo.qz[idx] = h0 * vz
+				halo.foam[idx], halo.turb[idx] = 0, 0
+			} else {
+				halo.z[idx] = WALL
+				halo.h[idx], halo.qx[idx], halo.qz[idx], halo.foam[idx], halo.turb[idx] = 0, 0, 0, 0, 0
+			}
+		}
+	}
 
-			row_nz := U8(0)
-			for lx := 0; lx < CHUNK - 8; lx += 8 {
-				da := load_f8(wt.depth, row + lx)
-				db_x := load_f8(wt.depth, row + lx + 1)
-				db_z := load_f8(wt.depth, south_row + lx)
-				wet_a := simd.lanes_gt(da, zero)
-				wet_x := simd.bit_or(wet_a, simd.lanes_gt(db_x, zero))
-				wet_z := simd.bit_or(wet_a, simd.lanes_gt(db_z, zero))
-				if simd.reduce_or(simd.bit_or(wet_x, wet_z)) == 0 {
-					store_f8(wt.flow_x, row + lx, zero)
-					store_f8(wt.flow_z, row + lx, zero)
+	// ---- Fast 34x34 Halo Copy (row-wise slice copy for 32x32 interior + 4 edges + 4 corners) ----
+	// Top border row (hz = 0)
+	fill_border_cell(halo, 0, st_nw, dt_nw, water_local(CHUNK - 1, CHUNK - 1), st, water_local(0, 0))
+	for lx in 0..<CHUNK {
+		fill_border_cell(halo, 1 + lx, st_n, dt_n, water_local(i32(lx), CHUNK - 1), st, water_local(i32(lx), 0))
+	}
+	fill_border_cell(halo, 33, st_ne, dt_ne, water_local(0, CHUNK - 1), st, water_local(CHUNK - 1, 0))
+	for px in CHUNK + 2..<H_STRIDE {
+		halo.z[px] = WALL
+		halo.h[px], halo.qx[px], halo.qz[px], halo.u[px], halo.v[px], halo.foam[px], halo.turb[px] = 0, 0, 0, 0, 0, 0, 0
+	}
+
+	// Interior 32 rows (hz = 1..32)
+	for lz in 0..<CHUNK {
+		row_off := (lz + 1) * H_STRIDE
+		k0 := lz * CHUNK
+		fill_border_cell(halo, row_off, st_w, dt_w, water_local(CHUNK - 1, i32(lz)), st, k0)
+		copy(halo.z[row_off + 1:row_off + 33], st.floor[k0:k0 + CHUNK])
+		if dt_self != nil {
+			copy(halo.h[row_off + 1:row_off + 33], dt_self.h[k0:k0 + CHUNK])
+			copy(halo.qx[row_off + 1:row_off + 33], dt_self.qx[k0:k0 + CHUNK])
+			copy(halo.qz[row_off + 1:row_off + 33], dt_self.qz[k0:k0 + CHUNK])
+			for lx in 0..<CHUNK {
+				halo.foam[row_off + 1 + lx] = f32(dt_self.foam[k0 + lx])
+				halo.turb[row_off + 1 + lx] = f32(dt_self.turb[k0 + lx])
+			}
+		} else {
+			slice.zero(halo.h[row_off + 1:row_off + 33])
+			slice.zero(halo.qx[row_off + 1:row_off + 33])
+			slice.zero(halo.qz[row_off + 1:row_off + 33])
+			slice.zero(halo.foam[row_off + 1:row_off + 33])
+			slice.zero(halo.turb[row_off + 1:row_off + 33])
+		}
+		fill_border_cell(halo, row_off + 33, st_e, dt_e, water_local(0, i32(lz)), st, k0 + CHUNK - 1)
+		for px in CHUNK + 2..<H_STRIDE {
+			idx := row_off + px
+			halo.z[idx] = WALL
+			halo.h[idx], halo.qx[idx], halo.qz[idx], halo.u[idx], halo.v[idx], halo.foam[idx], halo.turb[idx] = 0, 0, 0, 0, 0, 0, 0
+		}
+	}
+
+	// Bottom border row (hz = 33)
+	bot_off := (CHUNK + 1) * H_STRIDE
+	fill_border_cell(halo, bot_off, st_sw, dt_sw, water_local(CHUNK - 1, 0), st, water_local(0, CHUNK - 1))
+	for lx in 0..<CHUNK {
+		fill_border_cell(halo, bot_off + 1 + lx, st_s, dt_s, water_local(i32(lx), 0), st, water_local(i32(lx), CHUNK - 1))
+	}
+	fill_border_cell(halo, bot_off + 33, st_se, dt_se, water_local(0, 0), st, water_local(CHUNK - 1, CHUNK - 1))
+	for px in CHUNK + 2..<H_STRIDE {
+		idx := bot_off + px
+		halo.z[idx] = WALL
+		halo.h[idx], halo.qx[idx], halo.qz[idx], halo.u[idx], halo.v[idx], halo.foam[idx], halo.turb[idx] = 0, 0, 0, 0, 0, 0, 0
+	}
+
+	// ---- Desingularized Velocities (u, v) Across 34x34 Halo in 4-wide SIMD ----
+	{
+		ZERO  :: #simd[4]f32{0, 0, 0, 0}
+		HDRY  :: #simd[4]f32{WATER_H_DRY, WATER_H_DRY, WATER_H_DRY, WATER_H_DRY}
+		HTHIN :: #simd[4]f32{0.02, 0.02, 0.02, 0.02}
+		EPS2  :: #simd[4]f32{2.5e-5, 2.5e-5, 2.5e-5, 2.5e-5}
+		UMAX  :: #simd[4]f32{WATER_U_MAX, WATER_U_MAX, WATER_U_MAX, WATER_U_MAX}
+		UEPS  :: #simd[4]f32{1e-6, 1e-6, 1e-6, 1e-6}
+		ONE   :: #simd[4]f32{1, 1, 1, 1}
+		for hz in 0..<CHUNK + 2 {
+			row := hz * H_STRIDE
+			for hx := 0; hx < CHUNK + 2; hx += 4 {
+				off := row + hx
+				h := simd.from_slice(#simd[4]f32, halo.h[off:off + 4])
+				if simd.reduce_max(h) <= WATER_H_DRY {
+					halo.u[off], halo.u[off + 1], halo.u[off + 2], halo.u[off + 3] = 0, 0, 0, 0
+					halo.v[off], halo.v[off + 1], halo.v[off + 2], halo.v[off + 3] = 0, 0, 0, 0
 					continue
 				}
-				fa := load_f8(wt.floor, row + lx)
-				ha := fa + da
-				fx := zero
-				if simd.reduce_or(wet_x) != 0 {
-					fb_x := load_f8(wt.floor, row + lx + 1)
-					hb_x := fb_x + db_x
-					open_x := simd.max(ha, hb_x) - simd.max(fa, fb_x)
-					drop_x := simd.abs(ha - hb_x)
-					act_x := simd.bit_and(wet_x, simd.bit_and(simd.lanes_gt(open_x, open_eps), simd.lanes_gt(drop_x, zero)))
-					if simd.reduce_or(act_x) != 0 {
-						fx = water_cross_f8(da, db_x, fa, fb_x, ha, hb_x, open_x, drop_x, load_f8(wt.hold, row + lx), load_f8(wt.hold, row + lx + 1), act_x)
-						row_nz = simd.bit_or(row_nz, simd.lanes_ne(fx, zero))
-					}
+				qx := simd.from_slice(#simd[4]f32, halo.qx[off:off + 4])
+				qz := simd.from_slice(#simd[4]f32, halo.qz[off:off + 4])
+				wet := simd.lanes_gt(h, HDRY)
+				denom := simd.select(simd.lanes_ge(h, HTHIN), h, (h*h + EPS2) / simd.max(h, HDRY))
+				u := simd.select(wet, qx / denom, ZERO)
+				v := simd.select(wet, qz / denom, ZERO)
+				spd := simd.sqrt(u*u + v*v)
+				scale := simd.min(ONE, UMAX / simd.max(spd, UEPS))
+				ua := simd.to_array(u * scale)
+				va := simd.to_array(v * scale)
+				for lane in 0..<4 {
+					halo.u[off + lane] = ua[lane]
+					halo.v[off + lane] = va[lane]
 				}
-				store_f8(wt.flow_x, row + lx, fx)
-				fz := zero
-				if simd.reduce_or(wet_z) != 0 {
-					fb_z := load_f8(wt.floor, south_row + lx)
-					hb_z := fb_z + db_z
-					open_z := simd.max(ha, hb_z) - simd.max(fa, fb_z)
-					drop_z := simd.abs(ha - hb_z)
-					act_z := simd.bit_and(wet_z, simd.bit_and(simd.lanes_gt(open_z, open_eps), simd.lanes_gt(drop_z, zero)))
-					if simd.reduce_or(act_z) != 0 {
-						fz = water_cross_f8(da, db_z, fa, fb_z, ha, hb_z, open_z, drop_z, load_f8(wt.hold, row + lx), load_f8(wt.hold, south_row + lx), act_z)
-						row_nz = simd.bit_or(row_nz, simd.lanes_ne(fz, zero))
-					}
-				}
-				store_f8(wt.flow_z, row + lx, fz)
-			}
-			// Final 8 columns (24..31): column 31's east neighbour may wrap across WATER_N.
-			lx :: CHUNK - 8
-			da := load_f8(wt.depth, row + lx)
-			db_x := simd.shuffle(da, F8(wt.depth[east_cell]), 1, 2, 3, 4, 5, 6, 7, 8)
-			db_z := load_f8(wt.depth, south_row + lx)
-			wet_a := simd.lanes_gt(da, zero)
-			wet_x := simd.bit_or(wet_a, simd.lanes_gt(db_x, zero))
-			wet_z := simd.bit_or(wet_a, simd.lanes_gt(db_z, zero))
-			if simd.reduce_or(simd.bit_or(wet_x, wet_z)) == 0 {
-				store_f8(wt.flow_x, row + lx, zero)
-				store_f8(wt.flow_z, row + lx, zero)
-			} else {
-				fa := load_f8(wt.floor, row + lx)
-				ha := fa + da
-				fx := zero
-				if simd.reduce_or(wet_x) != 0 {
-					fb_x := simd.shuffle(fa, F8(wt.floor[east_cell]), 1, 2, 3, 4, 5, 6, 7, 8)
-					hb_x := fb_x + db_x
-					open_x := simd.max(ha, hb_x) - simd.max(fa, fb_x)
-					drop_x := simd.abs(ha - hb_x)
-					act_x := simd.bit_and(wet_x, simd.bit_and(simd.lanes_gt(open_x, open_eps), simd.lanes_gt(drop_x, zero)))
-					if simd.reduce_or(act_x) != 0 {
-						hoa := load_f8(wt.hold, row + lx)
-						hob_x := simd.shuffle(hoa, F8(wt.hold[east_cell]), 1, 2, 3, 4, 5, 6, 7, 8)
-						fx = water_cross_f8(da, db_x, fa, fb_x, ha, hb_x, open_x, drop_x, hoa, hob_x, act_x)
-						row_nz = simd.bit_or(row_nz, simd.lanes_ne(fx, zero))
-					}
-				}
-				store_f8(wt.flow_x, row + lx, fx)
-				fz := zero
-				if simd.reduce_or(wet_z) != 0 {
-					fb_z := load_f8(wt.floor, south_row + lx)
-					hb_z := fb_z + db_z
-					open_z := simd.max(ha, hb_z) - simd.max(fa, fb_z)
-					drop_z := simd.abs(ha - hb_z)
-					act_z := simd.bit_and(wet_z, simd.bit_and(simd.lanes_gt(open_z, open_eps), simd.lanes_gt(drop_z, zero)))
-					if simd.reduce_or(act_z) != 0 {
-						fz = water_cross_f8(da, db_z, fa, fb_z, ha, hb_z, open_z, drop_z, load_f8(wt.hold, row + lx), load_f8(wt.hold, south_row + lx), act_z)
-						row_nz = simd.bit_or(row_nz, simd.lanes_ne(fz, zero))
-					}
-				}
-				store_f8(wt.flow_z, row + lx, fz)
-			}
-			if simd.reduce_or(row_nz) != 0 do new_frows |= rbit
-		}
-		moved_rows[ci] = new_frows
-		wt.flow_rows[s] = new_frows
-	}
-
-	// Pass 2: move the water across every row whose flux was non-zero.
-	for c, ci in work {
-		frows := moved_rows[ci]
-		if frows == 0 do continue
-		cx, cz := c.key.x, c.key.z
-		s := water_slot(cx, cz)
-		bx := int(cx & (WATER_SPAN - 1))*CHUNK
-		bz := int(cz & (WATER_SPAN - 1))*CHUNK
-		east_bx := (bx + CHUNK) & (WATER_N - 1)
-		south_bz := (bz + CHUNK) & (WATER_N - 1)
-		east_wrows: u32
-
-		if wt.calm_rest[s] {
-			// Calm sea chunk: internal cells are all sea (Pass 3 keeps them at standing);
-			// only deliver border flux into non-sea east/south neighbours.
-			for bits := frows; bits != 0; bits &= bits - 1 {
-				lz := int(intrinsics.count_trailing_zeros(bits))
-				zr := (bz + lz)*WATER_N
-				if fx31 := wt.flow_x[zr + bx + (CHUNK - 1)]; fx31 != 0 {
-					ec := zr + east_bx
-					if !wt.sea[ec] {
-						wt.depth[ec] += fx31
-						east_wrows |= u32(1) << u32(lz)
-					}
-				}
-			}
-		} else {
-			mod_rows := frows | (frows << 1)
-			wt.wet_rows[s] |= mod_rows
-			wt.wet[s] = true
-			for bits := mod_rows; bits != 0; bits &= bits - 1 {
-				lz := int(intrinsics.count_trailing_zeros(bits))
-				rbit := u32(1) << u32(lz)
-				row := (bz + lz)*WATER_N + bx
-				has_self := (frows & rbit) != 0
-				has_north := lz > 0 && (frows & (rbit >> 1)) != 0
-				if has_self {
-					prev_fx := zero
-					if has_north {
-						north_row := row - WATER_N
-						for lx := 0; lx < CHUNK; lx += 8 {
-							d := load_f8(wt.depth, row + lx)
-							fx := load_f8(wt.flow_x, row + lx)
-							fz := load_f8(wt.flow_z, row + lx)
-							fz_n := load_f8(wt.flow_z, north_row + lx)
-							fx_w := simd.shuffle(prev_fx, fx, 7, 8, 9, 10, 11, 12, 13, 14)
-							prev_fx = fx
-							store_f8(wt.depth, row + lx, ((d + fx_w) + fz_n) - fx - fz)
-						}
-					} else {
-						for lx := 0; lx < CHUNK; lx += 8 {
-							d := load_f8(wt.depth, row + lx)
-							fx := load_f8(wt.flow_x, row + lx)
-							fz := load_f8(wt.flow_z, row + lx)
-							fx_w := simd.shuffle(prev_fx, fx, 7, 8, 9, 10, 11, 12, 13, 14)
-							prev_fx = fx
-							store_f8(wt.depth, row + lx, (d + fx_w) - fx - fz)
-						}
-					}
-					if fx31 := simd.extract(prev_fx, 7); fx31 != 0 {
-						ec := (bz + lz)*WATER_N + east_bx
-						if !wt.sea[ec] {
-							wt.depth[ec] += fx31
-							east_wrows |= rbit
-						}
-					}
-				} else {
-					// Only receives vertical flow from north_row inside this chunk.
-					north_row := row - WATER_N
-					for lx := 0; lx < CHUNK; lx += 8 {
-						store_f8(wt.depth, row + lx, load_f8(wt.depth, row + lx) + load_f8(wt.flow_z, north_row + lx))
-					}
-				}
-			}
-		}
-		if east_wrows != 0 {
-			es := water_slot(cx + 1, cz)
-			wt.wet_rows[es] |= east_wrows
-			wt.wet[es] = true
-			edge_masks[ci] |= EDGE_E
-			if !in_work[es] && wt.chunks[es] != nil do wt.awake[es] = true
-		}
-		if (frows & (u32(1) << (CHUNK - 1))) != 0 {
-			last_row := (bz + CHUNK - 1)*WATER_N + bx
-			south_row := south_bz*WATER_N + bx
-			south_nz := U8(0)
-			for lx := 0; lx < CHUNK; lx += 8 {
-				fz := load_f8(wt.flow_z, last_row + lx)
-				not_sea := simd.bit_not(load_b8_mask(wt.sea, south_row + lx))
-				eff := simd.bit_and(simd.lanes_ne(fz, zero), not_sea)
-				if simd.reduce_or(eff) != 0 {
-					south_nz = simd.bit_or(south_nz, eff)
-					d_s := load_f8(wt.depth, south_row + lx)
-					store_f8(wt.depth, south_row + lx, simd.select(eff, d_s + fz, d_s))
-				}
-			}
-			if simd.reduce_or(south_nz) != 0 {
-				ss := water_slot(cx, cz + 1)
-				wt.wet_rows[ss] |= 1
-				wt.wet[ss] = true
-				edge_masks[ci] |= EDGE_S
-				if !in_work[ss] && wt.chunks[ss] != nil do wt.awake[ss] = true
 			}
 		}
 	}
 
-	// Pass 3: supply and loss, and whether anything is still changing.
-	dry_step := F8(DRY_UP*WATER_STEP)
-	dry_min := F8(0.002)
-	redraw_eps := F8(0.004)
-	all_true := U8(0xFFFF_FFFF)
-	all_false := U8(0)
-	for c, ci in work {
-		cx, cz := c.key.x, c.key.z
-		s := water_slot(cx, cz)
-		if wt.calm_rest[s] {
-			wt.awake[s] = false
-			wt.stale[s] ||= wt.refresh[s]
-			wt.refresh[s] = false
-			continue
-		}
-		wrows := wt.wet_rows[s]
-		if wrows == 0 {
-			wt.awake[s] = false
-			wt.wet[s] = false
-			wt.refresh[s] = false
-			continue
-		}
-		west, east := wt.chunks[water_slot(cx - 1, cz)] == nil, wt.chunks[water_slot(cx + 1, cz)] == nil
-		north, south := wt.chunks[water_slot(cx, cz - 1)] == nil, wt.chunks[water_slot(cx, cz + 1)] == nil
-		bx := int(cx & (WATER_SPAN - 1))*CHUNK
-		bz := int(cz & (WATER_SPAN - 1))*CHUNK
-		max_change := zero
-		redraw_mask := all_false
-		already_stale := wt.stale[s]
-		redraw := false
-		new_wrows: u32
-		rim_mask: u8
-		has_sea, has_still := wt.has_sea[s], wt.has_still[s]
-		has_rim := west || east || north || south
-
-		if !has_sea && !has_still && !has_rim {
-			// Fast path for interior river/land chunks: no sea, no lakes, no unloaded rim.
-			for bits := wrows; bits != 0; bits &= bits - 1 {
-				lz := int(intrinsics.count_trailing_zeros(bits))
-				row := (bz + lz)*WATER_N + bx
-				b0, b31 := wt.before[row], wt.before[row + CHUNK - 1]
-				row_edge := lz == 0 || lz == CHUNK - 1
-				prev_row: [4]F8 = ---
-				if row_edge {
-					prev_row = {load_f8(wt.before, row), load_f8(wt.before, row + 8), load_f8(wt.before, row + 16), load_f8(wt.before, row + 24)}
-				}
-				row_wet := all_false
-				for lx := 0; lx < CHUNK; lx += 8 {
-					d := load_f8(wt.depth, row + lx)
-					standing := load_f8(wt.hold, row + lx) - load_f8(wt.floor, row + lx)
-					before := load_f8(wt.before, row + lx)
-					if simd.reduce_or(simd.bit_or(simd.lanes_gt(d, zero), simd.bit_or(simd.lanes_gt(standing, zero), simd.lanes_ne(before, zero)))) == 0 {
-						if !already_stale {
-							shown := load_f8(wt.shown, row + lx)
-							redraw_mask = simd.bit_or(redraw_mask, simd.lanes_gt(simd.abs(shown), redraw_eps))
-						}
-						continue
-					}
-					d_sub := d - dry_step
-					d_dry := simd.select(simd.lanes_lt(d_sub, dry_min), zero, d_sub)
-					res := simd.select(simd.lanes_gt(d, zero), d_dry, d)
-					res = simd.select(simd.lanes_gt(standing, zero), standing, res)
-
-					max_change = simd.max(max_change, simd.abs(res - before))
-					if !already_stale {
-						shown := load_f8(wt.shown, row + lx)
-						redraw_mask = simd.bit_or(redraw_mask, simd.lanes_gt(simd.abs(res - shown), redraw_eps))
-					}
-					row_wet = simd.bit_or(row_wet, simd.lanes_gt(res, zero))
-					store_f8(wt.depth, row + lx, res)
-					store_f8(wt.before, row + lx, res)
-				}
-				if !already_stale && simd.reduce_or(redraw_mask) != 0 {
-					already_stale = true
-					redraw = true
-				}
-				if wt.before[row] != b0 do rim_mask |= EDGE_W
-				if wt.before[row + CHUNK - 1] != b31 do rim_mask |= EDGE_E
-				if row_edge {
-					ch := simd.bit_or(
-						simd.bit_or(simd.lanes_ne(load_f8(wt.before, row), prev_row[0]), simd.lanes_ne(load_f8(wt.before, row + 8), prev_row[1])),
-						simd.bit_or(simd.lanes_ne(load_f8(wt.before, row + 16), prev_row[2]), simd.lanes_ne(load_f8(wt.before, row + 24), prev_row[3])),
-					)
-					if simd.reduce_or(ch) != 0 do rim_mask |= EDGE_N if lz == 0 else EDGE_S
-				}
-				if simd.reduce_or(row_wet) != 0 do new_wrows |= u32(1) << u32(lz)
-			}
-		} else {
-			west_v := U8{0xFFFF_FFFF if west else 0, 0, 0, 0, 0, 0, 0, 0}
-			east_v := U8{0, 0, 0, 0, 0, 0, 0, 0xFFFF_FFFF if east else 0}
-			for bits := wrows; bits != 0; bits &= bits - 1 {
-				lz := int(intrinsics.count_trailing_zeros(bits))
-				row := (bz + lz)*WATER_N + bx
-				b0, b31 := wt.before[row], wt.before[row + CHUNK - 1]
-				row_edge := lz == 0 || lz == CHUNK - 1
-				prev_row: [4]F8 = ---
-				if row_edge {
-					prev_row = {load_f8(wt.before, row), load_f8(wt.before, row + 8), load_f8(wt.before, row + 16), load_f8(wt.before, row + 24)}
-				}
-				row_rim := (north && lz == 0) || (south && lz == CHUNK - 1)
-				rim_first := all_true if row_rim else west_v
-				rim_mid := all_true if row_rim else all_false
-				rim_last := all_true if row_rim else east_v
-				row_wet := all_false
-				for lx := 0; lx < CHUNK; lx += 8 {
-					d := load_f8(wt.depth, row + lx)
-					standing := load_f8(wt.hold, row + lx) - load_f8(wt.floor, row + lx)
-					before := load_f8(wt.before, row + lx)
-					if simd.reduce_or(simd.bit_or(simd.lanes_gt(d, zero), simd.bit_or(simd.lanes_gt(standing, zero), simd.lanes_ne(before, zero)))) == 0 {
-						if !already_stale {
-							shown := load_f8(wt.shown, row + lx)
-							redraw_mask = simd.bit_or(redraw_mask, simd.lanes_gt(simd.abs(shown), redraw_eps))
-						}
-						continue
-					}
-					rim_m := rim_first if lx == 0 else (rim_last if lx == CHUNK - 8 else rim_mid)
-					sea_m := load_b8_mask(wt.sea, row + lx) if has_sea else all_false
-					still_m := load_b8_mask(wt.still, row + lx) if has_still else all_false
-
-					d_sub := d - dry_step
-					d_dry := simd.select(simd.lanes_lt(d_sub, dry_min), zero, d_sub)
-					res := simd.select(simd.lanes_gt(d, zero), d_dry, d)
-					res = simd.select(simd.lanes_gt(standing, zero), standing, res)
-					if has_still do res = simd.select(still_m, d, res)
-					res = simd.select(simd.bit_or(sea_m, rim_m), simd.max(standing, zero), res)
-
-					max_change = simd.max(max_change, simd.abs(res - before))
-					if !already_stale {
-						shown := load_f8(wt.shown, row + lx)
-						redraw_mask = simd.bit_or(redraw_mask, simd.lanes_gt(simd.abs(res - shown), redraw_eps))
-					}
-					row_wet = simd.bit_or(row_wet, simd.lanes_gt(res, zero))
-					store_f8(wt.depth, row + lx, res)
-					store_f8(wt.before, row + lx, res)
-				}
-				if !already_stale && simd.reduce_or(redraw_mask) != 0 {
-					already_stale = true
-					redraw = true
-				}
-				if wt.before[row] != b0 do rim_mask |= EDGE_W
-				if wt.before[row + CHUNK - 1] != b31 do rim_mask |= EDGE_E
-				if row_edge {
-					ch := simd.bit_or(
-						simd.bit_or(simd.lanes_ne(load_f8(wt.before, row), prev_row[0]), simd.lanes_ne(load_f8(wt.before, row + 8), prev_row[1])),
-						simd.bit_or(simd.lanes_ne(load_f8(wt.before, row + 16), prev_row[2]), simd.lanes_ne(load_f8(wt.before, row + 24), prev_row[3])),
-					)
-					if simd.reduce_or(ch) != 0 do rim_mask |= EDGE_N if lz == 0 else EDGE_S
-				}
-				if simd.reduce_or(row_wet) != 0 do new_wrows |= u32(1) << u32(lz)
-			}
-		}
-		change := simd.reduce_max(max_change)
-		wet := new_wrows != 0
-		wt.awake[s] = change > 0.0002
-		wt.wet_rows[s] = new_wrows
-		wt.wet[s] = wet
-		// Supplied columns can have the same depth before and after a
-		// neighbour loads, while their velocity changed from zero.
-		wt.stale[s] ||= redraw || wt.refresh[s] && wet
-		wt.refresh[s] = false
-		if wt.awake[s] do edge_masks[ci] |= rim_mask
-	}
-
-	// Only wake neighbours across borders that have active flux or rim depth changes
-	// (plus diagonal corners when both adjacent edges are active).
-	for c, ci in work {
-		cx, cz := c.key.x, c.key.z
-		s := water_slot(cx, cz)
-		if !wt.awake[s] do continue
-		emask := edge_masks[ci]
-		if (emask & EDGE_W) == 0 {
-			ws := water_slot(cx - 1, cz)
-			if wt.chunks[ws] != nil && wt.flow_rows[ws] != 0 {
-				bx := int(cx & (WATER_SPAN - 1))*CHUNK
-				bz := int(cz & (WATER_SPAN - 1))*CHUNK
-				wbx := (bx - 1) & (WATER_N - 1)
-				for bits := wt.flow_rows[ws]; bits != 0; bits &= bits - 1 {
-					lz := int(intrinsics.count_trailing_zeros(bits))
-					zr := (bz + lz)*WATER_N
-					if wt.flow_x[zr + wbx] != 0 && !wt.sea[zr + bx] {
-						emask |= EDGE_W
-						break
-					}
-				}
-			}
-		}
-		if (emask & EDGE_N) == 0 {
-			ns := water_slot(cx, cz - 1)
-			if wt.chunks[ns] != nil && (wt.flow_rows[ns] & (u32(1) << (CHUNK - 1))) != 0 {
-				bx := int(cx & (WATER_SPAN - 1))*CHUNK
-				bz := int(cz & (WATER_SPAN - 1))*CHUNK
-				nrow := ((bz - 1) & (WATER_N - 1))*WATER_N + bx
-				crow := bz*WATER_N + bx
-				for lx := 0; lx < CHUNK; lx += 8 {
-					fz := load_f8(wt.flow_z, nrow + lx)
-					not_sea := simd.bit_not(load_b8_mask(wt.sea, crow + lx))
-					if simd.reduce_or(simd.bit_and(simd.lanes_ne(fz, zero), not_sea)) != 0 {
-						emask |= EDGE_N
-						break
-					}
-				}
-			}
-		}
-		if emask == 0 do continue
-		if (emask & EDGE_W) != 0 do if ns := water_slot(cx - 1, cz); wt.chunks[ns] != nil do wt.awake[ns] = true
-		if (emask & EDGE_E) != 0 do if ns := water_slot(cx + 1, cz); wt.chunks[ns] != nil do wt.awake[ns] = true
-		if (emask & EDGE_N) != 0 do if ns := water_slot(cx, cz - 1); wt.chunks[ns] != nil do wt.awake[ns] = true
-		if (emask & EDGE_S) != 0 do if ns := water_slot(cx, cz + 1); wt.chunks[ns] != nil do wt.awake[ns] = true
-		if (emask & (EDGE_W | EDGE_N)) == (EDGE_W | EDGE_N) do if ns := water_slot(cx - 1, cz - 1); wt.chunks[ns] != nil do wt.awake[ns] = true
-		if (emask & (EDGE_E | EDGE_N)) == (EDGE_E | EDGE_N) do if ns := water_slot(cx + 1, cz - 1); wt.chunks[ns] != nil do wt.awake[ns] = true
-		if (emask & (EDGE_W | EDGE_S)) == (EDGE_W | EDGE_S) do if ns := water_slot(cx - 1, cz + 1); wt.chunks[ns] != nil do wt.awake[ns] = true
-		if (emask & (EDGE_E | EDGE_S)) == (EDGE_E | EDGE_S) do if ns := water_slot(cx + 1, cz + 1); wt.chunks[ns] != nil do wt.awake[ns] = true
-	}
-}
-
-@(private="file")
-cell_calm_ok :: #force_inline proc(wt: ^Water, j: int) -> bool {
-	f, d := wt.floor[j], wt.depth[j]
-	if f == WALL || (d <= SHOWN && f >= SEA_SURFACE - 0.05) do return true
-	return d > SHOWN && !wt.roof[j] && abs(f + d - SEA_SURFACE) <= 0.001 && abs(wt.flow_x[j]) <= 1e-4 && abs(wt.flow_z[j]) <= 1e-4
-}
-
-// Scan one chunk's columns once: copy depth into shown, build the wet (depth > SHOWN) bitmask,
-// and compute the calm-sea bitmask via separable 3x3 erosion over the 34x34 neighbourhood.
-@(private="file")
-water_scan_chunk :: proc(wt: ^Water, c: ^Chunk, s: int) -> (shown_row, calm_row: [CHUNK]u32, any_shown, any_calm, all_calm: bool) {
-	bx := int(c.key.x & (WATER_SPAN - 1))*CHUNK
-	bz := int(c.key.z & (WATER_SPAN - 1))*CHUNK
-	shown_v := F8(SHOWN)
-	zero := F8(0)
-	wrows := wt.wet_rows[s]
-	old_srows := wt.shown_rows[s]
-	any_shown_bits: u32
-
-	// Clear shown on rows that dried up since the previous scan.
-	for clear_bits := old_srows & ~wrows; clear_bits != 0; clear_bits &= clear_bits - 1 {
-		lz := int(intrinsics.count_trailing_zeros(clear_bits))
-		row := (bz + lz)*WATER_N + bx
-		slice.zero(wt.shown[row:row + CHUNK])
-	}
-	if wrows == 0 {
-		wt.shown_rows[s] = 0
-		return {}, {}, false, false, false
-	}
-
-	if !wt.has_sea[s] {
-		new_srows: u32
-		for bits := wrows; bits != 0; bits &= bits - 1 {
-			lz := int(intrinsics.count_trailing_zeros(bits))
-			row := (bz + lz)*WATER_N + bx
-			s_bits: u32
-			nz := U8(0)
-			for lx := 0; lx < CHUNK; lx += 8 {
-				d := load_f8(wt.depth, row + lx)
-				store_f8(wt.shown, row + lx, d)
-				nz = simd.bit_or(nz, simd.lanes_gt(d, zero))
-				s_bits |= mask8_bits(simd.lanes_gt(d, shown_v)) << u32(lx)
-			}
-			shown_row[lz] = s_bits
-			any_shown_bits |= s_bits
-			if simd.reduce_or(nz) != 0 do new_srows |= u32(1) << u32(lz)
-		}
-		wt.shown_rows[s] = new_srows
-		return shown_row, {}, any_shown_bits != 0, false, false
-	}
-
-	deep_v := F8(1.5)
-	sea_deep_row: [CHUNK]u32
-	any_sea_bits: u32
-	new_srows: u32
-	for bits := wrows; bits != 0; bits &= bits - 1 {
-		lz := int(intrinsics.count_trailing_zeros(bits))
-		row := (bz + lz)*WATER_N + bx
-		s_bits, d_bits: u32
-		nz := U8(0)
-		for lx := 0; lx < CHUNK; lx += 8 {
-			d := load_f8(wt.depth, row + lx)
-			store_f8(wt.shown, row + lx, d)
-			nz = simd.bit_or(nz, simd.lanes_gt(d, zero))
-			s_bits |= mask8_bits(simd.lanes_gt(d, shown_v)) << u32(lx)
-			sea_m := load_b8_mask(wt.sea, row + lx)
-			d_bits |= mask8_bits(simd.bit_and(sea_m, simd.lanes_ge(d, deep_v))) << u32(lx)
-		}
-		shown_row[lz] = s_bits
-		sea_deep_row[lz] = d_bits
-		any_shown_bits |= s_bits
-		any_sea_bits |= d_bits
-		if simd.reduce_or(nz) != 0 do new_srows |= u32(1) << u32(lz)
-	}
-	wt.shown_rows[s] = new_srows
-	if any_shown_bits == 0 do return {}, {}, false, false, false
-	if any_sea_bits == 0 do return shown_row, {}, true, false, false
-
-	west_x := (bx - 1) & (WATER_N - 1)
-	east_x := (bx + CHUNK) & (WATER_N - 1)
-	wall_v := F8(WALL)
-	sea_v := F8(SEA_SURFACE)
-	bank_v := F8(SEA_SURFACE - 0.05)
-	lvl_eps := F8(0.001)
-	flow_eps := F8(1e-4)
-
-	h3: [CHUNK + 2]u32
-	for rz in 0..<CHUNK + 2 {
-		need := (rz >= 2 && sea_deep_row[rz - 2] != 0) ||
-			(rz >= 1 && rz <= CHUNK && sea_deep_row[rz - 1] != 0) ||
-			(rz < CHUNK && sea_deep_row[rz] != 0)
-		if !need do continue
-		z_row := ((bz - 1 + rz) & (WATER_N - 1))*WATER_N
-		mid: u32
-		base := z_row + bx
-		for lx := 0; lx < CHUNK; lx += 8 {
-			f := load_f8(wt.floor, base + lx)
-			d := load_f8(wt.depth, base + lx)
-			dry_le := simd.lanes_le(d, shown_v)
-			is_dry_ok := simd.bit_or(simd.lanes_eq(f, wall_v), simd.bit_and(dry_le, simd.lanes_ge(f, bank_v)))
-			roof_m := load_b8_mask(wt.roof, base + lx)
-			fx := load_f8(wt.flow_x, base + lx)
-			fz := load_f8(wt.flow_z, base + lx)
-			is_wet_ok := simd.bit_and_not(
-				simd.bit_and(
-					simd.lanes_gt(d, shown_v),
-					simd.bit_and(
-						simd.lanes_le(simd.abs(f + d - sea_v), lvl_eps),
-						simd.bit_and(simd.lanes_le(simd.abs(fx), flow_eps), simd.lanes_le(simd.abs(fz), flow_eps)),
-					),
-				),
-				roof_m,
-			)
-			ok_m := simd.bit_or(is_dry_ok, is_wet_ok)
-			mid |= mask8_bits(ok_m) << u32(lx)
-		}
-		ok := u64(u32(cell_calm_ok(wt, z_row + west_x))) | (u64(mid) << 1) | (u64(u32(cell_calm_ok(wt, z_row + east_x))) << (CHUNK + 1))
-		h3[rz] = u32(ok & (ok >> 1) & (ok >> 2))
-	}
-
-	all_bits: u32 = 0xFFFF_FFFF
-	any_calm_bits: u32
+	// ---- Pass 1a: X-Face HLL Fluxes (lz = 0..31, ix = 0..32 in uniform 4-wide SIMD) ----
 	for lz in 0..<CHUNK {
-		cm := h3[lz] & h3[lz + 1] & h3[lz + 2] & sea_deep_row[lz]
-		calm_row[lz] = cm
-		all_bits &= cm
-		any_calm_bits |= cm
-	}
-	return shown_row, calm_row, true, any_calm_bits != 0, all_bits == 0xFFFF_FFFF
-}
-
-// Precomputed 1/n and 2*round(4*r/n) tables for corner averaging (n in 1..4, r in 0..n).
-@(private="file")
-INV_N := [5]f32{0, 1, 0.5, 1.0/3.0, 0.25}
-@(private="file")
-ROOF_PACK := [5][5]f32{
-	{0, 0, 0, 0, 0},
-	{0, 8, 0, 0, 0},
-	{0, 4, 8, 0, 0},
-	{0, 2, 6, 8, 0},
-	{0, 2, 4, 6, 8},
-}
-
-@(private="file")
-Cell_Cache :: struct { top, depth, lo_y, hi_y: f32, vel: [2]f32 }
-
-// The water surface of a chunk: 2D greedy-merged quads for calm sea, a top for each active
-// wet column, and a sheet down each side where the water next to it is lower.
-@(private="file")
-water_surface_rows :: proc(wt: ^Water, c: ^Chunk, shown_row, calm_row: [CHUNK]u32, any_calm: bool, out: ^[dynamic]Water_Quad) {
-	// 1. 2D greedy merge of calm sea rectangles.
-	if any_calm {
-		rem := calm_row
-		for lz in 0..<CHUNK {
-			for rem[lz] != 0 {
-				x0 := intrinsics.count_trailing_zeros(rem[lz])
-				w := intrinsics.count_trailing_zeros(~(rem[lz] >> x0))
-				mask := u32((u64(1) << w) - 1) << x0
-				z1 := lz + 1
-				for z1 < CHUNK && (rem[z1] & mask) == mask {
-					rem[z1] &~= mask
-					z1 += 1
+		h_row := (lz + 1) * H_STRIDE
+		f_row := lz * H_STRIDE
+		for ix := 0; ix <= CHUNK; ix += 4 {
+			oL := h_row + ix
+			oR := oL + 1
+			hL := simd.from_slice(#simd[4]f32, halo.h[oL:oL + 4])
+			hR := simd.from_slice(#simd[4]f32, halo.h[oR:oR + 4])
+			lanes := min(4, (CHUNK + 1) - ix)
+			if simd.reduce_max(simd.max(hL, hR)) <= WATER_H_DRY {
+				for lane in 0..<lanes {
+					fo := f_row + ix + lane
+					halo.fx_Lh[fo], halo.fx_Lqn[fo], halo.fx_Lqt[fo] = 0, 0, 0
+					halo.fx_Rh[fo], halo.fx_Rqn[fo], halo.fx_Rqt[fo] = 0, 0, 0
+					halo.sx_L[fo], halo.sx_R[fo] = 0, 0
 				}
-				rem[lz] &~= mask
-				a, b, fz0, fz1 := f32(x0), f32(x0 + w), f32(lz), f32(z1)
-				append(out, Water_Quad{{{a, SEA_SURFACE, fz0}, {b, SEA_SURFACE, fz0}, {a, SEA_SURFACE, fz1}, {b, SEA_SURFACE, fz1}}, {CALM, CALM, CALM, CALM}})
-			}
-		}
-	}
-
-	// 2. Find active (wet, non-calm) columns and the exact corners & cells they touch.
-	active_row: [CHUNK]u32
-	need_corner: [CHUNK + 1]u64
-	any_active: u32
-	active_count: u32
-	for lz in 0..<CHUNK {
-		act := shown_row[lz] & ~calm_row[lz]
-		active_row[lz] = act
-		any_active |= act
-		if act != 0 {
-			active_count += intrinsics.count_ones(act)
-			cm := u64(act) | (u64(act) << 1)
-			need_corner[lz] |= cm
-			need_corner[lz + 1] |= cm
-		}
-	}
-	if any_active == 0 do return
-
-	need_cell: [CHUNK + 2]u64
-	for vz in 0..<CHUNK + 1 {
-		if cm := need_corner[vz]; cm != 0 {
-			km := cm | (cm << 1)
-			need_cell[vz] |= km
-			need_cell[vz + 1] |= km
-		}
-	}
-
-	bx := int(c.key.x & (WATER_SPAN - 1))*CHUNK
-	bz := int(c.key.z & (WATER_SPAN - 1))*CHUNK
-	col_x: [CHUNK + 3]int = ---
-	row_z: [CHUNK + 3]int = ---
-	for k in 0..<CHUNK + 3 {
-		col_x[k] = (bx - 2 + k) & (WATER_N - 1)
-		row_z[k] = ((bz - 2 + k) & (WATER_N - 1))*WATER_N
-	}
-
-	// 3. Precompute cell top/depth/clamp-bounds/velocity ONCE per needed cell in the 34x34 window.
-	// Dry cells store top=0, depth=0, vel=0, lo_y=hi_y=floor so Steps 4 and 5 run branchlessly.
-	cells: [(CHUNK + 2)*(CHUNK + 2)]Cell_Cache = ---
-	cell_roof: [CHUNK + 2]u64
-	any_roof := false
-	HALF_INV_STEP :: f32(0.5/WATER_STEP)
-	for rz in 0..<CHUNK + 2 {
-		bits := need_cell[rz]
-		if bits == 0 do continue
-		zr := row_z[rz + 1]
-		zn := row_z[rz]
-		base := rz*(CHUNK + 2)
-		r_mask: u64
-		for bits != 0 {
-			rx := int(intrinsics.count_trailing_zeros(bits))
-			bits &= bits - 1
-			idx := zr + col_x[rx + 1]
-			d := wt.depth[idx]
-			f := wt.floor[idx]
-			if d <= SHOWN {
-				cells[base + rx] = {0, 0, f, f, {}}
 				continue
 			}
-			inv := HALF_INV_STEP/max(d, 0.08)
-			if wt.roof[idx] do r_mask |= u64(1) << u64(rx)
-			top := f + d
-			cells[base + rx] = {
-				top = top,
-				depth = d,
-				lo_y = f + 0.01,
-				hi_y = top + 0.25,
-				vel = {(wt.flow_x[idx] + wt.flow_x[zr + col_x[rx]])*inv, (wt.flow_z[idx] + wt.flow_z[zn + col_x[rx + 1]])*inv},
+			zL := simd.from_slice(#simd[4]f32, halo.z[oL:oL + 4])
+			uL := simd.from_slice(#simd[4]f32, halo.u[oL:oL + 4])
+			vL := simd.from_slice(#simd[4]f32, halo.v[oL:oL + 4])
+			zR := simd.from_slice(#simd[4]f32, halo.z[oR:oR + 4])
+			uR := simd.from_slice(#simd[4]f32, halo.u[oR:oR + 4])
+			vR := simd.from_slice(#simd[4]f32, halo.v[oR:oR + 4])
+
+			fh, fqn, fqt, smL, smR := water_hll_face_simd(zL, hL, uL, vL, zR, hR, uR, vR)
+
+			fh_a := simd.to_array(fh)
+			fqn_a := simd.to_array(fqn)
+			fqt_a := simd.to_array(fqt)
+			smL_a := simd.to_array(smL)
+			smR_a := simd.to_array(smR)
+
+			for lane in 0..<lanes {
+				fo := f_row + ix + lane
+				fhv, fqnv, fqtv := fh_a[lane], fqn_a[lane], fqt_a[lane]
+				halo.fx_Lh[fo], halo.fx_Lqn[fo], halo.fx_Lqt[fo] = fhv, fqnv, fqtv
+				halo.fx_Rh[fo], halo.fx_Rqn[fo], halo.fx_Rqt[fo] = fhv, fqnv, fqtv
+				halo.sx_L[fo], halo.sx_R[fo] = smL_a[lane], smR_a[lane]
 			}
-		}
-		if r_mask != 0 {
-			cell_roof[rz] = r_mask
-			any_roof = true
+			// Gate scalar waterfall lip-to-pool checks on SIMD max(|zL - zR|) > FALL_DROP_MIN!
+			if simd.reduce_max(simd.abs(zL - zR)) > FALL_DROP_MIN {
+				for lane in 0..<lanes {
+					e := ix + lane
+					fo := f_row + e
+					fhv := fh_a[lane]
+					z_l, h_l := halo.z[oL + lane], halo.h[oL + lane]
+					z_r, h_r := halo.z[oR + lane], halo.h[oR + lane]
+					if z_l < WALL*0.5 && z_r < WALL*0.5 {
+						if z_l - z_r > FALL_DROP_MIN && (z_r + h_r) < z_l - 0.5 && h_l > WATER_H_DRY && fhv > 0 {
+							halo.fx_Rh[fo], halo.fx_Rqn[fo], halo.fx_Rqt[fo] = 0, 0, 0
+							if e >= 1 && e <= CHUNK {
+								drop_h := max((z_l + h_l) - max(z_r + h_r, z_r), FALL_DROP_MIN)
+								tau := math.sqrt(2*drop_h/WATER_GRAVITY)
+								u_lip := clamp(max(halo.u[oL + lane], 0.5), 0.5, WATER_U_MAX)
+								reach := i32(math.round(clamp(u_lip*tau, 1.0, 12.0)))
+								lip_wx, lip_wz := cx*CHUNK + i32(e - 1), cz*CHUNK + i32(lz)
+								ticks := max(u64(1), u64(math.round(f64(tau)/DT_SUB)))
+								append(&wt.rt.job_parcels[work_idx], Fall_Parcel{
+									arrive_tick  = src.tick + ticks,
+									land_x       = lip_wx + reach,
+									land_z       = lip_wz,
+									lip_x        = lip_wx,
+									lip_z        = lip_wz,
+									volume       = fhv * f32(DT_SUB),
+									dir_x        = 1,
+									dir_z        = 0,
+									impact_speed = math.sqrt(2*WATER_GRAVITY*drop_h),
+								})
+							}
+						} else if z_r - z_l > FALL_DROP_MIN && (z_l + h_l) < z_r - 0.5 && h_r > WATER_H_DRY && fhv < 0 {
+							halo.fx_Lh[fo], halo.fx_Lqn[fo], halo.fx_Lqt[fo] = 0, 0, 0
+							if e < CHUNK {
+								drop_h := max((z_r + h_r) - max(z_l + h_l, z_l), FALL_DROP_MIN)
+								tau := math.sqrt(2*drop_h/WATER_GRAVITY)
+								u_lip := clamp(max(-halo.u[oR + lane], 0.5), 0.5, WATER_U_MAX)
+								reach := i32(math.round(clamp(u_lip*tau, 1.0, 12.0)))
+								lip_wx, lip_wz := cx*CHUNK + i32(e), cz*CHUNK + i32(lz)
+								ticks := max(u64(1), u64(math.round(f64(tau)/DT_SUB)))
+								append(&wt.rt.job_parcels[work_idx], Fall_Parcel{
+									arrive_tick  = src.tick + ticks,
+									land_x       = lip_wx - reach,
+									land_z       = lip_wz,
+									lip_x        = lip_wx,
+									lip_z        = lip_wz,
+									volume       = (-fhv) * f32(DT_SUB),
+									dir_x        = -1,
+									dir_z        = 0,
+									impact_speed = math.sqrt(2*WATER_GRAVITY*drop_h),
+								})
+							}
+						}
+					}
+				}
+			}
 		}
 	}
 
-	// 4. Branchless precomputation of raw corner height, flow/depth/broken and roof_pack ONCE per 33x33 corner.
-	Corner_Cache :: struct { raw_y, roof_pack: f32, more: [4]f32 }
-	corners: [(CHUNK + 1)*(CHUNK + 1)]Corner_Cache = ---
-	wall4 := F4(WALL)
-	nwall4 := F4(-WALL)
-	zero4 := F4(0)
-	for vz in 0..<CHUNK + 1 {
-		bits := need_corner[vz]
-		if bits == 0 do continue
-		cbase := vz*(CHUNK + 1)
-		r0 := vz*(CHUNK + 2)
-		r1 := r0 + (CHUNK + 2)
-		rr0 := cell_roof[vz]
-		rr1 := cell_roof[vz + 1]
-		for bits != 0 {
-			vx := int(intrinsics.count_trailing_zeros(bits))
-			bits &= bits - 1
-			p0 := &cells[r0 + vx]
-			p1 := &cells[r0 + vx + 1]
-			p2 := &cells[r1 + vx]
-			p3 := &cells[r1 + vx + 1]
-
-			d4 := F4{p0.depth, p1.depth, p2.depth, p3.depth}
-			wet4 := simd.lanes_gt(d4, zero4)
-			top4 := F4{p0.top, p1.top, p2.top, p3.top}
-			lo := simd.reduce_min(simd.select(wet4, top4, wall4))
-			hi := simd.reduce_max(simd.select(wet4, top4, nwall4))
-			ni: u32
-			when ODIN_ARCH == .arm64 {
-				I4 :: #simd[4]i32
-				ni = u32(-simd.reduce_add_bisect(transmute(I4)wet4))
-			} else {
-				ni = intrinsics.count_ones(u32(transmute(u8)simd.extract_msbs(wet4)))
+	// ---- Pass 1b: Z-Face HLL Fluxes (iz = 0..32, lx = 0..31 in exact 8 x 4-wide SIMD) ----
+	for iz in 0..=CHUNK {
+		rL := iz * H_STRIDE + 1
+		rR := (iz + 1) * H_STRIDE + 1
+		f_row := iz * CHUNK
+		for lx := 0; lx < CHUNK; lx += 4 {
+			oL := rL + lx
+			oR := rR + lx
+			hL := simd.from_slice(#simd[4]f32, halo.h[oL:oL + 4])
+			hR := simd.from_slice(#simd[4]f32, halo.h[oR:oR + 4])
+			if simd.reduce_max(simd.max(hL, hR)) <= WATER_H_DRY {
+				fo := f_row + lx
+				for lane in 0..<4 {
+					halo.fz_Lh[fo + lane], halo.fz_Lqn[fo + lane], halo.fz_Lqt[fo + lane] = 0, 0, 0
+					halo.fz_Rh[fo + lane], halo.fz_Rqn[fo + lane], halo.fz_Rqt[fo + lane] = 0, 0, 0
+					halo.sz_L[fo + lane], halo.sz_R[fo + lane] = 0, 0
+				}
+				continue
 			}
-			inv_n := INV_N[ni]
-			sum := (p0.top + p1.top) + (p2.top + p3.top)
-			depth := (p0.depth + p1.depth) + (p2.depth + p3.depth)
-			fx := (p0.vel.x + p1.vel.x) + (p2.vel.x + p3.vel.x)
-			fz := (p0.vel.y + p1.vel.y) + (p2.vel.y + p3.vel.y)
+			zL := simd.from_slice(#simd[4]f32, halo.z[oL:oL + 4])
+			// Normal velocity along +z is `v`, tangential is `u`
+			nL := simd.from_slice(#simd[4]f32, halo.v[oL:oL + 4])
+			tL := simd.from_slice(#simd[4]f32, halo.u[oL:oL + 4])
+			zR := simd.from_slice(#simd[4]f32, halo.z[oR:oR + 4])
+			nR := simd.from_slice(#simd[4]f32, halo.v[oR:oR + 4])
+			tR := simd.from_slice(#simd[4]f32, halo.u[oR:oR + 4])
 
-			rpack: f32
-			if any_roof {
-				ri := intrinsics.count_ones((rr0 >> u64(vx)) & 3) + intrinsics.count_ones((rr1 >> u64(vx)) & 3)
-				rpack = ROOF_PACK[ni][ri]
+			fh, fqn, fqt, smL, smR := water_hll_face_simd(zL, hL, nL, tL, zR, hR, nR, tR)
+
+			fh_a := simd.to_array(fh)
+			fqn_a := simd.to_array(fqn)
+			fqt_a := simd.to_array(fqt)
+			smL_a := simd.to_array(smL)
+			smR_a := simd.to_array(smR)
+
+			for lane in 0..<4 {
+				fo := f_row + lx + lane
+				fhv, fqnv, fqtv := fh_a[lane], fqn_a[lane], fqt_a[lane]
+				halo.fz_Lh[fo], halo.fz_Lqn[fo], halo.fz_Lqt[fo] = fhv, fqnv, fqtv
+				halo.fz_Rh[fo], halo.fz_Rqn[fo], halo.fz_Rqt[fo] = fhv, fqnv, fqtv
+				halo.sz_L[fo], halo.sz_R[fo] = smL_a[lane], smR_a[lane]
 			}
-			corners[cbase + vx] = {
-				raw_y = sum*inv_n,
-				roof_pack = rpack,
-				more = {fx*inv_n, fz*inv_n, depth*0.25, clamp((hi - lo - 0.05)*(1.0/0.6), 0, 1) + rpack},
+			if simd.reduce_max(simd.abs(zL - zR)) > FALL_DROP_MIN {
+				for lane in 0..<4 {
+					col := lx + lane
+					fo := f_row + col
+					fhv := fh_a[lane]
+					z_l, h_l := halo.z[oL + lane], halo.h[oL + lane]
+					z_r, h_r := halo.z[oR + lane], halo.h[oR + lane]
+					if z_l < WALL*0.5 && z_r < WALL*0.5 {
+						if z_l - z_r > FALL_DROP_MIN && (z_r + h_r) < z_l - 0.5 && h_l > WATER_H_DRY && fhv > 0 {
+							halo.fz_Rh[fo], halo.fz_Rqn[fo], halo.fz_Rqt[fo] = 0, 0, 0
+							if iz >= 1 && iz <= CHUNK {
+								drop_h := max((z_l + h_l) - max(z_r + h_r, z_r), FALL_DROP_MIN)
+								tau := math.sqrt(2*drop_h/WATER_GRAVITY)
+								u_lip := clamp(max(halo.v[oL + lane], 0.5), 0.5, WATER_U_MAX)
+								reach := i32(math.round(clamp(u_lip*tau, 1.0, 12.0)))
+								lip_wx, lip_wz := cx*CHUNK + i32(col), cz*CHUNK + i32(iz - 1)
+								ticks := max(u64(1), u64(math.round(f64(tau)/DT_SUB)))
+								append(&wt.rt.job_parcels[work_idx], Fall_Parcel{
+									arrive_tick  = src.tick + ticks,
+									land_x       = lip_wx,
+									land_z       = lip_wz + reach,
+									lip_x        = lip_wx,
+									lip_z        = lip_wz,
+									volume       = fhv * f32(DT_SUB),
+									dir_x        = 0,
+									dir_z        = 1,
+									impact_speed = math.sqrt(2*WATER_GRAVITY*drop_h),
+								})
+							}
+						} else if z_r - z_l > FALL_DROP_MIN && (z_l + h_l) < z_r - 0.5 && h_r > WATER_H_DRY && fhv < 0 {
+							halo.fz_Lh[fo], halo.fz_Lqn[fo], halo.fz_Lqt[fo] = 0, 0, 0
+							if iz < CHUNK {
+								drop_h := max((z_r + h_r) - max(z_l + h_l, z_l), FALL_DROP_MIN)
+								tau := math.sqrt(2*drop_h/WATER_GRAVITY)
+								u_lip := clamp(max(-halo.v[oR + lane], 0.5), 0.5, WATER_U_MAX)
+								reach := i32(math.round(clamp(u_lip*tau, 1.0, 12.0)))
+								lip_wx, lip_wz := cx*CHUNK + i32(col), cz*CHUNK + i32(iz)
+								ticks := max(u64(1), u64(math.round(f64(tau)/DT_SUB)))
+								append(&wt.rt.job_parcels[work_idx], Fall_Parcel{
+									arrive_tick  = src.tick + ticks,
+									land_x       = lip_wx,
+									land_z       = lip_wz - reach,
+									lip_x        = lip_wx,
+									lip_z        = lip_wz,
+									volume       = (-fhv) * f32(DT_SUB),
+									dir_x        = 0,
+									dir_z        = -1,
+									impact_speed = math.sqrt(2*WATER_GRAVITY*drop_h),
+								})
+							}
+						}
+					}
+				}
 			}
 		}
 	}
 
-	// 5. Emit top quads and waterfall sheets directly into `out`.
-	base_len := len(out)
-	non_zero_resize(out, base_len + int(active_count)*5)
-	dst := raw_data(out^)
-	n_out := base_len
+	// ---- Pass 2: Canonical `(-x, +x, -z, +z)` Reduction, Vorticity, Manning & D7 Boundaries ----
+	dt_f := f32(DT_SUB)
+	t_sim := f64(src.tick) * DT_SUB
+	swell_k := f32(math.TAU) / max(wt.swell_wavelength, 4.0)
+	swell_phase1 := f32(math.mod(t_sim * (math.TAU / max(f64(wt.swell_period), 1.0)), math.TAU))
+	swell_phase2 := f32(math.mod(t_sim * (math.TAU / max(f64(wt.swell_period)*0.71, 1.0)), math.TAU))
+	foam_decay := math.exp(-dt_f / 3.5)
+	turb_decay := math.exp(-dt_f / 18.0)
 
-	sides := [4][4]i32{{1, 0, 1, 3}, {-1, 0, 0, 2}, {0, 1, 2, 3}, {0, -1, 0, 1}}   // dx, dz, corner a, corner b
-	Sheet :: struct { falls: bool, below: [2]f32, white: f32 }
-	LEAN :: 0.12
-	N_STRIDE :: CHUNK + 2
+	max_dh := f32(0)
+	max_dq := f32(0)
+	max_df := f32(0)
+	any_wet := false
+	all_calm := true
+	wake_edges: u8 = 0
+	wet_toggled := false
+	swash_on := wt.coastal_swash_enabled && st.has_swash
 
 	for lz in 0..<CHUNK {
-		bits := active_row[lz]
-		if bits == 0 do continue
-		cr0 := lz*(CHUNK + 1)
-		cr1 := cr0 + (CHUNK + 1)
-		cell_row := (lz + 1)*N_STRIDE + 1
-		fz := f32(lz)
-		for bits != 0 {
-			lx := int(intrinsics.count_trailing_zeros(bits))
-			bits &= bits - 1
-			ci := cell_row + lx
-			cc := &cells[ci]
-			top_i, di := cc.top, cc.depth
+		h_row := (lz + 1) * H_STRIDE
+		fx_row := lz * H_STRIDE
+		fz_n := lz * CHUNK
+		fz_s := (lz + 1) * CHUNK
+		cell_row := lz * CHUNK
 
-			c0 := &corners[cr0 + lx]
-			c1 := &corners[cr0 + lx + 1]
-			c2 := &corners[cr1 + lx]
-			c3 := &corners[cr1 + lx + 1]
-			r0, r1, r2, r3 := c0.raw_y, c1.raw_y, c2.raw_y, c3.raw_y
-			y4 := simd.clamp(F4{r0, r1, r2, r3}, F4(cc.lo_y), F4(cc.hi_y))
-			y0 := simd.extract(y4, 0)
-			y1 := simd.extract(y4, 1)
-			y2 := simd.extract(y4, 2)
-			y3 := simd.extract(y4, 3)
+		// Distance to unloaded north/south chunk rims
+		d_rim_z := i32(4)
+		if unloaded_n do d_rim_z = min(d_rim_z, i32(lz))
+		if unloaded_s do d_rim_z = min(d_rim_z, i32(CHUNK - 1 - lz))
 
-			fx := f32(lx)
-			q := &dst[n_out]
-			n_out += 1
-			q.p = {{fx, y0, fz}, {fx + 1, y1, fz}, {fx, y2, fz + 1}, {fx + 1, y3, fz + 1}}
-			q.more[0] = c0.more
-			q.more[1] = c1.more
-			q.more[2] = c2.more
-			q.more[3] = c3.more
-			if top_i > y0 + 0.12 do q.more[0][3] = c0.roof_pack
-			if top_i > y1 + 0.12 do q.more[1][3] = c1.roof_pack
-			if top_i > y2 + 0.12 do q.more[2][3] = c2.roof_pack
-			if top_i > y3 + 0.12 do q.more[3][3] = c3.roof_pack
+		// Vectorized core update over 4 cells at a time (`lx = 0, 4, ..., 28`)
+		DT_V   :: #simd[4]f32{f32(DT_SUB), f32(DT_SUB), f32(DT_SUB), f32(DT_SUB)}
+		ZERO   :: #simd[4]f32{0, 0, 0, 0}
+		ONE    :: #simd[4]f32{1, 1, 1, 1}
+		HDRY   :: #simd[4]f32{WATER_H_DRY, WATER_H_DRY, WATER_H_DRY, WATER_H_DRY}
+		HFLOOR :: #simd[4]f32{0.05, 0.05, 0.05, 0.05}
+		GN2    :: #simd[4]f32{WATER_GRAVITY * MANNING_N * MANNING_N, WATER_GRAVITY * MANNING_N * MANNING_N, WATER_GRAVITY * MANNING_N * MANNING_N, WATER_GRAVITY * MANNING_N * MANNING_N}
+		UMAX   :: #simd[4]f32{WATER_U_MAX, WATER_U_MAX, WATER_U_MAX, WATER_U_MAX}
+		UEPS   :: #simd[4]f32{1e-6, 1e-6, 1e-6, 1e-6}
 
-			// Branchless SIMD side-drop test across all 4 neighbours (+x, -x, +z, -z).
-			np0 := &cells[ci + 1]
-			np1 := &cells[ci - 1]
-			np2 := &cells[ci + N_STRIDE]
-			np3 := &cells[ci - N_STRIDE]
-			nlo := F4{np0.lo_y, np1.lo_y, np2.lo_y, np3.lo_y}
-			nhi := F4{np0.hi_y, np1.hi_y, np2.hi_y, np3.hi_y}
-			ba := simd.clamp(F4{r1, r0, r2, r0}, nlo, nhi)
-			bb := simd.clamp(F4{r3, r2, r3, r1}, nlo, nhi)
-			drops4 := simd.max(F4{y1, y0, y2, y0} - ba, F4{y3, y2, y3, y1} - bb)
-			if simd.reduce_max(drops4) < 0.06 do continue
+		for lx := 0; lx < CHUNK; lx += 4 {
+			ho := h_row + 1 + lx
+			fxo := fx_row + lx
+			fzn := fz_n + lx
+			fzs := fz_s + lx
 
-			// Cold path: at least one side drops >= 0.06 m.
-			drops := simd.to_array(drops4)
-			ba_a := simd.to_array(ba)
-			bb_a := simd.to_array(bb)
-			sheets: [4]Sheet
-			any_sheet := false
-			for side, n in sides {
-				drop := drops[n]
-				if drop < 0.06 do continue
-				if drop > FALL_MIN {
-					j := row_z[lz + 2 + int(side[1])] + col_x[lx + 2 + int(side[0])]
-					if wt.hold[j] > wt.floor[j] || di < 0.3 do continue   // a fall into the land's own water draws its own (falls_make), and a film makes no curtain
-				}
-				sheets[n] = {true, {ba_a[n], bb_a[n]}, clamp((drop - 0.06)*2.0, 0, 1)}
-				any_sheet = true
+			h0 := simd.from_slice(#simd[4]f32, halo.h[ho:ho + 4])
+			qx0 := simd.from_slice(#simd[4]f32, halo.qx[ho:ho + 4])
+			qz0 := simd.from_slice(#simd[4]f32, halo.qz[ho:ho + 4])
+
+			// Exact canonical reduction order: (-x) then (+x) then (-z) then (+z)
+			fh_w := simd.from_slice(#simd[4]f32, halo.fx_Rh[fxo:fxo + 4])
+			fh_e := simd.from_slice(#simd[4]f32, halo.fx_Lh[fxo + 1:fxo + 5])
+			fh_n := simd.from_slice(#simd[4]f32, halo.fz_Rh[fzn:fzn + 4])
+			fh_s := simd.from_slice(#simd[4]f32, halo.fz_Lh[fzs:fzs + 4])
+
+			fqx_w := simd.from_slice(#simd[4]f32, halo.fx_Rqn[fxo:fxo + 4]) + simd.from_slice(#simd[4]f32, halo.sx_R[fxo:fxo + 4])
+			fqx_e := -simd.from_slice(#simd[4]f32, halo.fx_Lqn[fxo + 1:fxo + 5]) + simd.from_slice(#simd[4]f32, halo.sx_L[fxo + 1:fxo + 5])
+			fqx_n := simd.from_slice(#simd[4]f32, halo.fz_Rqt[fzn:fzn + 4])
+			fqx_s := -simd.from_slice(#simd[4]f32, halo.fz_Lqt[fzs:fzs + 4])
+
+			fqz_w := simd.from_slice(#simd[4]f32, halo.fx_Rqt[fxo:fxo + 4])
+			fqz_e := -simd.from_slice(#simd[4]f32, halo.fx_Lqt[fxo + 1:fxo + 5])
+			fqz_n := simd.from_slice(#simd[4]f32, halo.fz_Rqn[fzn:fzn + 4]) + simd.from_slice(#simd[4]f32, halo.sz_R[fzn:fzn + 4])
+			fqz_s := -simd.from_slice(#simd[4]f32, halo.fz_Lqn[fzs:fzs + 4]) + simd.from_slice(#simd[4]f32, halo.sz_L[fzs:fzs + 4])
+
+			dh := ((fh_w - fh_e) + (fh_n - fh_s)) * DT_V
+			dqx := ((fqx_w + fqx_e) + (fqx_n + fqx_s)) * DT_V
+			dqz := ((fqz_w + fqz_e) + (fqz_n + fqz_s)) * DT_V
+
+			h_new := simd.max(ZERO, h0 + dh)
+			qx_new := qx0 + dqx
+			qz_new := qz0 + dqz
+
+			// Skip Manning friction & velocity clamping SIMD math when all 4 lanes are dry!
+			if simd.reduce_max(h_new) > WATER_H_DRY {
+				hf := simd.max(h_new, HFLOOR)
+				q_mag := simd.sqrt(qx_new*qx_new + qz_new*qz_new)
+				u_mag := q_mag / hf
+				hf_43 := hf * simd.sqrt(simd.sqrt(hf))
+				gamma := GN2 * u_mag / hf_43
+				damp := ONE / (ONE + DT_V * gamma)
+				qx_new *= damp
+				qz_new *= damp
+
+				wet_m := simd.lanes_gt(h_new, HDRY)
+				q_max := h_new * UMAX
+				q_mag2 := simd.sqrt(qx_new*qx_new + qz_new*qz_new)
+				q_scale := simd.min(ONE, q_max / simd.max(q_mag2, UEPS))
+				qx_new = simd.select(wet_m, qx_new * q_scale, ZERO)
+				qz_new = simd.select(wet_m, qz_new * q_scale, ZERO)
+			} else {
+				qx_new = ZERO
+				qz_new = ZERO
 			}
-			if !any_sheet do continue
 
-			// A sheet leans out from the block it falls past, so the two never share a plane. Where
-			// two sheets meet at a corner of the column, both lean out along it to one line and end at
-			// one height, so the corner is closed.
-			y := [4]f32{y0, y1, y2, y3}
-			more := [4][4]f32{c0.more, c1.more, c2.more, c3.more}
-			rpack := [4]f32{c0.roof_pack, c1.roof_pack, c2.roof_pack, c3.roof_pack}
-			for side, n in sides {
-				if !sheets[n].falls do continue
-				top, foot: [2][3]f32
-				m: [2][4]f32
-				for c_idx, e in ([2]i32{side[2], side[3]}) {
-					lean, low := [2]f32{f32(side[0]), f32(side[1])}*LEAN, sheets[n].below[e]
-					round := (2 if c_idx >> 1 == 1 else 3) if side[0] != 0 else (0 if c_idx & 1 == 1 else 1)   // the side round this corner
-					if next := sheets[round]; next.falls {
-						lean += [2]f32{f32(sides[round][0]), f32(sides[round][1])}*LEAN
-						low = min(low, next.below[0 if sides[round][2] == c_idx else 1])
-					}
-					top[e] = {fx + f32(c_idx & 1), y[c_idx], fz + f32(c_idx >> 1)}
-					foot[e] = {top[e].x + lean.x, min(low, y[c_idx]), top[e].z + lean.y}
-					m[e] = more[c_idx]
-					m[e][3] = sheets[n].white + rpack[c_idx]
+			hn_a := simd.to_array(h_new)
+			qxn_a := simd.to_array(qx_new)
+			qzn_a := simd.to_array(qz_new)
+
+			for lane in 0..<4 {
+				col := lx + lane
+				k := cell_row + col
+				h_v, qx_v, qz_v := hn_a[lane], qxn_a[lane], qzn_a[lane]
+				h_old := halo.h[ho + lane]
+				fl := st.floor[k]
+				hd := st.hold[k]
+				flags := st.flags[k]
+				standing := hd - fl
+
+				// Fast dry-cell skip: untouched dry land cells skip vorticity, boundaries & foam completely!
+				if h_v <= WATER_H_DRY && h_old <= WATER_H_DRY && standing <= 0 && (flags & WF_SEA) == 0 {
+					dst_tile.h[k] = 0
+					dst_tile.qx[k] = 0
+					dst_tile.qz[k] = 0
+					dst_tile.foam[k] = 0
+					dst_tile.turb[k] = 0
+					all_calm = false
+					continue
 				}
-				sq := &dst[n_out]
-				n_out += 1
-				sq.p = {top[0], top[1], foot[0], foot[1]}
-				sq.more = {m[0], m[1], m[0], m[1]}
+
+				qx_old := halo.qx[ho + lane]
+				qz_old := halo.qz[ho + lane]
+
+				// Mild corner-centered vorticity confinement (eddies behind boulders & outer-bend spin).
+				// Strictly zero when velocity == 0 or next to dry cells (preserves exact Lake-at-Rest!).
+				if h_v > 0.06 && (qx_v*qx_v + qz_v*qz_v) > 1e-4 {
+					c_idx := ho + lane
+					if halo.h[c_idx - 1] > 0.04 && halo.h[c_idx + 1] > 0.04 && halo.h[c_idx - H_STRIDE] > 0.04 && halo.h[c_idx + H_STRIDE] > 0.04 {
+						corner_curl :: #force_inline proc(halo: ^Water_Halo, base: int) -> f32 {
+							a, b := base, base + 1
+							c, d := base + H_STRIDE, base + H_STRIDE + 1
+							dw_dx := 0.5*((halo.v[b] + halo.v[d]) - (halo.v[a] + halo.v[c]))
+							du_dz := 0.5*((halo.u[c] + halo.u[d]) - (halo.u[a] + halo.u[b]))
+							return dw_dx - du_dz
+						}
+						w_mm := corner_curl(halo, c_idx - H_STRIDE - 1)
+						w_pm := corner_curl(halo, c_idx - H_STRIDE)
+						w_mp := corner_curl(halo, c_idx - 1)
+						w_pp := corner_curl(halo, c_idx)
+						wc := 0.25*(w_mm + w_pm + w_mp + w_pp)
+						ex := 0.5*(abs(w_pm) + abs(w_pp) - abs(w_mm) - abs(w_mp))
+						ez := 0.5*(abs(w_mp) + abs(w_pp) - abs(w_mm) - abs(w_pm))
+						en := math.sqrt(ex*ex + ez*ez) + 1e-5
+						nx, nz := ex/en, ez/en
+						// a_vort = eps * wc * (nz, -nx), scaled smoothly & energy-bounded
+						ws := smoothstep(0.06, 0.25, h_v)
+						ax := VORT_EPS * ws * wc * nz
+						az := -VORT_EPS * ws * wc * nx
+						dvx := ax * dt_f * h_v
+						dvz := az * dt_f * h_v
+						cap_v := 0.2*math.sqrt(qx_v*qx_v + qz_v*qz_v)
+						dv_mag := math.sqrt(dvx*dvx + dvz*dvz)
+						if dv_mag > cap_v && dv_mag > 1e-6 {
+							sc := cap_v / dv_mag
+							dvx *= sc
+							dvz *= sc
+						}
+						qx_v += dvx
+						qz_v += dvz
+					}
+				}
+
+				// ---- D7 River Supply, Flather Radiation/Sponge Rim & Coastal Swash ----
+				d_rim_x := i32(4)
+				if unloaded_w do d_rim_x = min(d_rim_x, i32(col))
+				if unloaded_e do d_rim_x = min(d_rim_x, i32(CHUNK - 1 - col))
+				d_rim := min(d_rim_x, d_rim_z)
+
+				// Outward unit normal toward nearest unloaded rim
+				n_out := [2]f32{0, 0}
+				if d_rim < 4 {
+					if unloaded_w && i32(col) == d_rim do n_out.x -= 1
+					if unloaded_e && i32(CHUNK - 1 - col) == d_rim do n_out.x += 1
+					if unloaded_n && i32(lz) == d_rim do n_out.y -= 1
+					if unloaded_s && i32(CHUNK - 1 - lz) == d_rim do n_out.y += 1
+					n_len := math.sqrt(n_out.x*n_out.x + n_out.y*n_out.y)
+					if n_len > 0 do n_out /= n_len
+				}
+
+				if flags & WF_SEA != 0 {
+					h0 := max(SEA_SURFACE - fl, 0)
+					force_wave := swash_on && flags & WF_ROOF == 0 && st.swash_rows[lz] & (u32(1) << u32(col)) != 0
+					if d_rim < 4 {
+						// 4-cell Flather radiation / sponge rim: absorbs outgoing flood waves & swells!
+						frac := f32(4 - d_rim) / 4.0
+						sigma := 0.35 * frac * frac
+						c_eff := math.sqrt(WATER_GRAVITY * min(max(h_v, h0), WATER_H_EFF_MAX))
+						h_target := h0
+						if force_wave && h0 >= 2.0 && h0 <= 6.0 {
+							wx_f, wz_f := f32(cx*CHUNK + i32(col)), f32(cz*CHUNK + i32(lz))
+							proj := wx_f*wt.swell_dir.x + wz_f*wt.swell_dir.y
+							h_target = max(h0 + wt.swell_amp*math.sin(swell_k*proj - swell_phase1), 0)
+						}
+						qn := qx_v*n_out.x + qz_v*n_out.y
+						qn_flather := (h_v - h_target) * c_eff
+						dq_n := (qn_flather - qn) * sigma
+						qx_v += dq_n * n_out.x
+						qz_v += dq_n * n_out.y
+						h_v = math.lerp(h_v, h_target, sigma * 0.5)
+					} else if force_wave && h0 >= 2.5 && h0 <= 5.5 {
+						// Optional wave-forced nearshore contour: SWE refracts/reflects/washes beaches!
+						wx_f, wz_f := f32(cx*CHUNK + i32(col)), f32(cz*CHUNK + i32(lz))
+						proj := wx_f*wt.swell_dir.x + wz_f*wt.swell_dir.y
+						proj2 := wx_f*(wt.swell_dir.x*0.92 - wt.swell_dir.y*0.39) + wz_f*(wt.swell_dir.x*0.39 + wt.swell_dir.y*0.92)
+						eta_sw := wt.swell_amp*(math.sin(swell_k*proj - swell_phase1) + 0.3*math.sin(1.4*swell_k*proj2 - swell_phase2))
+						c_sw := math.sqrt(WATER_GRAVITY * min(h0, WATER_H_EFF_MAX))
+						relax := f32(0.14)
+						h_v = max(math.lerp(h_v, h0 + eta_sw, relax), 0)
+						qx_v = math.lerp(qx_v, c_sw * eta_sw * wt.swell_dir.x, relax)
+						qz_v = math.lerp(qz_v, c_sw * eta_sw * wt.swell_dir.y, relax)
+					}
+				} else if flags & WF_STILL != 0 {
+					// Lake / pond: strictly finite volume, neither topped up nor dried.
+				} else if standing > 0 {
+					// D7 River: NO interior clamping! Supplied strictly at upstream loaded rim & springs.
+					vx0, vz0 := f32(st.init_vx[k]), f32(st.init_vz[k])
+					in_dot := -(vx0*n_out.x + vz0*n_out.y)   // positive when river flows INTO the loaded domain
+					is_spring := (flags & WF_SPRING) != 0
+					if (d_rim == 0 && in_dot >= -0.05) || is_spring {
+						// Upstream inflow rim or interior spring source: capped by reach discharge Q * flood_pulse.
+						q_supply := max(f32(st.q_cap[k]), 0.15) * (1.0 + 0.35*wt.flood_pulse)
+						if h_v < standing {
+							add := min(standing - h_v, q_supply * dt_f * 2.5)
+							h_v += add
+							qx_v += add * vx0
+							qz_v += add * vz0
+						} else if d_rim == 0 && h_v > standing + 0.75 {
+							// Backwater overflow safety at outer loaded rim via Flather radiation
+							c_eff := math.sqrt(WATER_GRAVITY * min(h_v, WATER_H_EFF_MAX))
+							qn := qx_v*n_out.x + qz_v*n_out.y
+							qn_fl := (h_v - (standing + 0.75)) * c_eff
+							qx_v += (qn_fl - qn) * 0.25 * n_out.x
+							qz_v += (qn_fl - qn) * 0.25 * n_out.y
+						}
+						if d_rim == 0 && h_v > 0.02 {
+							qx_v = math.lerp(qx_v, h_v * vx0, f32(0.15))
+							qz_v = math.lerp(qz_v, h_v * vz0, f32(0.15))
+						}
+					} else if d_rim < 4 && in_dot < -0.05 {
+						// Downstream outflow rim: 4-cell Flather radiation so floods exit cleanly!
+						frac := f32(4 - d_rim) / 4.0
+						sigma := 0.35 * frac * frac
+						c_eff := math.sqrt(WATER_GRAVITY * min(max(h_v, 0.1), WATER_H_EFF_MAX))
+						qn0 := standing * (vx0*n_out.x + vz0*n_out.y)
+						qn := qx_v*n_out.x + qz_v*n_out.y
+						qn_fl := qn0 + (h_v - standing) * c_eff
+						dq_n := (qn_fl - qn) * sigma
+						qx_v += dq_n * n_out.x
+						qz_v += dq_n * n_out.y
+					}
+				} else if h_v > 0 {
+					// Off-channel spill / puddle: sinks slowly away when shallow.
+					h_v -= DRY_UP * dt_f
+					if h_v < 0.002 {
+						h_v, qx_v, qz_v = 0, 0, 0
+					}
+				}
+
+				if h_v <= WATER_H_DRY {
+					h_v, qx_v, qz_v = 0, 0, 0
+				}
+
+				// ---- Foam & Turbidity Advection + Turbulence Generation ----
+				foam_v, turb_v := f32(0), f32(0)
+				if h_v > WATER_H_DRY {
+					c_idx := ho + lane
+					// Simple upwind advection from incoming positive edge fluxes
+					f_in_w := max(halo.fx_Rh[fxo + lane], 0) * dt_f
+					f_in_e := max(-halo.fx_Lh[fxo + 1 + lane], 0) * dt_f
+					f_in_n := max(halo.fz_Rh[fzn + lane], 0) * dt_f
+					f_in_s := max(-halo.fz_Lh[fzs + lane], 0) * dt_f
+					w_sum := h_old + f_in_w + f_in_e + f_in_n + f_in_s + 1e-6
+					foam_adv := (h_old*halo.foam[c_idx] + f_in_w*halo.foam[c_idx - 1] + f_in_e*halo.foam[c_idx + 1] +
+					             f_in_n*halo.foam[c_idx - H_STRIDE] + f_in_s*halo.foam[c_idx + H_STRIDE]) / w_sum
+					turb_adv := (h_old*halo.turb[c_idx] + f_in_w*halo.turb[c_idx - 1] + f_in_e*halo.turb[c_idx + 1] +
+					             f_in_n*halo.turb[c_idx - H_STRIDE] + f_in_s*halo.turb[c_idx + H_STRIDE]) / w_sum
+
+					spd := math.sqrt(qx_v*qx_v + qz_v*qz_v) / max(h_v, 0.05)
+					froude := spd / math.sqrt(WATER_GRAVITY * max(h_v, 0.05))
+					div_u := 0.5*(halo.u[c_idx + 1] - halo.u[c_idx - 1] + halo.v[c_idx + H_STRIDE] - halo.v[c_idx - H_STRIDE])
+					foam_gen := (smoothstep(0.65, 1.35, froude)*0.55 + smoothstep(0.25, 1.5, max(-div_u, 0))*0.45) * dt_f
+					foam_v = clamp(foam_adv*foam_decay + foam_gen, 0, 1)
+
+					turb_gen := smoothstep(1.8, 4.5, spd) * 0.08 * dt_f
+					turb_v = clamp(turb_adv*turb_decay + turb_gen, 0, 1)
+				}
+
+				dst_tile.h[k] = h_v
+				dst_tile.qx[k] = qx_v
+				dst_tile.qz[k] = qz_v
+				dst_tile.foam[k] = f16(foam_v)
+				dst_tile.turb[k] = f16(turb_v)
+
+				cell_dh := abs(h_v - h_old)
+				cell_dq := max(abs(qx_v - qx_old), abs(qz_v - qz_old))
+				cell_df := max(abs(foam_v - halo.foam[ho + lane]), abs(turb_v - halo.turb[ho + lane]))
+				max_dh = max(max_dh, cell_dh)
+				max_dq = max(max_dq, cell_dq)
+				max_df = max(max_df, cell_df)
+				if (h_old > SHOWN) != (h_v > SHOWN) do wet_toggled = true
+				if cell_dh > 0.00015 || cell_dq > 0.0008 {
+					if col == 0 do wake_edges |= 1
+					if col == CHUNK - 1 do wake_edges |= 2
+					if lz == 0 do wake_edges |= 4
+					if lz == CHUNK - 1 do wake_edges |= 8
+				}
+				if h_v > 0 do any_wet = true
+				if all_calm {
+					if (flags & WF_SEA == 0) || (flags & WF_ROOF != 0) || h_v < 5.0 ||
+					   abs(fl + h_v - SEA_SURFACE) > 0.001 || max(abs(qx_v), abs(qz_v)) > 1e-4 {
+						all_calm = false
+					}
+				}
 			}
 		}
 	}
-	non_zero_resize(out, n_out)
+
+	wt.rt.job_wet_out[work_idx] = any_wet
+	wt.rt.job_calm_out[work_idx] = any_wet && all_calm
+	// The other bank must see even the final small change as a tile goes to sleep.
+	wt.rt.job_changed[work_idx] = max_dh > 0 || max_dq > 0 || max_df > 0
+	wt.rt.job_wake_out[work_idx] = max_dh > 0.00015 || max_dq > 0.0008 || max_df > 0.0005 || swash_on
+	wt.rt.job_wake_edges[work_idx] = wake_edges
+	// A gentle rise or fading foam may never pass a per-tick threshold. Stagger
+	// refreshes of slowly changing tiles and send the last change before sleep.
+	refresh := !wt.rt.job_wake_out[work_idx] || (src.tick + u64(s)) % 8 == 0
+	wt.rt.job_gpu_dirty[work_idx] = max_dh > 0.0015 || max_dq > 0.015 || max_df > 0.015 ||
+	                                 wet_toggled || (refresh && wt.rt.job_changed[work_idx])
+	wt.rt.job_wet_toggled[work_idx] = wet_toggled
 }
 
-// Step the water for the time that has passed, then rebuild the surfaces that changed, a
-// few each frame.
-water_update :: proc(wt: ^Water, g: ^Gpu, dt: f64) {
-	wt.behind = min(wt.behind + dt, 2*WATER_STEP)
-	for wt.behind >= WATER_STEP {
-		water_step(wt)
-		wt.behind -= WATER_STEP
+// ---- Coupled Ballistic Waterfall Parcel Arrival & Lip Discharge Tracking --------------------
+
+@(private="file")
+water_apply_arriving_falls :: proc(wt: ^Water, bank: ^Water_Bank) {
+	if len(bank.falls_queue) == 0 do return
+	// Collect due parcels and sort canonically by (land_z, land_x, lip_z, lip_x) for bit-exact injection.
+	due := make([dynamic]Fall_Parcel, context.temp_allocator)
+	keep := 0
+	for p in bank.falls_queue {
+		if p.arrive_tick <= bank.tick {
+			append(&due, p)
+		} else {
+			bank.falls_queue[keep] = p
+			keep += 1
+		}
 	}
+	builtin.resize(&bank.falls_queue, keep)
+	if len(due) == 0 do return
 
-	// Fast O(1) scan of the 1024-byte stale table as 128 u64s so idle frames exit in ~15 ns.
-	stale_words := (cast(^[WATER_SPAN*WATER_SPAN/8]u64)&wt.stale[0])^
-	any_stale := u64(0)
-	for sw in stale_words do any_stale |= sw
-	if any_stale == 0 && !wt.mask_stale do return
+	slice.sort_by(due[:], proc(a, b: Fall_Parcel) -> bool {
+		if a.land_z != b.land_z do return a.land_z < b.land_z
+		if a.land_x != b.land_x do return a.land_x < b.land_x
+		if a.lip_z != b.lip_z do return a.lip_z < b.lip_z
+		return a.lip_x < b.lip_x
+	})
 
-	clear(&wt.quad_scratch)
-	clear(&wt.piece_scratch)
-	built, looked := 0, 0
-	if any_stale != 0 {
-		for k in 0..<len(wt.chunks) {
-			s := (wt.turn + k)%len(wt.chunks)
-			c := wt.chunks[s]
-			if c == nil || !wt.stale[s] do continue
-			shown_row, calm_row, any_shown, any_calm, all_calm := water_scan_chunk(wt, c, s)
-			if c.calm != all_calm {
-				c.calm = all_calm
-				wt.ver += 1
+	for p in due {
+		// If ballistic landing overshoots onto a higher cliff wall, step back toward lip to find pool.
+		tx, tz := p.land_x, p.land_z
+		lip_floor := f32(WALL)
+		if l_st := wt.rt.static_tiles[water_slot(p.lip_x >> CHUNK_SHIFT, p.lip_z >> CHUNK_SHIFT)]; l_st != nil {
+			lip_floor = l_st.floor[water_local(p.lip_x & (CHUNK - 1), p.lip_z & (CHUNK - 1))]
+		}
+		dx_step := i32(math.round(p.dir_x))
+		dz_step := i32(math.round(p.dir_z))
+		for _ in 0..<12 {
+			tcx, tcz := tx >> CHUNK_SHIFT, tz >> CHUNK_SHIFT
+			ts := water_slot(tcx, tcz)
+			tst := wt.rt.static_tiles[ts]
+			if tst == nil || tst.cx != tcx || tst.cz != tcz do break
+			tk := water_local(tx & (CHUNK - 1), tz & (CHUNK - 1))
+			if tst.floor[tk] < lip_floor - 0.5 {
+				// Inject mass + radial impact momentum + plunge foam!
+				dt := ensure_dyn_tile(wt, bank, ts)
+				dt.h[tk] += p.volume
+				// Spread horizontal impact energy forward into the plunge pool
+				imp_mom := p.volume * min(p.impact_speed*0.35, 3.0)
+				dt.qx[tk] += imp_mom * p.dir_x
+				dt.qz[tk] += imp_mom * p.dir_z
+				dt.foam[tk] = f16(min(f32(dt.foam[tk]) + 0.65, 1.0))
+				bank.wet[ts] = true
+				bank.awake[ts] = true
+				bank.slot_gpu_dirty[ts] = true
+				bank.wake_edges[ts] |= 15
+				other_b := 0 if bank == &wt.rt.banks[1] else 1
+				wt.rt.sync_dirty[other_b][ts] = true
+				water_mark_geom_dirty(wt, tcx, tcz)
+				append(&bank.changed_slots, i32(ts))
+				append(&bank.impacts, Water_Impulse{
+					pos      = {f32(tx) + 0.5, f32(tz) + 0.5},
+					dir      = {p.dir_x, p.dir_z},
+					radius   = 1.25,
+					strength = clamp(p.volume*2.5, 0.02, 0.22),
+					kind     = .Waterfall_Impact,
+				})
+				break
 			}
-			wt.calm_rest[s] = all_calm
-			wt.mask_stale ||= wt.unbuilt[s]
-			wt.stale[s], wt.unbuilt[s] = false, false
-			looked += 1
-			first := len(wt.quad_scratch)
-			if !c.calm {
-				if any_shown {
-					if cap(wt.quad_scratch) == 0 do reserve(&wt.quad_scratch, 512)
-					water_surface_rows(wt, c, shown_row, calm_row, any_calm, &wt.quad_scratch)
-					built += 1
-				}
-				// A calm chunk beside it was judged calm beside what this was: only mark it stale
-				// if our shared border/corner actually fails cell_calm_ok.
-				for dz in i32(-1)..=1 do for dx in i32(-1)..=1 {
-					if dx == 0 && dz == 0 do continue
-					ns := water_slot(c.key.x + dx, c.key.z + dz)
-					n := wt.chunks[ns]
-					if n == nil || !n.calm || wt.stale[ns] do continue
-					if !chunk_border_calm_ok(wt, c.key.x, c.key.z, dx, dz) {
-						wt.stale[ns] = true
-						wt.calm_rest[ns] = false
-					}
-				}
+			if tx == p.lip_x + dx_step && tz == p.lip_z + dz_step do break
+			tx -= dx_step
+			tz -= dz_step
+		}
+	}
+}
+
+@(private="file")
+water_record_fall_lip_flow :: proc(bank: ^Water_Bank, lip_x, lip_z: i32, q_inst: f32) {
+	for &tr in bank.fall_trackers {
+		if tr.lip_x == lip_x && tr.lip_z == lip_z {
+			if tr.last_tick == bank.tick {
+				tr.smoothed_q += q_inst * 0.12
+			} else {
+				tr.smoothed_q = math.lerp(tr.smoothed_q, q_inst, f32(0.12))
+				tr.last_tick = bank.tick
 			}
-			if !c.calm || c.water_span.count > 0 {   // a calm chunk's empty piece takes down what was drawn of it
-				if len(wt.quad_scratch) > first || c.water_span.count > 0 {
-					append(&wt.piece_scratch, Water_Piece{c, first, len(wt.quad_scratch) - first})
-				}
-				if any_shown || c.drowned > 0 {
-					if plants_drowned(wt, c) != c.drowned {
-						c.drowned = plants_upload(g, c, wt)   // the water has risen over a plant, or left it
-						wt.ver += 1
-					}
-				}
-			}
-			if built == 12 || looked == 64 {
-				wt.turn = s + 1
+			return
+		}
+	}
+	append(&bank.fall_trackers, Fall_Tracker{
+		lip_cx     = lip_x >> CHUNK_SHIFT,
+		lip_cz     = lip_z >> CHUNK_SHIFT,
+		lip_x      = lip_x,
+		lip_z      = lip_z,
+		smoothed_q = q_inst * 0.12,
+		last_tick  = bank.tick,
+	})
+}
+
+@(private="file")
+water_decay_fall_trackers :: proc(bank: ^Water_Bank) {
+	keep := 0
+	for tr in bank.fall_trackers {
+		t := tr
+		if t.last_tick < bank.tick {
+			t.smoothed_q *= 0.92   // decays smoothly to 0 when dammed!
+		}
+		if t.smoothed_q > 1e-4 {
+			bank.fall_trackers[keep] = t
+			keep += 1
+		}
+	}
+	builtin.resize(&bank.fall_trackers, keep)
+}
+
+// Live waterfall discharge scale (`live_q / design_q`) for Stage 2 curved waterfall & spray scaling.
+// Returns 1.0 if the fall's lip is outside the loaded 256 m ring; drops toward 0 when dammed!
+water_fall_discharge_scale :: proc(wt: ^Water, drop_world_x, drop_world_z: f64, design_q: f32, search_radius: f32 = 4.5) -> f32 {
+	if design_q <= 1e-5 do return 0
+	if wt.rt == nil do return 1.0
+	lx, lz := i32(math.floor(drop_world_x)), i32(math.floor(drop_world_z))
+	cx, cz := lx >> CHUNK_SHIFT, lz >> CHUNK_SHIFT
+	st := wt.rt.static_tiles[water_slot(cx, cz)]
+	if st == nil || st.cx != cx || st.cz != cz do return 1.0   // outside loaded ring -> nominal design flow
+
+	rb := water_read_bank(wt)
+	// Before ballistic parcels have had ~0.75 s to populate smoothed_q (including --pace=0 / frame 0),
+	// keep generator falls at full design flow so waterfalls never vanish at startup or when paused!
+	if rb.tick < st.load_tick + 45 do return 1.0
+	r2 := search_radius * search_radius
+	sum_q := f32(0)
+	for tr in rb.fall_trackers {
+		dx := f32(tr.lip_x) + 0.5 - f32(drop_world_x)
+		dz := f32(tr.lip_z) + 0.5 - f32(drop_world_z)
+		if dx*dx + dz*dz <= r2 do sum_q += tr.smoothed_q
+	}
+	return clamp(sum_q / design_q, 0, 2.5)
+}
+
+// ---- Tier 2: 2.5D Multi-Layer Underground Spans + Preissmann Slot (M_p = 3) + Darcy Seepage -
+
+// Piezometric head psi(h) with Preissmann virtual slot alpha_s = 0.05:
+//   free-surface (h <= H_cav): psi = y_floor + h
+//   pressurized  (h >  H_cav): psi = y_ceil + (h - H_cav) / alpha_s
+preissmann_head :: #force_inline proc "contextless" (y_floor, y_ceil, h: f32) -> (psi, alpha_eff, c: f32) {
+	h_cav := max(y_ceil - y_floor, 0.5)
+	if h <= h_cav {
+		psi = y_floor + h
+		alpha_eff = 1.0
+		c = math.sqrt(WATER_GRAVITY * min(max(h, 0), PREISSMANN_H_EFF_MAX))
+	} else {
+		psi = y_ceil + (h - h_cav) / PREISSMANN_ALPHA
+		alpha_eff = PREISSMANN_ALPHA
+		c = math.sqrt(WATER_GRAVITY * min(h_cav, PREISSMANN_H_EFF_MAX) / PREISSMANN_ALPHA)
+	}
+	return
+}
+
+// Local sub-cycling strictly over sparse underground spans and their 1-cell Layer-0 coupling neighbors.
+// M_p = 3 -> dt_p = 1/180 s -> Cr = 4 * 28.15 * (1/180) = 0.626 < 1.0 (strictly CFL-stable!).
+@(private="file")
+water_step_extra_spans :: proc(wt: ^Water, bank: ^Water_Bank) {
+	// Fast skip: if no span is wet, seeping, or adjacent to wet Layer-0 water, exit in O(spans) with 0 alloc!
+	any_live := false
+	for s in 0..<WATER_SLOTS {
+		if len(bank.extra_spans[s]) == 0 do continue
+		st := wt.rt.static_tiles[s]
+		if st == nil do continue
+		for sp in bank.extra_spans[s] {
+			if sp.h > WATER_H_DRY || (sp.flags & SPAN_SEEPING) != 0 {
+				any_live = true
 				break
 			}
 		}
+		if any_live do break
+		if bank.wet[s] {
+			any_live = true
+			break
+		}
+		// Check 4 cardinal neighbor chunks for wet Layer-0 coupling.
+		for d in ([4][2]i32{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}) {
+			ns := water_slot(st.cx + d[0], st.cz + d[1])
+			nst := wt.rt.static_tiles[ns]
+			if nst != nil && nst.cx == st.cx + d[0] && nst.cz == st.cz + d[1] && bank.wet[ns] {
+				any_live = true
+				break
+			}
+		}
+		if any_live do break
 	}
-	if len(wt.piece_scratch) > 0 do wt.ver += 1
-	for piece in wt.piece_scratch {
-		c := piece.chunk
-		arena_free(&g.water_arena, c.water_span)
-		c.water_span, c.water_count = {}, u32(piece.count)
-		if piece.count == 0 do continue
-		c.water_span = arena_upload(&g.water_arena, g.dev, &g.uploads, &wt.quad_scratch[piece.first], u32(piece.count), {c.key.x*CHUNK, 0, c.key.z*CHUNK, 1})
+	if !any_live do return
+
+	// Collect active chunks with extra_spans in canonical sorted order.
+	Span_Ref :: struct {
+		slot: i32,
+		cx:   i32,
+		cz:   i32,
+		idx:  i32,
+		wx:   i32,
+		wz:   i32,
 	}
-	if wt.mask_stale {
-		mask_bytes: [WATER_SPAN*WATER_SPAN]u8
-		for c, s in wt.chunks do mask_bytes[s] = 255 if c != nil && !wt.unbuilt[s] else 0   // the far water stays until a chunk's own is drawn
-		upload_tex(&g.uploads, wt.mask, WATER_SPAN, WATER_SPAN, &mask_bytes[0], len(mask_bytes))
-		wt.mask_stale = false
+	active := make([dynamic]Span_Ref, context.temp_allocator)
+	for s in 0..<WATER_SLOTS {
+		if len(bank.extra_spans[s]) == 0 do continue
+		st := wt.rt.static_tiles[s]
+		if st == nil do continue
+		for sp, idx in bank.extra_spans[s] {
+			append(&active, Span_Ref{
+				slot = i32(s), cx = st.cx, cz = st.cz, idx = i32(idx),
+				wx = st.cx*CHUNK + i32(sp.lx), wz = st.cz*CHUNK + i32(sp.lz),
+			})
+		}
+	}
+	if len(active) == 0 do return
+
+	slice.sort_by(active[:], proc(a, b: Span_Ref) -> bool {
+		if a.wz != b.wz do return a.wz < b.wz
+		if a.wx != b.wx do return a.wx < b.wx
+		return a.idx < b.idx
+	})
+
+	// Build O(1) cell -> contiguous slice range in `active` (eliminates O(N^2) neighbor span scans!).
+	span_cell_key :: #force_inline proc "contextless" (wx, wz: i32) -> u64 {
+		return (u64(u32(wx)) << 32) | u64(u32(wz))
+	}
+	span_ranges := make(map[u64][2]i32, len(active)*2, context.temp_allocator)
+	for i := 0; i < len(active); {
+		k := span_cell_key(active[i].wx, active[i].wz)
+		j := i + 1
+		for j < len(active) && active[j].wx == active[i].wx && active[j].wz == active[i].wz do j += 1
+		span_ranges[k] = {i32(i), i32(j - i)}
+		i = j
+	}
+	other_b := 0 if bank == &wt.rt.banks[1] else 1
+
+	dt_p := f32(DT_SUB / f64(PREISSMANN_SUBSTEPS))
+	dirs := [4][2]i32{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}   // fixed canonical reduction order (-x, +x, -z, +z)
+
+	Delta_Span :: struct { dh, dqx, dqz: f32 }
+	L0_Delta   :: struct { slot: i32, k: i32, dh, dqx, dqz: f32 }
+
+	deltas := make([]Delta_Span, len(active), context.temp_allocator)
+	l0_deltas := make([dynamic]L0_Delta, context.temp_allocator)
+
+	// Helper: evaluate piezometric flux from state A to overlapping aperture neighbor B along unit normal (nx, nz).
+	aperture_flux :: proc(
+		yA0, yA1, hA, qxA, qzA: f32,
+		yB0, yB1, hB, qxB, qzB: f32,
+		nx, nz: f32,
+		dt_p: f32,
+	) -> (fh, fqn_A, fqn_B: f32, ok: bool) {
+		b_star := max(yA0, yB0)
+		c_star := min(yA1, yB1)
+		if b_star >= c_star - 1e-4 do return 0, 0, 0, false   // no vertical aperture overlap!
+
+		psiA, alphaA, cA := preissmann_head(yA0, yA1, hA)
+		psiB, alphaB, cB := preissmann_head(yB0, yB1, hB)
+		if psiA <= b_star + WATER_H_DRY && psiB <= b_star + WATER_H_DRY do return 0, 0, 0, true
+
+		// Open flow depth through the shared vertical aperture [b*, c*]
+		openA := clamp(psiA - b_star, 0, c_star - b_star)
+		openB := clamp(psiB - b_star, 0, c_star - b_star)
+		h_face := max(openA, openB)
+		if h_face <= WATER_H_DRY do return 0, 0, 0, true
+
+		qnA := qxA*nx + qzA*nz
+		qnB := qxB*nx + qzB*nz
+		uA := clamp(qnA/max(hA, 0.05), -PREISSMANN_U_MAX, PREISSMANN_U_MAX) if hA > WATER_H_DRY else 0
+		uB := clamp(qnB/max(hB, 0.05), -PREISSMANN_U_MAX, PREISSMANN_U_MAX) if hB > WATER_H_DRY else 0
+
+		s_max := max(abs(uA) + cA, abs(uB) + cB)
+		alpha_min := min(alphaA, alphaB)
+
+		// Well-balanced piezometric Rusanov mass flux: identically 0 when psiA == psiB and qA == qB == 0!
+		dpsi := psiA - psiB
+		fh = 0.5*(qnA + qnB) + 0.5*s_max*alpha_min*dpsi
+		// Positivity guard: never drain more than 22% of donor volume per face per substep
+		fh = clamp(fh, -hB*(0.22/dt_p), hA*(0.22/dt_p))
+
+		// Momentum acceleration driven by piezometric head difference -g * h_face * (psiB - psiA)
+		// plus conservative upwind advection (leaves A as -adv, enters B as +adv); exact 0 at equilibrium!
+		adv := fh * (uA if fh >= 0 else uB)
+		press := 0.5*WATER_GRAVITY*h_face*dpsi
+		fqn_A = press - adv
+		fqn_B = press + adv
+		return fh, fqn_A, fqn_B, true
+	}
+
+	for _ in 0..<PREISSMANN_SUBSTEPS {
+		slice.zero(deltas)
+		clear(&l0_deltas)
+
+		// Pass 1 (gather-only): accumulate fluxes in fixed (-x, +x, -z, +z) order.
+		for ref, ai in active {
+			spA := bank.extra_spans[ref.slot][ref.idx]
+			for d in dirs {
+				nx, nz := f32(d[0]), f32(d[1])
+				nwx, nwz := ref.wx + d[0], ref.wz + d[1]
+				ncx, ncz := nwx >> CHUNK_SHIFT, nwz >> CHUNK_SHIFT
+				ns := water_slot(ncx, ncz)
+				nst := wt.rt.static_tiles[ns]
+				if nst == nil || nst.cx != ncx || nst.cz != ncz do continue
+				nlx, nlz := nwx & (CHUNK - 1), nwz & (CHUNK - 1)
+				nk := water_local(nlx, nlz)
+
+				// 1. Check coupling to neighbor's Layer 0 (sky-exposed column, y_ceil = +inf).
+				fl0 := nst.floor[nk]
+				if fl0 < WALL*0.5 {
+					h0, qx0, qz0 := f32(0), f32(0), f32(0)
+					if ndt := bank.tiles[ns]; ndt != nil {
+						h0, qx0, qz0 = ndt.h[nk], ndt.qx[nk], ndt.qz[nk]
+					}
+					// If the Layer-0 neighbor is a vertical shaft backed by a solid wall on its far side,
+					// horizontal flow turns vertically into pressure head rather than carrying un-reflected
+					// horizontal momentum across the shaft.
+					opp_wx, opp_wz := nwx + d[0], nwz + d[1]
+					opp_cx, opp_cz := opp_wx >> CHUNK_SHIFT, opp_wz >> CHUNK_SHIFT
+					opp_s := water_slot(opp_cx, opp_cz)
+					opp_st := wt.rt.static_tiles[opp_s]
+					shaft_backed := true
+					if opp_st != nil && opp_st.cx == opp_cx && opp_st.cz == opp_cz {
+						opp_fl := opp_st.floor[water_local(opp_wx & (CHUNK - 1), opp_wz & (CHUNK - 1))]
+						shaft_backed = opp_fl >= spA.y_ceil - 0.1
+					}
+					if shaft_backed {
+						qx0, qz0 = 0, 0
+					}
+					if fh, fqnA, fqnB, ok := aperture_flux(spA.y_floor, spA.y_ceil, spA.h, spA.qx, spA.qz, fl0, 1e5, h0, qx0, qz0, nx, nz, dt_p); ok {
+						if fh != 0 || fqnA != 0 || fqnB != 0 {
+							deltas[ai].dh -= fh * dt_p
+							deltas[ai].dqx += fqnA * nx * dt_p
+							deltas[ai].dqz += fqnA * nz * dt_p
+							// Symmetrical exchange into coupled Layer-0 neighbor (mass always conserved;
+							// horizontal momentum zeroed into dead-end vertical shafts).
+							append(&l0_deltas, L0_Delta{
+								slot = i32(ns), k = i32(nk),
+								dh = fh * dt_p,
+								dqx = 0 if shaft_backed else fqnB * nx * dt_p,
+								dqz = 0 if shaft_backed else fqnB * nz * dt_p,
+							})
+						}
+					}
+				}
+
+				// 2. O(1) lookup to neighbor's Extra_Spans with vertical aperture overlap.
+				if rng, ok_r := span_ranges[span_cell_key(nwx, nwz)]; ok_r {
+					for bi in rng[0]..<rng[0] + rng[1] {
+						refB := active[bi]
+						spB := bank.extra_spans[refB.slot][refB.idx]
+						if spA.h <= WATER_H_DRY && spB.h <= WATER_H_DRY do continue
+						if fh, fqnA, _, ok := aperture_flux(spA.y_floor, spA.y_ceil, spA.h, spA.qx, spA.qz, spB.y_floor, spB.y_ceil, spB.h, spB.qx, spB.qz, nx, nz, dt_p); ok {
+							deltas[ai].dh -= fh * dt_p
+							deltas[ai].dqx += fqnA * nx * dt_p
+							deltas[ai].dqz += fqnA * nz * dt_p
+						}
+					}
+				}
+			}
+		}
+
+		// Pass 2: update Extra_Spans + semi-implicit friction + Darcy `.Passes` groundwater seepage.
+		for ref, ai in active {
+			sp := &bank.extra_spans[ref.slot][ref.idx]
+			h_old := sp.h
+			h_new := max(sp.h + deltas[ai].dh, 0)
+			qx_new := sp.qx + deltas[ai].dqx
+			qz_new := sp.qz + deltas[ai].dqz
+
+			// Darcy groundwater seepage through exposed `.Passes` rock below water table!
+			if (sp.flags & SPAN_SEEPING) != 0 && sp.seep_head > 0 {
+				psi, _, _ := preissmann_head(sp.y_floor, sp.y_ceil, h_new)
+				wt_target := sp.y_floor + 0.5 + sp.seep_head
+				if dh_gw := wt_target - psi; dh_gw > 0 {
+					h_new += DARCY_K_PERM * dh_gw * dt_p
+				}
+			}
+
+			// Semi-implicit Manning friction + tunnel wall drag
+			if h_new > WATER_H_DRY {
+				hf := max(h_new, 0.05)
+				u_mag := math.sqrt(qx_new*qx_new + qz_new*qz_new) / hf
+				gamma := WATER_GRAVITY * (MANNING_N*1.35) * (MANNING_N*1.35) * u_mag / math.pow(hf, f32(4.0/3.0))
+				damp := 1.0 / (1.0 + dt_p*gamma)
+				qx_new *= damp
+				qz_new *= damp
+				q_max := h_new * PREISSMANN_U_MAX
+				qm := math.sqrt(qx_new*qx_new + qz_new*qz_new)
+				if qm > q_max && qm > 1e-6 {
+					sc := q_max / qm
+					qx_new *= sc
+					qz_new *= sc
+				}
+			} else {
+				h_new, qx_new, qz_new = 0, 0, 0
+			}
+
+			h_cav := max(sp.y_ceil - sp.y_floor, 0.5)
+			if h_new > h_cav do sp.flags |= SPAN_PRESSURIZED
+			else do sp.flags &= ~SPAN_PRESSURIZED
+
+			sp.h, sp.qx, sp.qz = h_new, qx_new, qz_new
+			if abs(h_new - h_old) > 1e-6 || abs(qx_new) > 1e-5 || abs(qz_new) > 1e-5 {
+				bank.wet[ref.slot] = true
+				bank.awake[ref.slot] = true
+				bank.slot_gpu_dirty[ref.slot] = true
+				wt.rt.sync_dirty[other_b][ref.slot] = true
+				water_mark_geom_dirty(wt, ref.cx, ref.cz)
+				append(&bank.changed_slots, ref.slot)
+			}
+		}
+
+		// Apply coupled Layer-0 boundary exchanges in canonical sorted order (slot, k).
+		if len(l0_deltas) > 0 {
+			slice.sort_by(l0_deltas[:], proc(a, b: L0_Delta) -> bool {
+				if a.slot != b.slot do return a.slot < b.slot
+				return a.k < b.k
+			})
+			for d in l0_deltas {
+				dt := ensure_dyn_tile(wt, bank, int(d.slot))
+				dt.h[d.k] = max(dt.h[d.k] + d.dh, 0)
+				dt.qx[d.k] += d.dqx
+				dt.qz[d.k] += d.dqz
+				if dt.h[d.k] <= WATER_H_DRY {
+					dt.h[d.k], dt.qx[d.k], dt.qz[d.k] = 0, 0, 0
+				} else {
+					q_max := dt.h[d.k] * WATER_U_MAX
+					qm := math.sqrt(dt.qx[d.k]*dt.qx[d.k] + dt.qz[d.k]*dt.qz[d.k])
+					if qm > q_max && qm > 1e-6 {
+						sc := q_max / qm
+						dt.qx[d.k] *= sc
+						dt.qz[d.k] *= sc
+					}
+					bank.wet[d.slot] = true
+				}
+				bank.awake[d.slot] = true
+				bank.slot_gpu_dirty[d.slot] = true
+				bank.wake_edges[d.slot] |= 15
+				wt.rt.sync_dirty[other_b][d.slot] = true
+				if st_l0 := wt.rt.static_tiles[d.slot]; st_l0 != nil do water_mark_geom_dirty(wt, st_l0.cx, st_l0.cz)
+				append(&bank.changed_slots, d.slot)
+			}
+		}
+	}
+}
+
+// ---- Tier 2: Lagrangian Floating Debris / Supply Particles (<= 500) -------------------------
+
+water_spawn_floating :: proc(wt: ^Water, pos: [3]f64, kind: u16 = 0, radius: f32 = 0.35, draft: f32 = 0.15) -> int {
+	if !wt.initialized do water_init(wt, nil)
+	water_join_async(wt)
+	rb := water_read_bank(wt)
+	for i in 0..<MAX_FLOATING {
+		if !rb.floating[i].active {
+			rb.floating[i] = Floating_Item{
+				active = true,
+				kind   = kind,
+				pos    = pos,
+				radius = max(radius, 0.1),
+				draft  = max(draft, 0.05),
+			}
+			rb.floating_count += 1
+			return i
+		}
+	}
+	return -1
+}
+
+water_remove_floating :: proc(wt: ^Water, id: int) {
+	if id < 0 || id >= MAX_FLOATING do return
+	water_join_async(wt)
+	rb := water_read_bank(wt)
+	if rb.floating[id].active {
+		rb.floating[id] = {}
+		rb.floating_count = max(rb.floating_count - 1, 0)
+	}
+}
+
+water_floating_items :: proc(wt: ^Water) -> []Floating_Item {
+	if wt.rt == nil do return nil
+	return water_read_bank(wt).floating[:]
+}
+
+@(private="file")
+water_sample_bank_cell :: #force_inline proc(wt: ^Water, bank: ^Water_Bank, wx, wz: i32) -> (fl, h, u, v: f32, ok: bool) {
+	cx, cz := wx >> CHUNK_SHIFT, wz >> CHUNK_SHIFT
+	s := water_slot(cx, cz)
+	st := wt.rt.static_tiles[s]
+	if st == nil || st.cx != cx || st.cz != cz do return WALL, 0, 0, 0, false
+	k := water_local(wx & (CHUNK - 1), wz & (CHUNK - 1))
+	fl = st.floor[k]
+	if dt := bank.tiles[s]; dt != nil {
+		h = dt.h[k]
+		if h > WATER_H_DRY {
+			inv := 1.0 / max(h, 0.05)
+			u = clamp(dt.qx[k]*inv, -WATER_U_MAX, WATER_U_MAX)
+			v = clamp(dt.qz[k]*inv, -WATER_U_MAX, WATER_U_MAX)
+		}
+	}
+	return fl, h, u, v, true
+}
+
+@(private="file")
+water_step_floating :: proc(wt: ^Water, bank: ^Water_Bank) {
+	if bank.floating_count == 0 do return
+	dt := f32(DT_SUB)
+	for &it in bank.floating {
+		if !it.active do continue
+		wx, wz := i32(math.floor(it.pos.x)), i32(math.floor(it.pos.z))
+		fl, h, uw, vw, ok := water_sample_bank_cell(wt, bank, wx, wz)
+		if !ok do continue
+
+		if h > 0.03 {
+			eta := fl + h
+			// Sample neighbor surface slope grad(eta) and curl
+			fl_e, h_e, _, v_e, ok_e := water_sample_bank_cell(wt, bank, wx + 1, wz)
+			fl_w, h_w, _, v_w, ok_w := water_sample_bank_cell(wt, bank, wx - 1, wz)
+			fl_s, h_s, u_s, _, ok_s := water_sample_bank_cell(wt, bank, wx, wz + 1)
+			fl_n, h_n, u_n, _, ok_n := water_sample_bank_cell(wt, bank, wx, wz - 1)
+
+			eta_e := fl_e + h_e if ok_e && h_e > 0.02 else eta
+			eta_w := fl_w + h_w if ok_w && h_w > 0.02 else eta
+			eta_s := fl_s + h_s if ok_s && h_s > 0.02 else eta
+			eta_n := fl_n + h_n if ok_n && h_n > 0.02 else eta
+			grad_x := 0.5*(eta_e - eta_w)
+			grad_z := 0.5*(eta_s - eta_n)
+			curl := 0.5*((v_e - v_w) - (u_s - u_n))
+
+			// Vertical buoyancy spring-damper toward equilibrium draft
+			y_target := eta - it.draft*clamp(h/max(it.draft, 0.05), 0, 1)
+			ay := 28.0*(y_target - f32(it.pos.y)) - 6.5*it.vel.y
+			it.vel.y += ay * dt
+
+			// Horizontal gravity slope pull + quadratic fluid drag
+			rel_x, rel_z := uw - it.vel.x, vw - it.vel.z
+			rel_mag := math.sqrt(rel_x*rel_x + rel_z*rel_z)
+			drag := (1.8 + 2.4*rel_mag) / max(it.radius*2.0, 0.35)
+			it.vel.x += (-WATER_GRAVITY*grad_x*0.35 + drag*rel_x) * dt
+			it.vel.z += (-WATER_GRAVITY*grad_z*0.35 + drag*rel_z) * dt
+
+			it.ang_vel += (0.5*curl - it.ang_vel) * min(3.0*dt, 1.0)
+			it.yaw = math.mod(it.yaw + it.ang_vel*dt, math.TAU)
+		} else {
+			// Stranded on dry ground: settle & stop cleanly
+			it.vel.x *= math.exp(-8.0*dt)
+			it.vel.z *= math.exp(-8.0*dt)
+			it.vel.y -= WATER_GRAVITY * dt
+			if f32(it.pos.y) <= fl {
+				it.pos.y = f64(fl)
+				it.vel.y = max(it.vel.y, 0)
+			}
+		}
+
+		// Advance & keep clear of higher dry banks/dams
+		nx := it.pos.x + f64(it.vel.x*dt)
+		nz := it.pos.z + f64(it.vel.z*dt)
+		ny := it.pos.y + f64(it.vel.y*dt)
+		nfl, _, _, _, nok := water_sample_bank_cell(wt, bank, i32(math.floor(nx)), i32(math.floor(nz)))
+		if nok && nfl > f32(ny) + 0.25 {
+			// Bounce/slide gently off bank or dam wall
+			it.vel.x *= -0.25
+			it.vel.z *= -0.25
+		} else {
+			it.pos = {nx, max(ny, f64(fl)), nz}
+		}
+	}
+}
+
+// ---- Impulse Ring Buffer (GPU 512^2 Ripple PDE Feed) ----------------------------------------
+
+water_push_impulse :: proc(wt: ^Water, imp: Water_Impulse) {
+	if wt == nil || wt.rt == nil || imp.strength <= 1e-5 do return
+	// Only the frame thread touches the queue. On overflow displace just the oldest stamp.
+	rt := wt.rt
+	rt.impulses[(rt.impulse_head + rt.impulse_count) % MAX_IMPULSES] = imp
+	if rt.impulse_count == MAX_IMPULSES {
+		rt.impulse_head = (rt.impulse_head + 1) % MAX_IMPULSES
+	} else {
+		rt.impulse_count += 1
+	}
+}
+
+// Convenience helper for wading player / dwarves / creatures.
+water_emit_wade_impulse :: proc(wt: ^Water, pos: [2]f64, vel: [2]f32, radius: f32 = 0.45) {
+	if wt == nil do return
+	spd := math.sqrt(vel.x*vel.x + vel.y*vel.y)
+	if spd < 0.05 do return
+	_, d, _, _, _, ok := water_sample_read(wt, pos.x, pos.y)
+	if !ok || d < 0.04 do return
+	water_push_impulse(wt, {
+		pos      = {f32(pos.x), f32(pos.y)},
+		dir      = {vel.x/spd, vel.y/spd},
+		radius   = radius,
+		strength = clamp(spd*0.035*min(d/0.4, 1.0), 0.005, 0.14),
+		kind     = .Wake_Dipole,
+	})
+}
+
+// Copy & clear the accumulated impulse stamps for Stage 2's GPU ripple compute pass.
+water_consume_impulses :: proc(wt: ^Water, out: ^[dynamic]Water_Impulse) {
+	if wt == nil || wt.rt == nil do return
+	rt := wt.rt
+	for i in 0..<rt.impulse_count do append(out, rt.impulses[(rt.impulse_head + i) % MAX_IMPULSES])
+	rt.impulse_head, rt.impulse_count = 0, 0
+}
+
+// ---- Read-Only Queries Against Immutable `S_read` -------------------------------------------
+
+// Fast sample for `plants.odin` (`plant_drowned`), supporting legacy test `Water{depth=..., roof=...}`.
+water_plant_sample :: #force_inline proc(wt: ^Water, wx, wz: i32) -> (depth: f32, roofed: bool) {
+	if wt.rt != nil {
+		cx, cz := wx >> CHUNK_SHIFT, wz >> CHUNK_SHIFT
+		s := water_slot(cx, cz)
+		if st := wt.rt.static_tiles[s]; st != nil && st.cx == cx && st.cz == cz {
+			k := water_local(wx & (CHUNK - 1), wz & (CHUNK - 1))
+			rb := water_read_bank(wt)
+			d := rb.tiles[s].h[k] if rb.tiles[s] != nil else f32(0)
+			return d, (st.flags[k] & WF_ROOF) != 0
+		}
+	}
+	// Legacy fallback for synthetic unit tests (e.g., `forest_test.odin`).
+	if len(wt.depth) > 0 && len(wt.roof) > 0 {
+		i := water_cell(wx, wz)
+		if i < len(wt.depth) && i < len(wt.roof) do return wt.depth[i], wt.roof[i]
+	}
+	return 0, false
+}
+
+// Full column sample from immutable `S_read` for creatures, physics, gameplay & debugging.
+water_sample_read :: proc(wt: ^Water, x, z: f64) -> (floor, depth: f32, vel: [2]f32, water_type: Water_Type, roofed: bool, ok: bool) {
+	wx, wz := i32(math.floor(x)), i32(math.floor(z))
+	cx, cz := wx >> CHUNK_SHIFT, wz >> CHUNK_SHIFT
+	s := water_slot(cx, cz)
+	st := wt.rt.static_tiles[s] if wt.rt != nil else nil
+	if st == nil || st.cx != cx || st.cz != cz {
+		if len(wt.floor) > 0 && len(wt.depth) > 0 {
+			i := water_cell(wx, wz)
+			if i < len(wt.floor) && i < len(wt.depth) {
+				return wt.floor[i], wt.depth[i], {}, .River, false, wt.floor[i] < WALL*0.5
+			}
+		}
+		return WALL, 0, {}, .Ocean, false, false
+	}
+	k := water_local(wx & (CHUNK - 1), wz & (CHUNK - 1))
+	floor = st.floor[k]
+	flags := st.flags[k]
+	roofed = (flags & WF_ROOF) != 0
+	water_type = Water_Type((flags & WF_TYPE_MASK) >> WF_TYPE_SHIFT)
+	rb := water_read_bank(wt)
+	if dt := rb.tiles[s]; dt != nil {
+		depth = dt.h[k]
+		if depth > WATER_H_DRY {
+			inv := 1.0 / max(depth, 0.05)
+			vel = {clamp(dt.qx[k]*inv, -WATER_U_MAX, WATER_U_MAX), clamp(dt.qz[k]*inv, -WATER_U_MAX, WATER_U_MAX)}
+		}
+	}
+	return floor, depth, vel, water_type, roofed, floor < WALL*0.5
+}
+
+// Probe helper replacing direct flat-array indexing in `--probe`.
+water_probe :: proc(wt: ^Water, x, z: i32) -> (floor, depth, hold: f32, supplied: bool) {
+	if wt.rt == nil do return WALL, 0, NO_WATER, false
+	cx, cz := x >> CHUNK_SHIFT, z >> CHUNK_SHIFT
+	s := water_slot(cx, cz)
+	st := wt.rt.static_tiles[s]
+	if st == nil || st.cx != cx || st.cz != cz do return WALL, 0, NO_WATER, false
+	k := water_local(x & (CHUNK - 1), z & (CHUNK - 1))
+	floor, hold = st.floor[k], st.hold[k]
+	rb := water_read_bank(wt)
+	if dt := rb.tiles[s]; dt != nil do depth = dt.h[k]
+	return floor, depth, hold, hold > floor
+}
+
+// Query all subterranean `Extra_Span`s at column `(wx, wz)` from immutable `S_read`.
+water_column_spans :: proc(wt: ^Water, wx, wz: i32, out: ^[dynamic]Extra_Span) {
+	if wt.rt == nil do return
+	cx, cz := wx >> CHUNK_SHIFT, wz >> CHUNK_SHIFT
+	s := water_slot(cx, cz)
+	st := wt.rt.static_tiles[s]
+	if st == nil || st.cx != cx || st.cz != cz do return
+	lx, lz := u8(wx & (CHUNK - 1)), u8(wz & (CHUNK - 1))
+	rb := water_read_bank(wt)
+	for sp in rb.extra_spans[s] {
+		if sp.lx == lx && sp.lz == lz do append(out, sp)
+	}
+}
+
+// Cut-plane water cross-section query (ADR 0007): checks BOTH Layer 0 and underground `Extra_Span`s!
+// Returns true whenever `level` slices cleanly through standing or flowing water at `(x, z)`.
+water_at_cut :: proc(wt: ^Water, x, z, level: i32) -> (in_water: bool, sub_depth: f32, water_type: u8, roofed: bool) {
+	if wt.rt == nil do return false, 0, 0, false
+	cx, cz := x >> CHUNK_SHIFT, z >> CHUNK_SHIFT
+	s := water_slot(cx, cz)
+	st := wt.rt.static_tiles[s]
+	if st == nil || st.cx != cx || st.cz != cz do return false, 0, 0, false
+	lx, lz := x & (CHUNK - 1), z & (CHUNK - 1)
+	k := water_local(lx, lz)
+	rb := water_read_bank(wt)
+	lvl := f32(level)
+
+	// Check Layer 0 first
+	if dt := rb.tiles[s]; dt != nil && dt.h[k] > SHOWN {
+		fl := st.floor[k]
+		top := fl + dt.h[k]
+		if fl < lvl && top >= lvl {
+			flags := st.flags[k]
+			return true, top - lvl, (flags & WF_TYPE_MASK) >> WF_TYPE_SHIFT, (flags & WF_ROOF) != 0
+		}
+	}
+	// Check underground Extra_Spans
+	for sp in rb.extra_spans[s] {
+		if i32(sp.lx) != lx || i32(sp.lz) != lz || sp.h <= SHOWN do continue
+		top := min(sp.y_floor + sp.h, sp.y_ceil)
+		if sp.y_floor < lvl && top >= lvl {
+			return true, top - lvl, sp.water_type, true
+		}
+	}
+	return false, 0, 0, false
+}
+
+// Camera underwater query for Stage 2 Snell's window, TIR, and underwater Beer-Lambert fog.
+water_camera_submerged :: proc(wt: ^Water, cam_pos: [3]f64) -> (depth: f32, water_type: u8) {
+	wx, wz := i32(math.floor(cam_pos.x)), i32(math.floor(cam_pos.z))
+	cx, cz := wx >> CHUNK_SHIFT, wz >> CHUNK_SHIFT
+	s := water_slot(cx, cz)
+	st := wt.rt.static_tiles[s] if wt.rt != nil else nil
+	cy := f32(cam_pos.y)
+	if st == nil || st.cx != cx || st.cz != cz {
+		if cy < SEA_SURFACE do return SEA_SURFACE - cy, u8(Water_Type.Ocean)
+		return 0, 0
+	}
+	lx, lz := wx & (CHUNK - 1), wz & (CHUNK - 1)
+	k := water_local(lx, lz)
+	rb := water_read_bank(wt)
+	if dt := rb.tiles[s]; dt != nil && dt.h[k] > SHOWN {
+		fl := st.floor[k]
+		top := fl + dt.h[k]
+		if cy >= fl - 0.25 && cy < top {
+			return top - cy, (st.flags[k] & WF_TYPE_MASK) >> WF_TYPE_SHIFT
+		}
+	}
+	for sp in rb.extra_spans[s] {
+		if i32(sp.lx) != lx || i32(sp.lz) != lz || sp.h <= SHOWN do continue
+		top := min(sp.y_floor + sp.h, sp.y_ceil)
+		if cy >= sp.y_floor - 0.25 && cy < top {
+			return top - cy, sp.water_type
+		}
+	}
+	return 0, 0
+}
+
+// Canonical deterministic hash of immutable `S_read` (for 1-thread vs 4-thread & 1x/2x/4x verification).
+water_state_hash :: proc(wt: ^Water) -> u64 {
+	if wt.rt == nil do return 0
+	rb := water_read_bank(wt)
+	slots := make([dynamic]Water_Work_Item, context.temp_allocator)
+	for s in 0..<WATER_SLOTS {
+		if st := wt.rt.static_tiles[s]; st != nil {
+			append(&slots, Water_Work_Item{slot = i32(s), cx = st.cx, cz = st.cz})
+		}
+	}
+	slice.sort_by(slots[:], proc(a, b: Water_Work_Item) -> bool {
+		if a.cz != b.cz do return a.cz < b.cz
+		return a.cx < b.cx
+	})
+	h := u64(0xcbf29ce484222325)
+	mix_val :: proc(h: ^u64, v: $T) {
+		val := v
+		h^ = h^*1099511628211 ~ hash.fnv64a(slice.bytes_from_ptr(&val, size_of(T)))
+	}
+	mix_val(&h, rb.tick)
+	for it in slots {
+		s := int(it.slot)
+		st := wt.rt.static_tiles[s]
+		mix_val(&h, st.cx)
+		mix_val(&h, st.cz)
+		h = h*1099511628211 ~ hash.fnv64a(slice.to_bytes(st.floor[:]))
+		if dt := rb.tiles[s]; dt != nil {
+			h = h*1099511628211 ~ hash.fnv64a(slice.to_bytes(dt.h[:]))
+			h = h*1099511628211 ~ hash.fnv64a(slice.to_bytes(dt.qx[:]))
+			h = h*1099511628211 ~ hash.fnv64a(slice.to_bytes(dt.qz[:]))
+			h = h*1099511628211 ~ hash.fnv64a(slice.to_bytes(dt.foam[:]))
+			h = h*1099511628211 ~ hash.fnv64a(slice.to_bytes(dt.turb[:]))
+		}
+		if len(rb.extra_spans[s]) > 0 {
+			h = h*1099511628211 ~ hash.fnv64a(slice.to_bytes(rb.extra_spans[s][:]))
+		}
+	}
+	if len(rb.falls_queue) > 0 {
+		h = h*1099511628211 ~ hash.fnv64a(slice.to_bytes(rb.falls_queue[:]))
+	}
+	for it in rb.floating {
+		if it.active do mix_val(&h, it)
+	}
+	return h
+}
+
+// ---- GPU Export Surfaces for Stage 2 (`render-author`) --------------------------------------
+
+// Pack dirty 32x32 chunk tiles from immutable `S_read` into CPU staging structs ready for
+// `SDL_UploadToGPUTexture` (`water_floor` R32F, `water_dyn` RGBA16F, `water_flags` R8U).
+water_collect_gpu_uploads :: proc(wt: ^Water, out: ^[dynamic]Water_Tile_Upload) {
+	if wt.rt == nil do return
+	rb := water_read_bank(wt)
+	dirty_count := 0
+	for s in 0..<WATER_SLOTS {
+		st := wt.rt.static_tiles[s]
+		if st != nil && (st.floor_dirty || wt.rt.gpu_dirty[s]) do dirty_count += 1
+	}
+	if dirty_count == 0 do return
+	if len(wt.rt.gpu_scratch) < dirty_count do builtin.resize(&wt.rt.gpu_scratch, dirty_count)
+
+	gi := 0
+	for s in 0..<WATER_SLOTS {
+		st := wt.rt.static_tiles[s]
+		if st == nil || (!st.floor_dirty && !wt.rt.gpu_dirty[s]) do continue
+		sc := &wt.rt.gpu_scratch[gi]
+		gi += 1
+
+		dt := rb.tiles[s]
+		for k in 0..<WATER_CELLS {
+			f := st.flags[k] & ~WF_WET
+			if dt != nil && dt.h[k] > WATER_H_DRY {
+				d := dt.h[k]
+				inv := 1.0 / max(d, 0.05)
+				vx := clamp(dt.qx[k]*inv, -WATER_U_MAX, WATER_U_MAX)
+				vz := clamp(dt.qz[k]*inv, -WATER_U_MAX, WATER_U_MAX)
+				sc.dyn[k] = {f16(d), f16(vx), f16(vz), water_pack_foam_turb(f32(dt.foam[k]), f32(dt.turb[k]))}
+				if d > SHOWN do f |= WF_WET
+			} else {
+				sc.dyn[k] = {0, 0, 0, 0}
+			}
+			sc.flags[k] = f
+		}
+
+		append(out, Water_Tile_Upload{
+			slot             = i32(s),
+			cx               = st.cx,
+			cz               = st.cz,
+			tx               = u32((st.cx & (WATER_SPAN - 1)) * CHUNK),
+			tz               = u32((st.cz & (WATER_SPAN - 1)) * CHUNK),
+			floor_dirty      = st.floor_dirty,
+			dyn_dirty        = wt.rt.gpu_dirty[s] || st.floor_dirty,
+			wet_mask_changed = wt.rt.wet_mask_changed[s] || st.floor_dirty,
+			calm             = rb.calm_flags[s],
+			wet              = rb.wet[s],
+			floor_data       = &st.floor,
+			dyn_data         = &sc.dyn,
+			flags_data       = &sc.flags,
+		})
+	}
+}
+
+// Clear GPU upload dirty flags after Stage 2 has submitted the copy pass.
+water_ack_gpu_uploads :: proc(wt: ^Water) {
+	if wt.rt == nil do return
+	for s in 0..<WATER_SLOTS {
+		wt.rt.gpu_dirty[s] = false
+		wt.rt.wet_mask_changed[s] = false
+		if st := wt.rt.static_tiles[s]; st != nil do st.floor_dirty = false
+	}
+}
+
+// Active-cut-band sparse underground span override (`water_sub_floor` R32F, `water_sub_depth` R16F)
+// populated ONLY for chunks containing wet `extra_spans > 0` near `cut_level`.
+water_collect_sub_uploads :: proc(wt: ^Water, cut_level: f32, out: ^[dynamic]Water_Sub_Upload) {
+	if wt.rt == nil do return
+	rb := water_read_bank(wt)
+	for s in 0..<WATER_SLOTS {
+		if len(rb.extra_spans[s]) == 0 do continue
+		st := wt.rt.static_tiles[s]
+		if st == nil do continue
+		u := Water_Sub_Upload{
+			slot = i32(s),
+			cx   = st.cx,
+			cz   = st.cz,
+			tx   = u32((st.cx & (WATER_SPAN - 1)) * CHUNK),
+			tz   = u32((st.cz & (WATER_SPAN - 1)) * CHUNK),
+		}
+		for &fl in u.sub_floor do fl = WALL
+		best_dist: [WATER_CELLS]f32
+		for &bd in best_dist do bd = 1e9
+
+		for sp in rb.extra_spans[s] {
+			if sp.h <= SHOWN do continue
+			// Select the wet span nearest at or below cut_level (or closest below ceiling if no cut).
+			if cut_level < 1e8 && sp.y_floor > cut_level + 1.0 do continue
+			k := water_local(i32(sp.lx), i32(sp.lz))
+			dist := abs(cut_level - (sp.y_floor + min(sp.h, sp.y_ceil - sp.y_floor))) if cut_level < 1e8 else -sp.y_floor
+			if dist < best_dist[k] {
+				best_dist[k] = dist
+				u.sub_floor[k] = sp.y_floor
+				u.sub_depth[k] = f16(min(sp.h, sp.y_ceil - sp.y_floor))
+				u.has_wet = true
+			}
+		}
+		if u.has_wet do append(out, u)
+	}
+}
+
+// Read-only packed step-sheet + 3-segment parabolic drop quads built off-thread on the water worker.
+water_packed_sheets :: proc(wt: ^Water) -> (quads: []Water_Quad, origin_xz: [2]i32) {
+	if wt.rt == nil do return nil, {}
+	rb := water_read_bank(wt)
+	return rb.packed_sheets[:], rb.sheets_origin
+}
+
+// Read-only compact surface quads for wet underground `Extra_Span`s built off-thread.
+water_packed_sub_quads :: proc(wt: ^Water) -> (quads: []Water_Quad, origin_xz: [2]i32) {
+	if wt.rt == nil do return nil, {}
+	rb := water_read_bank(wt)
+	return rb.packed_sub_quads[:], rb.sheets_origin
+}
+
+// ---- Off-Thread Cached Step-Sheets, 3-Segment Parabolic Drops & Subterranean Quads ----------
+
+@(private="file")
+water_rebuild_slot_geometry :: proc(wt: ^Water, bank: ^Water_Bank, s: int) {
+	clear(&wt.rt.geom_sheets[s])
+	clear(&wt.rt.geom_sub[s])
+	st := wt.rt.static_tiles[s]
+	if st == nil do return
+	cx, cz := st.cx, st.cz
+
+	// 1. Subterranean wet Extra_Span surface quads (chunk-local coordinates; roof = 1 -> +8.0 in more.w).
+	for sp in bank.extra_spans[s] {
+		if sp.h <= SHOWN do continue
+		fx, fz := f32(sp.lx), f32(sp.lz)
+		d_vis := min(sp.h, max(sp.y_ceil - sp.y_floor - 0.02, 0.02))
+		y := sp.y_floor + d_vis
+		inv := 1.0 / max(sp.h, 0.08)
+		vx := clamp(sp.qx*inv, -PREISSMANN_U_MAX, PREISSMANN_U_MAX)
+		vz := clamp(sp.qz*inv, -PREISSMANN_U_MAX, PREISSMANN_U_MAX)
+		m := [4]f32{vx, vz, d_vis, clamp(f32(sp.foam), 0, 1) + 8.0}
+		append(&wt.rt.geom_sub[s], Water_Quad{
+			p    = {{fx, y, fz}, {fx + 1, y, fz}, {fx, y, fz + 1}, {fx + 1, y, fz + 1}},
+			more = {m, m, m, m},
+		})
+	}
+
+	// 2. Step-sheets (drop in [0.06, 0.45] m, LEAN = 0.12) & 3-segment parabolic drops (drop > 0.45 m).
+	dt := bank.tiles[s]
+	if dt == nil || !bank.wet[s] || bank.calm_flags[s] do return
+
+	// Collect nearby generator waterfall lips so we suppress duplicate parabolic/cliff step sheets
+	// within `lip_half + 3.0 m` of any `rivers.falls_curved` waterfall!
+	Drop_Mask :: struct { x, z, r2: f32 }
+	near_drops := make([dynamic]Drop_Mask, 0, 8, context.temp_allocator)
+	was := here
+	defer bind(was)
+	wx0, wz0 := cx*CHUNK, cz*CHUNK
+	if bind_at(f64(wx0 + CHUNK/2), f64(wz0 + CHUNK/2)) && rivers != nil && len(rivers.drops) > 0 {
+		for d in rivers.drops {
+			dx_w := d.lip.x + f32(region.origin.x)
+			dz_w := d.lip.y + f32(region.origin.y)
+			rad := d.half + 3.0
+			if dx_w + rad >= f32(wx0) && dx_w - rad <= f32(wx0 + CHUNK) &&
+			   dz_w + rad >= f32(wz0) && dz_w - rad <= f32(wz0 + CHUNK) {
+				append(&near_drops, Drop_Mask{dx_w, dz_w, rad*rad})
+			}
+		}
+	}
+
+	LEAN :: f32(0.12)
+	sides := [4][6]i32{{1, 0, 1, 3, 0, 0}, {-1, 0, 0, 2, 1, 1}, {0, 1, 2, 3, 0, 0}, {0, -1, 0, 1, 0, 1}}
+
+	for lz in i32(0)..<CHUNK {
+		for lx in i32(0)..<CHUNK {
+			k := water_local(lx, lz)
+			d_here := dt.h[k]
+			if d_here <= SHOWN do continue
+			wx, wz := wx0 + lx, wz0 + lz
+			fl_here := st.floor[k]
+			top_here := fl_here + d_here
+			// Most water has no step. Inside a tile, test the four heights
+			// before looking up chunks or gathering attributes. A neighbour
+			// with up to SHOWN water counts as dry in the exact test below.
+			if lx > 0 && lx < CHUNK-1 && lz > 0 && lz < CHUNK-1 {
+				low := min(st.floor[k-1] + dt.h[k-1], st.floor[k+1] + dt.h[k+1],
+				           st.floor[k-CHUNK] + dt.h[k-CHUNK], st.floor[k+CHUNK] + dt.h[k+CHUNK])
+				if top_here - low < 0.04 do continue
+			}
+			inv_h := 1.0 / max(d_here, 0.08)
+			vx := clamp(dt.qx[k]*inv_h, -WATER_U_MAX, WATER_U_MAX)
+			vz := clamp(dt.qz[k]*inv_h, -WATER_U_MAX, WATER_U_MAX)
+			roof_add := f32(8.0) if (st.flags[k] & WF_ROOF) != 0 else f32(0.0)
+			fx, fz := f32(lx), f32(lz)
+
+			near_gen_fall := false
+			if len(near_drops) > 0 {
+				wxf, wzf := f32(wx) + 0.5, f32(wz) + 0.5
+				for dm in near_drops {
+					dx, dz := wxf - dm.x, wzf - dm.z
+					if dx*dx + dz*dz <= dm.r2 {
+						near_gen_fall = true
+						break
+					}
+				}
+			}
+
+			Sheet :: struct { kind: u8, below: f32, drop: f32 }   // 0=none, 1=lean-out, 2=parabolic
+			sheets: [4]Sheet
+			any_sheet := false
+			for side, n in sides {
+				nx, nz := wx + side[0], wz + side[1]
+				ncx, ncz := nx >> CHUNK_SHIFT, nz >> CHUNK_SHIFT
+				ns := water_slot(ncx, ncz)
+				nst := wt.rt.static_tiles[ns]
+				if nst == nil || nst.cx != ncx || nst.cz != ncz do continue
+				nk := water_local(nx & (CHUNK - 1), nz & (CHUNK - 1))
+				n_fl := nst.floor[nk]
+				n_d := bank.tiles[ns].h[nk] if bank.tiles[ns] != nil else f32(0)
+				below := n_fl + n_d if n_d > SHOWN else n_fl
+				drop := top_here - below
+				if drop < 0.06 do continue
+				// Suppress duplicate curved-fall & blocky lip step sheets near generator `rivers.drops`!
+				if near_gen_fall && (drop > 0.45 || fl_here - n_fl > 1.0) do continue
+				if drop > FALL_MIN && nst.hold[nk] > n_fl do continue
+				if drop <= 0.45 {
+					sheets[n] = {1, below, drop}
+					any_sheet = true
+				} else if d_here >= 0.04 {
+					sheets[n] = {2, below, drop}
+					any_sheet = true
+				}
+			}
+			if !any_sheet do continue
+
+			for side, n in sides {
+				sh := sheets[n]
+				if sh.kind == 0 do continue
+				dir := [2]f32{f32(side[0]), f32(side[1])}
+				if sh.kind == 1 {
+					top, foot: [2][3]f32
+					white := clamp((sh.drop - 0.06)/0.40, 0, 1) + roof_add
+					m := [4]f32{vx, vz, d_here, white}
+					for c_idx, e in ([2]i32{side[2], side[3]}) {
+						out_v, low := dir*LEAN, sh.below
+						round := (2 if c_idx >> 1 == 1 else 3) if side[0] != 0 else (0 if c_idx & 1 == 1 else 1)
+						if sheets[round].kind == 1 {
+							out_v += [2]f32{f32(sides[round][0]), f32(sides[round][1])}*LEAN
+							low = min(low, sheets[round].below)
+						}
+						top[e] = {fx + f32(c_idx & 1), top_here, fz + f32(c_idx >> 1)}
+						foot[e] = {top[e].x + out_v.x, min(low, top_here), top[e].z + out_v.y}
+					}
+					append(&wt.rt.geom_sheets[s], Water_Quad{{top[0], top[1], foot[0], foot[1]}, {m, m, m, m}})
+				} else {
+					SEGS :: 3
+					fall_t := math.sqrt(2.0*sh.drop/WATER_GRAVITY)
+					v_out := clamp(max(vx*dir.x + vz*dir.y, 0.55), 0.55, 3.5)
+					unit := max(d_here*v_out, 0.08)
+					c0, c1 := side[2], side[3]
+					p_top0 := [3]f32{fx + f32(c0 & 1), top_here, fz + f32(c0 >> 1)}
+					p_top1 := [3]f32{fx + f32(c1 & 1), top_here, fz + f32(c1 >> 1)}
+					prev0, prev1 := p_top0, p_top1
+					prev_t := f32(0)
+					for seg in 1..=SEGS {
+						t := fall_t * f32(seg) / f32(SEGS)
+						out_dist := LEAN + v_out*t
+						y_seg := max(top_here - 0.5*WATER_GRAVITY*t*t, sh.below)
+						cur0 := [3]f32{p_top0.x + dir.x*out_dist, y_seg, p_top0.z + dir.y*out_dist}
+						cur1 := [3]f32{p_top1.x + dir.x*out_dist, y_seg, p_top1.z + dir.y*out_dist}
+						append(&wt.rt.geom_sheets[s], Water_Quad{
+							p = {prev0, prev1, cur0, cur1},
+							more = {
+								{-1, prev_t, 0.5, -4.0 - unit},
+								{ 1, prev_t, 0.5, -4.0 - unit},
+								{-1, t,      0.5, -4.0 - unit},
+								{ 1, t,      0.5, -4.0 - unit},
+							},
+						})
+						prev0, prev1, prev_t = cur0, cur1, t
+					}
+				}
+			}
+		}
+	}
+}
+
+@(private="file")
+water_build_packed_geometry :: proc(wt: ^Water, bank: ^Water_Bank) {
+	clear(&bank.packed_sheets)
+	clear(&bank.packed_sub_quads)
+
+	min_cx, min_cz := max(i32), max(i32)
+	has_any := false
+	for s in 0..<WATER_SLOTS {
+		st := wt.rt.static_tiles[s]
+		if st == nil {
+			wt.rt.geom_dirty[s] = false
+			continue
+		}
+		if wt.rt.geom_dirty[s] {
+			water_rebuild_slot_geometry(wt, bank, s)
+			wt.rt.geom_dirty[s] = false
+		}
+		if len(wt.rt.geom_sheets[s]) > 0 || len(wt.rt.geom_sub[s]) > 0 {
+			min_cx = min(min_cx, st.cx)
+			min_cz = min(min_cz, st.cz)
+			has_any = true
+		}
+	}
+	if !has_any {
+		bank.sheets_origin = {}
+		return
+	}
+	origin_x, origin_z := min_cx*CHUNK, min_cz*CHUNK
+	bank.sheets_origin = {origin_x, origin_z}
+
+	for s in 0..<WATER_SLOTS {
+		st := wt.rt.static_tiles[s]
+		if st == nil do continue
+		if len(wt.rt.geom_sheets[s]) == 0 && len(wt.rt.geom_sub[s]) == 0 do continue
+		ox, oz := f32(st.cx*CHUNK - origin_x), f32(st.cz*CHUNK - origin_z)
+		for q in wt.rt.geom_sheets[s] {
+			out_q := q
+			for i in 0..<4 do out_q.p[i] += {ox, 0, oz}
+			append(&bank.packed_sheets, out_q)
+		}
+		for q in wt.rt.geom_sub[s] {
+			out_q := q
+			for i in 0..<4 do out_q.p[i] += {ox, 0, oz}
+			append(&bank.packed_sub_quads, out_q)
+		}
 	}
 }

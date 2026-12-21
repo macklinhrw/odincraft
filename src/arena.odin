@@ -9,8 +9,6 @@ import sdl "vendor:sdl3"
 
 QUAD_PAGE_SHIFT  :: 6   // 64 quads per page (1,280 bytes)
 QUAD_PAGE        :: u32(1) << QUAD_PAGE_SHIFT
-WATER_PAGE_SHIFT :: 5   // 32 Water_Quads per page (3,584 bytes)
-WATER_PAGE       :: u32(1) << WATER_PAGE_SHIFT
 
 RETIRE_FRAMES :: 3
 
@@ -128,13 +126,18 @@ upload_copy_buf :: proc(u: ^Upload_Batch, src, dst: ^sdl.GPUBuffer, size: u32) {
 }
 
 upload_flush :: proc(u: ^Upload_Batch, dev: ^sdl.GPUDevice, cmd: ^sdl.GPUCommandBuffer) {
+	if len(u.ops) == 0 && u.mapped == nil do return
+	pass := sdl.BeginGPUCopyPass(cmd)
+	upload_encode(u, dev, pass)
+	sdl.EndGPUCopyPass(pass)
+}
+
+upload_encode :: proc(u: ^Upload_Batch, dev: ^sdl.GPUDevice, pass: ^sdl.GPUCopyPass) {
 	if u.mapped != nil {
 		sdl.UnmapGPUTransferBuffer(dev, u.staging)
 		u.mapped = nil
 	}
 	u.used = 0
-	if len(u.ops) == 0 do return
-	pass := sdl.BeginGPUCopyPass(cmd)
 	for op in u.ops {
 		switch op.kind {
 		case .Upload_Buf:
@@ -149,7 +152,6 @@ upload_flush :: proc(u: ^Upload_Batch, dev: ^sdl.GPUDevice, cmd: ^sdl.GPUCommand
 			sdl.CopyGPUBufferToBuffer(pass, {op.src_buf, 0}, {op.dst_buf, 0}, op.size, false)
 		}
 	}
-	sdl.EndGPUCopyPass(pass)
 	clear(&u.ops)
 }
 

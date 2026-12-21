@@ -42,9 +42,7 @@ Chunk :: struct {
 	h:                  i32,           // layers in blocks
 	under:              []Under,       // level 0 only: what lies under each column, for the rock below the layers kept (under_rock)
 	island:             ^Formed,       // level 0 only: cached island owning this chunk's centre (or nil for open sea)
-	water_span:         Page_Span,     // level 0 only: pages in Gpu.water_arena
-	water_count:        u32,
-	calm:               bool,          // level 0 only: its water is calm open sea, drawn as one quad (water_calm)
+	calm:               bool,          // level 0 only: its water is calm open sea, drawn on a coarser grid
 	plants:             []Quad,        // level 0 only: the ground plants (plants.odin), all of them
 	plant_span:         Page_Span,     // pages in Gpu.plant_arena for undrowned plants
 	plant_count:        u32,
@@ -81,6 +79,8 @@ Job :: struct { key: Key, edits: []Edit, urgent: bool, flood: f32 }
 Built_Water :: struct {
 	floor, hold:      [CHUNK*CHUNK]f32,
 	sea, still, roof: [CHUNK*CHUNK]bool,
+	init_vel:         [CHUNK*CHUNK][2]f32,
+	q_caps:           [CHUNK*CHUNK]f32,
 }
 
 Built :: struct {
@@ -95,6 +95,10 @@ Built :: struct {
 	water_buf:          ^Built_Water,  // single allocation backing floor/hold/sea/still/roof
 	floor, hold:        []f32,         // level 0 only, per column: top of the ground, and the land's water level
 	sea, still, roof:   []bool,        // the sea; a lake or pond, whose water is all there is of it; under a roof
+	init_vel:           [][2]f32,      // level 0 only: steady-state river velocity computed on worker (zero-surge panning)
+	q_caps:             []f32,         // level 0 only: unit discharge caps from river_steady_velocity
+	extra_spans:        []Extra_Span,  // level 0 only: pre-scanned subterranean spans for roofed/cave/bridge chunks
+	has_spans:          bool,
 }
 
 World :: struct {
@@ -200,6 +204,13 @@ build :: proc(job: Job, c: ^Columns) -> (b: Built) {
 		wb := new(Built_Water)
 		b.water_buf = wb
 		b.floor, b.hold, b.sea, b.still, b.roof = wb.floor[:], wb.hold[:], wb.sea[:], wb.still[:], wb.roof[:]
+		b.init_vel, b.q_caps = wb.init_vel[:], wb.q_caps[:]
+		spans := make([dynamic]Extra_Span, 0, 0)
+		wx0, wz0 := job.key.x*CHUNK, job.key.z*CHUNK
+		was_island := here
+		defer bind(was_island)
+		has_island := bind_at(f64(wx0 + CHUNK/2), f64(wz0 + CHUNK/2))
+		has_edits := len(job.edits) > 0
 		for z in 0..<i32(CHUNK) {
 			for x in 0..<i32(CHUNK) {
 				i, k := z*CHUNK + x, (z + 1)*P + x + 1
@@ -210,8 +221,33 @@ build :: proc(job: Job, c: ^Columns) -> (b: Built) {
 				b.hold[i] = SEA_SURFACE if b.sea[i] else c.stage[k] if c.stage[k] > 0 else c.water[k] if f32(c.top[k]) < c.water[k] else NO_WATER
 				b.still[i] = c.still[k] && !b.sea[i] && c.stage[k] <= 0 && b.hold[i] != NO_WATER
 				b.y_hi = max(b.y_hi, i32(math.ceil(b.hold[i])))   // so the chunk is drawn, and its water, wherever its water is in view
+
+				// Steady-state river velocity computed off-thread for zero-surge 120 m/s panning.
+				d0 := max(b.hold[i] - b.floor[i], 0)
+				if d0 > 0 && !b.sea[i] && !b.still[i] && has_island && rivers != nil && len(rivers.segments) > 0 {
+					rx := f32(wx0 + x - region.origin.x) + 0.5
+					rz := f32(wz0 + z - region.origin.y) + 0.5
+					if vel, qu, ok := river_steady_velocity(rx, rz, d0, job.flood); ok {
+						b.init_vel[i] = vel
+						b.q_caps[i] = qu
+					}
+				}
+				// Scan subterranean multi-layer air spans for roofed/cave/bridge/edited columns off-thread.
+				if b.h > 2 && (b.roof[i] || c.hollow[k][1] > c.hollow[k][0] || has_edits) {
+					wt_y := f32(NO_WATER)
+					if has_island && land != nil && len(land.table) > 0 {
+						rx := f64(wx0 + x - region.origin.x) + 0.5
+						rz := f64(wz0 + z - region.origin.y) + 0.5
+						if tbl := land_at(land.table, land.n, rx, rz); tbl < 500 {
+							wt_y = land_at(land.z[0], land.n, rx, rz) - tbl
+						}
+					}
+					water_scan_column_extra_spans(b.blocks, b.h, b.y_base, x, z, b.floor[i], wt_y, &spans)
+				}
 			}
 		}
+		b.extra_spans = spans[:]
+		b.has_spans = true
 		b.plant_y_lo = max(i32)
 		for pq in plants do b.plant_y_lo = min(b.plant_y_lo, b.y_base + i32(pq.y))
 	} else {
@@ -459,7 +495,7 @@ world_update :: proc(w: ^World, g: ^Gpu, cam: [3]f64) {
 			}
 			arena_free(&g.terrain_arena, c.quad_span)
 			if key.level == 0 {
-				water_unload(&w.water, g, c)
+				water_unload(&w.water, c)
 				arena_free(&g.plant_arena, c.plant_span)
 				delete(c.cap_quads)
 			}
@@ -600,6 +636,7 @@ world_update :: proc(w: ^World, g: ^Gpu, cam: [3]f64) {
 		c := dst_chunks[bi]
 		defer {
 			free(b.water_buf)
+			delete(b.extra_spans)
 			delete(b.quads)
 		}
 		if c == nil {   // left the ring while it was being built

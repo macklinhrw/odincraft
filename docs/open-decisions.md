@@ -6,6 +6,11 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
+**2026-12-20, by Codex for the owner to judge** (water and terrain together)
+
+- Keep the shaped banks, passages and island history from the terrain work. Give the water solver the same nearest channel and fall as the terrain, including its flow and direction. Build the initial current and cave spans with the chunk. Keep the shared terrain and plant buffers and draw the changing water from tiles.
+- Pack the reflection and wave exposure map for each background island on its forming thread before publishing the island. Free that copy after staging the upload. Leave the GPU work on the frame thread. Include nearby water in the visibility cache even where there are no terrain faces to draw.
+
 **2026-12-20, by Codex for the owner to judge** (land in three dimensions)
 
 - Let some ranges divide along their existing strike. Concentrate uplift where the two arms meet and let the existing drainage cut the pass. Give a cone's later vent room to form a shoulder and let the first flows vary in reach by direction. Keep the vent surface used for the beds and tubes identical to the one that built the land. Leave glaciation out until there is a history of ice.
@@ -18,6 +23,25 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 - Give ridges a little more separation in the first few kilometres of air. Use the same altitude and sky colour as the existing haze and let the effect diminish over open sea. Keep near detail clear and keep the distant islands visible.
 - Follow the weak bed farther back at the stronger shelter contacts. Let cross-joints make bays with short ribs between them. Leave the stronger cap in place and keep the stream out of the opening. For a sea arch use a leaning, offset joint and the actual bearing section. Restrict plunge recesses to broad, high-discharge falls.
 - Use the two measured seed 7 fingerprints for the revised terrain. Test faces at an opening against the stored floor, roof and generated column, including on the neighbouring island. Check the rounded wet thread through bends, former banks and coarse cells.
+
+**2026-12-20, by Codex during review** (water in motion)
+
+- Keep the shape of the land, the water supply and the one scene pass. Match the local surface to the water beyond it using the chunks that are actually loaded. Check the join at Windhead on the Linux inlet island, both from the water and from above.
+- Run wakes on the world's clock. Hold both the simulation and its window still during a pause. Keep the wave pattern fixed to the ground as the current turns, and cross-fade moving details before their clocks wrap.
+- Seed currents only on first load. A mesh rebuild must leave live currents alone. Publish splash events with the water state that produced them. Retire the unused second water mesh and its per-chunk buffers.
+- Sample steep submerged faces inside the visible part of each edge pixel. This keeps the real shelf edge visible and gets rid of stray light and dark pixels.
+- Use each parcel's time since it left the lip to stretch the falls. Reuse the foam texture for the spray breaking away from the sheet. Seed mist by water tick and retire old particles when the camera moves to another gorge. Cap spray at 384 particles per fall and let the discharge determine how many stay active. Check the plunge pool after the simulation has run.
+- Check the generated ribbons and falls while the forming test still owns its island. Release its global bindings before the next test uses an artificial basin at the same coordinates.
+- Limit the optional wave forcing to exposed, unroofed columns. A single exposed patch of beach used to drive every shallow cell in its 32 m square. Skip the waterfall mesh search where all four neighbours are too high to allow a drop.
+- Keep breaking surf and the push of waves on the shore together under `--surf`, off by default pending the owner's visual review as agreed below.
+
+**2026-12-20, by the owner** (water rendering, shaders and fluid dynamics)
+
+- Proceed with the full Tier 0 → Tier 1 → Tier 2 water upgrade path within the 120 Hz / 8.33 ms Apple Silicon frame budget (zero frames over 12.5 ms): async SIMD CPU bulk shallow-water simulation paired with GPU compute FFT ocean waves, interactive wakes, foam and turbidity advection, and waterfall spray, adding compute shader translation to `tools/spirv.py`.
+- Adopt D7 free-flowing rivers with upstream-rim discharge and coupled lip-to-pool waterfalls so player dams, canals and diversions raise and redirect water; schedule the hold-anchored 512×512 m resident water window alongside P3.
+- Prototype coastal surf and wave-forced shoreline swash behind a toggleable visual gate for owner review on rocky and sandy shores before enabling by default (updating the earlier "No surf" deferral below to trial-gated).
+- Give distinct geological Beer-Lambert optical palettes to ocean, clear rivers, karst/groundwater blue pools, peat/bog water, silty floods and glacial melt, and close water sliced by the horizontal cut plane (`adr/0007`) with translucent depth-tinted cross-section caps and a meniscus rim.
+- Keep the single 4× MSAA Linear HDR (`RGBA16F`) TBDR scene pass permanently, declining Tier 3a split-pass screen-space refraction (+1.45–2.10 ms) to preserve 120 Hz headroom for upcoming play and lighting work.
 
 **2026-12-19, by the owner** (faster capture, implementation by Codex)
 
@@ -688,7 +712,7 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 - **The platform the forming cut 2 m under the sea is raised to the sea's level near an open shore**, so it can be seen and walked on, with gullies and pools along the strike of the beds. With no tide, a platform under the water would never show. This is a choice of look as much as a cause.
 - **Shingle and boulders are the island's own broken rock** (the rock's loose block), so they are dark on basalt and buff on sandstone, and they lie only in heaps along the foot of what stands behind the platform, never scattered one by one, which the owner rejected in step 2.
 - **Stacks are features ranked by host as notches are**: a headland open to the swell, in rock of strength 0.5 or more, at a cliff. Each stands 5 to 40 m off the cliff's foot, at 40 to 90% of the cliff's height, with up to three skerries, and its sides step at its beds. Every island so far gets two.
-- **No surf.** White water at the shore was left out: the sea shader is being changed by another step, and nothing tried in this one looked right.
+- **No surf.** White water at the shore was left out: the sea shader is being changed by another step, and nothing tried in this one looked right. *Updated 2026-12-20: coastal surf and wave-forced shoreline swash are now prototyped behind a toggleable visual gate for owner review.*
 
 - **Ground plants are drawn only within about 190 m**, thinning from 70 m, and the ground's tile stands in beyond. Drawing them farther cost more than it showed.
 - **Plants cast no shadow and are lit as the ground they stand on**, a little brighter where a picture faces the sun. Shadows from grass would speckle at the resolution of the near shadow map.

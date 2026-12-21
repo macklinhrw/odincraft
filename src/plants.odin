@@ -454,8 +454,8 @@ plant_quad :: proc(x, y, z: i32, kind: Plant_Kind, wx, wz: i32, light: u16, slop
 
 // A flooded passage can lie under an intact forest floor.
 plant_drowned :: #force_inline proc(wt: ^Water, c: ^Chunk, q: Quad) -> bool {
-	i := water_cell(c.key.x*CHUNK + i32(q.x), c.key.z*CHUNK + i32(q.z))
-	return !wt.roof[i] && wt.depth[i] > GROUND_PLANTS[Plant_Kind(q.a & 0xFF)].wet + 0.1
+	depth, roof := water_plant_sample(wt, c.key.x*CHUNK + i32(q.x), c.key.z*CHUNK + i32(q.z))
+	return !roof && depth > GROUND_PLANTS[Plant_Kind(q.a & 0xFF)].wet + 0.1
 }
 
 // How many of a chunk's plants stand in more water than their row can.

@@ -34,9 +34,10 @@ Formed :: struct {
 	survey:     Survey,
 	seconds:    f64,    // how long it took to form
 	ready:      bool,   // formed: set once, by the thread that formed it, and read atomically (is_formed)
+	water_map:  []u16,   // packed by the background former before publishing ready, freed once staged
 	// Put on the GPU by the frame thread once formed (islands_upload, render.odin).
 	ribbon:                    ^sdl.GPUBuffer,   // its rivers' water surface
-	falls_span:                Page_Span,        // its falling water in Gpu.water_arena
+	falls:                     ^sdl.GPUBuffer,   // waterfall sheets and foam, relative to the island
 	ribbon_count, falls_count: u32,
 	lifted:                    ^sdl.GPUTexture,  // the field `lifted`, for the cloud cap
 }
@@ -134,7 +135,7 @@ islands_form :: proc(list: []int, threads: int, priority: thread.Thread_Priority
 			if i >= len(q.list) do return
 			f := &formed[q.list[i]]
 			quiet = true
-			gen_init(f)
+			gen_init(f, pack_water = q.late)
 			quiet = false
 			if q.late do island_say(f, " in the background")
 			free_all(context.temp_allocator)

@@ -23,8 +23,8 @@ Everything random is keyed from one seed through `hash`/`hash01` (`gen.odin`). T
 | Water features | `rivers.odin`, `events.odin` | Rivers traced from the simulated drainage and cut by design ([ADR 0003](docs/adr/0003-rivers-are-traced-from-the-simulation-and-cut-by-design.md)), and what each lays at its mouth; events and the features they leave (landslide, lakes, ponds, sea notches, shelters, caves, falls, springs, stacks) |
 | Living things | `fields.odin`, `communities.odin`, `trees.odin`, `plants.odin`, `trails.odin`, `creatures.odin`, `places.odin` | The named fields every rule is written in; soil and plant communities; tree species, stands and the tree grower; ground plants; deer trails and fords; birds and fish posed from the clock; landmarks and their names |
 | Query surface | `gen.odin` | Materials (`Mat`, 16 bits) and their traits, noise, and the generator's answers: `ground`, `surface_at`, `gen_columns`, `gen_volume`. **Everything the engine knows about the world comes through here.** |
-| Engine | `world.odin`, `mesh.odin`, `water.odin`, `player.odin` | 9 LOD rings of chunks built on worker threads; 20-byte instanced quads; per-column water depth near the player ([ADR 0004](docs/adr/0004-water-near-the-player-is-a-depth-in-every-column.md)); walking/flying collision |
-| Drawing | `render.odin`, `shaders.metal` | [SDL3 GPU pipeline](docs/rendering.md) with 4 cached sun shadow cascades and a half-size cloud layer on foot, terrain, sky and water into a 4× MSAA target; lighting, fog, curvature and tone mapping in Metal; the cut, as a clip distance in every vertex shader and caps meshed from the block volume |
+| Engine | `world.odin`, `mesh.odin`, `water.odin`, `player.odin` | 9 LOD rings of chunks built on worker threads; 20-byte instanced quads; per-column water depth and momentum near the player ([ADR 0004](docs/adr/0004-water-near-the-player-is-a-depth-in-every-column.md)); walking/flying collision |
+| Drawing | `render.odin`, `shaders.metal`, `water_textures.odin` | [SDL3 GPU pipeline](docs/rendering.md) with 4 cached sun shadow cascades and a half-size cloud layer on foot, terrain, sky and water into a 4× MSAA target; lighting, fog, curvature and tone mapping in Metal; the cut, as a clip distance in every vertex shader and caps meshed from the block volume |
 | Reporting | `land_report.odin` | Start-up figures measured the same way as on real islands; `--map` |
 | Plate history | `plates.odin`, `plates_report.odin`, `tools/plates_compare.py` | A 350 Myr plate-tectonics history on a cube-sphere and the choice of the known world, then its last 20 Myr again with a regional history of the known world on 6 km cells beside it (the same step on a second grid), which the game runs once per seed; its frames, the comparison grids and `--plates-why` (`plates_report.odin`), and the comparison with the real Earth's |
 | Assets | `assets/`, `tools/blocks.py` | Texture atlases built from CC BY-SA tiles and embedded with `#load` |
@@ -54,7 +54,7 @@ flowchart LR
   gen --> workers["world.odin workers<br/>9 LOD rings, 1 m → 256 m cells"]
   workers --> mesh["mesh.odin<br/>20-byte quads"]
   mesh --> render["render.odin + shaders.metal"]
-  gen --> water["water.odin<br/>depth per column, ~256 m"]
+  gen --> water["water.odin<br/>depth and momentum, ~256 m"]
   water --> render
   gen --> tools["--map / --why / --survey<br/>(offline, same code)"]
 ```
@@ -70,7 +70,10 @@ flowchart LR
 
 ### A frame
 
-`above_update`, or in first person `player_update`: the camera, and the point the world streams round. → `clock_step`: the world's time this frame, none while paused. → `world_update`: queue chunks for rings whose reach now covers ground, and upload finished meshes from the workers. → `water_update`: steps at 30 Hz of the world's time within the block volume. → `above_point`: the block under the pointer, picked through the cut; in first person the raycast for break/place. → `creatures_pose`: animals are not stored; each is posed from its home, kind and the clock. → `render`, which remakes the cut's caps if the level or the volume changed.
+1. `above_update` or `player_update` moves the camera and the point the world streams around. `clock_step` advances world time unless paused.
+2. `water_begin_frame` joins the last batch, publishes its depth, flow and splashes, and counts ticks for this frame. `world_update` loads and retires chunks. Picking and edits see the published water.
+3. `water_dispatch_async` steps a second copy of the changing tiles at 60 Hz while `creatures_pose` and `render` read the published state.
+4. `render` uploads changed water tiles and runs the ocean, ripples, foam and spray on the GPU. The ripples and spray use the same number of ticks as the worker batch. The cut closes solid blocks with a mesh and water with a cap drawn from the depth textures.
 
 ## Key decisions
 

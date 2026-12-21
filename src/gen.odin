@@ -856,7 +856,7 @@ smoothstep :: #force_inline proc "contextless" (a, b, x: f32) -> f32 {
 
 // Form an island's land and its rivers, and all that lies and lives on them, from its record and
 // seed alone (regions.odin), on whichever thread calls. Nothing asks about the island before.
-gen_init :: proc(f: ^Formed) {
+gen_init :: proc(f: ^Formed, pack_water := false) {
 	bound(f)
 	if !alone do sync.atomic_add(&helping.active_islands, 1)
 	defer if !alone do sync.atomic_sub(&helping.active_islands, 1)
@@ -886,6 +886,8 @@ gen_init :: proc(f: ^Formed) {
 	creatures_make()
 	free_all(context.temp_allocator)
 	grid_free_gen_transient(f.land.grid)
+	// Islands arriving during play must not make the frame thread rescan the land for reflections.
+	if pack_water do f.water_map = water_build_island_map(f)
 	f.seconds = time.duration_seconds(time.since(started))
 	if !alone do heap_trim()
 	sync.atomic_store_explicit(&f.ready, true, .Release)
@@ -1704,7 +1706,7 @@ river_near_culled :: #force_inline proc(segs: []River_Near_Fast, x, z, init_near
 			side: f32 = 1 if seg.abx*apz - seg.abz*apx > 0 else -1
 			lip := s.drop > 0.01 && (1 - t)*seg.ab_len < 1.6
 			pool := s.pool*smoothstep(s.half_a*1.5, 0, t*seg.ab_len)
-			r, ok = {d, half, math.lerp(s.bank_a, s.bank_b, t), side*math.lerp(s.bend_a, s.bend_b, t), lip, lip && s.drop > FALL_MIN, pool, s.gorge, math.lerp(s.bed_a, s.bed_b, t), math.lerp(s.rise_a, s.rise_b, t), 0}, true
+			r, ok = {d, half, math.lerp(s.bank_a, s.bank_b, t), side*math.lerp(s.bend_a, s.bend_b, t), lip, lip && s.drop > FALL_MIN, pool, s.gorge, math.lerp(s.bed_a, s.bed_b, t), math.lerp(s.rise_a, s.rise_b, t), 0, seg.id}, true
 		}
 	}
 	return
@@ -1737,7 +1739,7 @@ river_near_culled_ids :: #force_inline proc(segs: []River_Near_Fast, ids: []u16,
 			side: f32 = 1 if seg.abx*apz - seg.abz*apx > 0 else -1
 			lip := s.drop > 0.01 && (1 - t)*seg.ab_len < 1.6
 			pool := s.pool*smoothstep(s.half_a*1.5, 0, t*seg.ab_len)
-			r, ok = {d, half, math.lerp(s.bank_a, s.bank_b, t), side*math.lerp(s.bend_a, s.bend_b, t), lip, lip && s.drop > FALL_MIN, pool, s.gorge, math.lerp(s.bed_a, s.bed_b, t), math.lerp(s.rise_a, s.rise_b, t), 0}, true
+			r, ok = {d, half, math.lerp(s.bank_a, s.bank_b, t), side*math.lerp(s.bend_a, s.bend_b, t), lip, lip && s.drop > FALL_MIN, pool, s.gorge, math.lerp(s.bed_a, s.bed_b, t), math.lerp(s.rise_a, s.rise_b, t), 0, seg.id}, true
 		}
 	}
 	return
