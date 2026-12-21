@@ -856,7 +856,7 @@ smoothstep :: #force_inline proc "contextless" (a, b, x: f32) -> f32 {
 
 // Form an island's land and its rivers, and all that lies and lives on them, from its record and
 // seed alone (regions.odin), on whichever thread calls. Nothing asks about the island before.
-gen_init :: proc(f: ^Formed, pack_water := false) {
+gen_init :: proc(f: ^Formed, pack_water := false, flood := f32(0)) {
 	bound(f)
 	if !alone do sync.atomic_add(&helping.active_islands, 1)
 	defer if !alone do sync.atomic_sub(&helping.active_islands, 1)
@@ -886,8 +886,25 @@ gen_init :: proc(f: ^Formed, pack_water := false) {
 	creatures_make()
 	free_all(context.temp_allocator)
 	grid_free_gen_transient(f.land.grid)
-	// Islands arriving during play must not make the frame thread rescan the land for reflections.
-	if pack_water do f.water_map = water_build_island_map(f)
+	// Islands arriving during play must not make the frame thread rescan the land for reflections or river ribbons.
+	if pack_water {
+		f.water_map = water_build_island_map(f)
+		hi := f32(-1e9)
+		for lf in f.land.lifted do hi = max(hi, lf)
+		f.max_lifted = hi
+		f.has_max_lifted = true
+		ribbon := river_surface(&f.rivers, flood)
+		rflow := river_surface_flow(&f.rivers, flood)
+		if len(ribbon) > 0 {
+			interleaved := make([][2][4]f32, len(ribbon))
+			for p, i in ribbon {
+				fl := rflow[i] if i < len(rflow) else [4]f32{0, 0, 1.5, 0}
+				interleaved[i] = {p, fl}
+			}
+			f.ribbon_data = interleaved
+		}
+		free_all(context.temp_allocator)
+	}
 	f.seconds = time.duration_seconds(time.since(started))
 	if !alone do heap_trim()
 	sync.atomic_store_explicit(&f.ready, true, .Release)

@@ -88,6 +88,7 @@ constant uint  SEA_GRID = 128u;   // high nearshore density to eliminate drawn()
 constant uint  FFT_N = 256u;
 constant float TAU_F = 6.28318530718;
 constant float FFT_PATCH_L[3] = { 250.0, 47.0, 9.0 };
+constant float FFT_INV_L[3]   = { 1.0 / 250.0, 1.0 / 47.0, 1.0 / 9.0 };
 
 // Where a point at `rel` from the eye is drawn on a round world: lower by the square of its distance
 // over twice the radius, 15 m at 15 km and 280 m at 64 km, so the sea has a horizon and far land sinks
@@ -201,7 +202,13 @@ static float cloud_top_uv(float2 luv, float2 q, constant Frame &f, texture2d<flo
     if (deck_only && (n + 0.375 + more <= level || (need > 0.0 && f.weather.z * smoothstep(0.0, 0.35, n + 0.375 + more - level) <= need))) return 0.0;
     n += 0.25 * vnoise(q * 2.03 + 7.1);
     if (deck_only && (n + 0.125 + more <= level || (need > 0.0 && f.weather.z * smoothstep(0.0, 0.35, n + 0.125 + more - level) <= need))) return 0.0;
-    n += (fine > 0.0 ? fine * (0.15 * vnoise(q * 4.1 + 3.7) + 0.1 * vnoise(q * 8.3 + 1.3) - 0.125) : 0.0) + 0.125;
+    if (fine > 0.0) {
+        n += fine * (0.15 * vnoise(q * 4.1 + 3.7) - 0.125) + 0.125;
+        if (deck_only && (n + 0.1 * fine <= level || (need > 0.0 && f.weather.z * smoothstep(0.0, 0.35, n + 0.1 * fine - level) <= need))) return 0.0;
+        n += fine * (0.1 * vnoise(q * 8.3 + 1.3));
+    } else {
+        n += 0.125;
+    }
     return max(f.weather.z * smoothstep(0.0, 0.35, n - level), saturate((rise + 30.0) / 60.0) * (rise + 150.0) * (0.5 + n));
 }
 
@@ -288,10 +295,41 @@ static float4 clouds_seen(float2 pixel, constant Frame &f, texture2d<float> seen
     return c;
 }
 
+// Low-register cloud integration using pre-baked 512x512 R16F cloud_map (zero vnoise/cloud_top_uv inlined
+// into terrain, leaf, plant, box, and water fragment shaders -> dramatically higher GPU warp occupancy!).
+static float4 clouds_span_map(float3 rd, float far, int steps, float start, float2 span, constant Frame &f, texture2d<float> cmap, sampler smp) {
+    if (f.focus.w > 0.5 || f.sky_misc.w < 0.5) return float4(0, 0, 0, 1);
+    float lo = f.weather.y - f.cam.y, t0 = span.x, t1 = min(span.y, far);
+    if (t1 <= t0) return float4(0, 0, 0, 1);
+    float3 lit = f.sunlight.xyz, sky = f.skylight.xyz;
+    float dt = (t1 - t0) / float(steps), trans = 1.0, first = -1.0, t = t0 + dt * start;
+    float bend = dot(rd.xz, rd.xz) / (2.0 * EARTH);
+    float2 uv = (rd.xz * t + f.cloud_map.xy) * f.cloud_map.z + 0.5;
+    float2 duv = (rd.xz * dt) * f.cloud_map.z;
+    float min_dt_k = min(dt, 80.0) * 0.02;
+    float3 col = float3(0.0);
+    for (int i = 0; i < steps && trans > 0.03; i++, t += dt, uv += duv) {
+        float h = (rd.y + bend * t) * t - lo;
+        float step_h = max(abs(rd.y + 2.0 * bend * t) * dt, 20.0);
+        float top = cmap.sample(smp, uv).r;
+        if (top <= 0.0) continue;
+        float frac = saturate((top - h) / step_h + 0.5);
+        if (frac <= 0.0) continue;
+        float a = 1.0 - exp(-frac * min_dt_k);
+        if (a <= 0.0) continue;
+        float3 light = lit * exp(-0.012 * (top - h)) * mix(0.55, 1.0, saturate(top * 0.004)) + sky * (0.45 + 0.35 * saturate(h / max(top, 1.0)));
+        col += trans * a * light;
+        trans *= 1.0 - a;
+        if (first < 0.0) first = t;
+    }
+    if (first > 0.0) col = mix(col, sky_color(float3(rd.x, max(rd.y, 0.0), rd.z), f) * (1.0 - trans), haze_d(rd * first, first, f));
+    return float4(col, trans);
+}
+
 // What lies at `rel`, seen through the haze and the clouds between it and the camera. What lies
 // beyond the whole cloud layer reads the layer from `seen`; only what stands inside the layer has
-// its own cloud counted.
-static float3 apply_fog_d(float3 col, float3 rel, float dist, float2 pixel, constant Frame &f, texture2d<float> lifted, sampler smp, texture2d<float> seen) {
+// its own cloud counted (via pre-baked `cmap` to keep terrain/water register counts low).
+static float3 apply_fog_d(float3 col, float3 rel, float dist, float2 pixel, constant Frame &f, texture2d<float> cmap, sampler smp, texture2d<float> seen) {
     float3 rd = rel / max(dist, 1e-4);
     float hz = haze_d(rel, dist, f);
     if (hz > 1e-5) col = mix(col, sky_color(float3(rd.x, max(rd.y, 0.0), rd.z), f), hz);
@@ -303,27 +341,57 @@ static float3 apply_fog_d(float3 col, float3 rel, float dist, float2 pixel, cons
     float4 c = clouds_seen(pixel, f, seen, smp);
     if (dist < span.y) {
         if (c.w >= 0.999) return col;   // whole cloud layer along this ray is clear
-        c = clouds_span(rd, dist, 16, hash21(pixel + 17.0), span, f, lifted, smp);
+        c = clouds_span_map(rd, dist, 16, hash21(pixel + 17.0), span, f, cmap, smp);
     }
     return col * c.w + c.rgb;
 }
 
-static float3 apply_fog(float3 col, float3 rel, float2 pixel, constant Frame &f, texture2d<float> lifted, sampler smp, texture2d<float> seen) {
-    return apply_fog_d(col, rel, length(rel), pixel, f, lifted, smp, seen);
+static float3 apply_fog(float3 col, float3 rel, float2 pixel, constant Frame &f, texture2d<float> cmap, sampler smp, texture2d<float> seen) {
+    return apply_fog_d(col, rel, length(rel), pixel, f, cmap, smp, seen);
+}
+
+static float4 apply_fog_premul_d(float3 L_add, float alpha, float3 rel, float dist, float3 rd, float2 pixel, constant Frame &f,
+                                 texture2d<float> cmap, sampler smp, texture2d<float> seen) {
+    float h = haze_d(rel, dist, f);
+    float3 rgb = L_add;
+    if (h > 1e-5) {
+        float3 L_sky = sky_color(float3(rd.x, max(rd.y, 0.0), rd.z), f);
+        rgb = (1.0 - h) * L_add + alpha * h * L_sky;
+    }
+    if (f.focus.w > 0.5 || f.sky_misc.w < 0.5) return float4(rgb, alpha);
+    float lo = f.weather.y - f.cam.y;
+    if (lo > 0.0 && rel.y + dot(rel.xz, rel.xz) / (2.0 * EARTH) <= lo) return float4(rgb, alpha);
+    float2 span = cloud_span(rd, f);
+    if (dist <= span.x || span.y <= span.x) return float4(rgb, alpha);
+    float4 c = clouds_seen(pixel, f, seen, smp);
+    if (dist < span.y) {
+        if (c.w >= 0.999) return float4(rgb, alpha);
+        c = clouds_span_map(rd, dist, 16, hash21(pixel + 17.0), span, f, cmap, smp);
+    }
+    return float4(c.w * rgb + alpha * c.rgb, alpha);
+}
+
+static float4 apply_fog_premul_nocld(float3 L_add, float alpha, float3 rel, float dist, float3 rd, float2 pixel, constant Frame &f,
+                                     texture2d<float> seen, sampler smp) {
+    float h = haze_d(rel, dist, f);
+    float3 rgb = L_add;
+    if (h > 1e-5) {
+        float3 L_sky = sky_color(float3(rd.x, max(rd.y, 0.0), rd.z), f);
+        rgb = (1.0 - h) * L_add + alpha * h * L_sky;
+    }
+    if (f.focus.w > 0.5 || f.sky_misc.w < 0.5) return float4(rgb, alpha);
+    float lo = f.weather.y - f.cam.y;
+    if (lo > 0.0 && rel.y + dot(rel.xz, rel.xz) / (2.0 * EARTH) <= lo) return float4(rgb, alpha);
+    float2 span = cloud_span(rd, f);
+    if (dist <= span.x || span.y <= span.x) return float4(rgb, alpha);
+    float4 c = clouds_seen(pixel, f, seen, smp);
+    return float4(c.w * rgb + alpha * c.rgb, alpha);
 }
 
 static float4 apply_fog_premul(float3 L_add, float alpha, float3 rel, float2 pixel, constant Frame &f,
-                               texture2d<float> lifted, sampler smp, texture2d<float> seen) {
+                               texture2d<float> cmap, sampler smp, texture2d<float> seen) {
     float dist = length(rel);
-    float3 rd = rel / max(dist, 1e-4);
-    float h = haze(rel, f);
-    float3 L_sky = sky_color(float3(rd.x, max(rd.y, 0.0), rd.z), f);
-    float3 rgb = (1.0 - h) * L_add + alpha * h * L_sky;
-    if (f.focus.w > 0.5 || f.sky_misc.w < 0.5) return float4(rgb, alpha);
-    float2 span = cloud_span(rd, f);
-    if (dist <= span.x || span.y <= span.x) return float4(rgb, alpha);
-    float4 c = dist < span.y ? clouds_span(rd, dist, 16, hash21(pixel + 17.0), span, f, lifted, smp) : clouds_seen(pixel, f, seen, smp);
-    return float4(c.w * rgb + alpha * c.rgb, alpha);
+    return apply_fog_premul_d(L_add, alpha, rel, dist, rel / max(dist, 1e-4), pixel, f, cmap, smp, seen);
 }
 
 // ---- water optics helpers ---------------------------------------------------------------
@@ -799,7 +867,7 @@ fragment float4 fs_terrain(TerrainV_NoCut in [[stage_in]], constant Frame &f [[b
     float dist = length(rel);
     float3 world = rel + f.cam.xyz;
     // Ground this deep under the sea is black: the water takes all its light (below), so none of it is worked out.
-    if (f.cam.w - world.y > DARK && f.submerged.x <= 0.0) return float4(apply_fog_d(float3(0.0), rel, dist, in.position.xy, f, lifted, smp, seen), 1.0);
+    if (f.cam.w - world.y > DARK && f.submerged.x <= 0.0) return float4(apply_fog_d(float3(0.0), rel, dist, in.position.xy, f, cmap, smp, seen), 1.0);
 
     uint cell_u = aux >> 21u;
     float cell = float(cell_u);
@@ -881,65 +949,69 @@ fragment float4 fs_terrain(TerrainV_NoCut in [[stage_in]], constant Frame &f [[b
     float wetness = 0.0;
 
     if (!is_leaf) {
-        float4 por = porosity_lut.read(uint2(mat & 255u, 0u));
-        porosity = por.r;
-        wet_darken = por.g;
-        wet_rough = max(por.b, 0.10);
-        float wick_m = por.a * 0.55;
-
         bool is_vert_face = abs(N.y) < 0.5;
         float floor_tol = is_vert_face ? 1.0 : 0.5;
         float2 rel_focus = abs(rel.xz - f.focus.xz);
-        bool in_sim = f.cam_world.z > 1.0 && cell < 1.5 && rel_focus.x < 288.0 && rel_focus.y < 288.0;
+        bool in_sim = f.cam_world.z > 1.0 && is_near && rel_focus.x < 288.0 && rel_focus.y < 288.0;
         float2 sample_xz = rel.xz + (is_vert_face ? N.xz * 0.5 : float2(0.0));
 
+        // Fast dry-terrain path: read 1-byte water_flags first; skip water_floor (4B),
+        // water_dyn (8B), secondary (32B), and porosity_lut (16B) on dry hillsides (~95% of pixels!).
         bool has_sim_cell = false;
+        float wick_above = -1.0;
         if (in_sim) {
-            int2 cell = int2(floor(sample_xz + f.cam_world.xy)) & 1023;
-            uint2 tc = uint2(cell);
-            float fl = water_floor.read(tc).r;
-            if (fl < 5e5) {
-                has_sim_cell = true;
-                float4 dyn = water_dyn.read(tc);
-                uint flg = water_flags.read(tc).r;
-                float d0 = dyn.x;
-                if (d0 > 0.015) {
-                    float surf = fl + d0;
-                    // Gate strictly on world.y >= fl - floor_tol so dry mines under rivers stay untinted;
-                    // allow a small 3 m tolerance ONLY when sky-exposed (sky > 0.01) so 4x MSAA pixel-center
-                    // extrapolation across 1 m submerged sea-floor/riverbed steps never misses Beer-Lambert.
-                    if ((world.y >= fl - floor_tol || (sky > 0.01 && fl - world.y <= 3.0)) && world.y < surf) {
-                        sub_depth = surf - world.y;
-                        water_type = (flg >> 4u) & 7u;
-                        water_flow = dyn.yz;
-                        water_turb = unpack_foam_turb(dyn.w).y;
-                        wetness = 1.0;
-                    } else if (world.y >= fl - 0.5 && world.y < surf + wick_m + 0.15) {
-                        // Capillary wicking band on banks immediately above the waterline.
-                        float above_w = max(world.y - surf, 0.0);
-                        wetness = max(wetness, 1.0 - smoothstep(0.0, max(wick_m, 0.06), above_w));
-                    }
-                }
-                // Check sparse active-cut-band underground override ONLY when active sub spans exist (f.mark_size.w > 0.5).
-                if (sub_depth <= 0.0 && f.mark_size.w > 0.5) {
-                    float sfl = water_sub_floor.read(tc).r;
-                    float sd = water_sub_depth.read(tc).r;
-                    if (sfl < 5e5 && sd > 0.015) {
-                        float ssurf = sfl + sd;
-                        if (world.y >= sfl - floor_tol && world.y < ssurf) {
-                            sub_depth = ssurf - world.y;
-                            water_type = 2u; // Karst / subterranean groundwater
-                            wetness = 1.0;
-                        } else if (world.y >= sfl - 0.5 && world.y < ssurf + wick_m) {
-                            wetness = max(wetness, 1.0 - smoothstep(0.0, max(wick_m, 0.06), max(world.y - ssurf, 0.0)));
+            int2 cell_i = int2(floor(sample_xz + f.cam_world.xy)) & 1023;
+            uint2 tc = uint2(cell_i);
+            uint flg = water_flags.read(tc).r;
+            bool cell_wet = (flg & 1u) != 0u;
+            float2 ruv = (sample_xz + f.water_win.xy) * (1.0 / 128.0);
+            bool in_sec = ruv.x > 0.02 && ruv.x < 0.98 && ruv.y > 0.02 && ruv.y < 0.98;
+            bool need_fl = cell_wet || in_sec || (world.y < f.cam.w && sky > 0.01) || (f.mark_size.w > 0.5);
+            if (need_fl) {
+                float fl = water_floor.read(tc).r;
+                if (fl < 5e5) {
+                    has_sim_cell = true;
+                    if (cell_wet) {
+                        float4 dyn = water_dyn.read(tc);
+                        float d0 = dyn.x;
+                        if (d0 > 0.015) {
+                            float surf = fl + d0;
+                            // Gate strictly on world.y >= fl - floor_tol so dry mines under rivers stay untinted;
+                            // allow a small 3 m tolerance ONLY when sky-exposed (sky > 0.01) so 4x MSAA pixel-center
+                            // extrapolation across 1 m submerged sea-floor/riverbed steps never misses Beer-Lambert.
+                            if ((world.y >= fl - floor_tol || (sky > 0.01 && fl - world.y <= 3.0)) && world.y < surf) {
+                                sub_depth = surf - world.y;
+                                water_type = (flg >> 4u) & 7u;
+                                water_flow = dyn.yz;
+                                water_turb = unpack_foam_turb(dyn.w).y;
+                                wetness = 1.0;
+                            } else if (world.y >= fl - 0.5 && world.y < surf + 0.70) {
+                                // Capillary wicking band on banks immediately above the waterline (por.a*0.55 <= 0.55).
+                                wick_above = max(world.y - surf, 0.0);
+                            }
                         }
                     }
-                }
-                // GPU advected receding swash / splash wetness within the 128 m secondary window (surface-exposed only).
-                float2 ruv = (sample_xz + f.water_win.xy) / 128.0;
-                if (ruv.x > 0.02 && ruv.x < 0.98 && ruv.y > 0.02 && ruv.y < 0.98 && abs(world.y - fl) < 1.6) {
-                    float adv_wet = secondary.sample(sec_smp, ruv, level(0.0)).b;
-                    wetness = max(wetness, adv_wet * (1.0 - smoothstep(0.5, 1.6, abs(world.y - fl))));
+                    // Check sparse active-cut-band underground override ONLY when active sub spans exist (f.mark_size.w > 0.5).
+                    if (sub_depth <= 0.0 && f.mark_size.w > 0.5) {
+                        float sfl = water_sub_floor.read(tc).r;
+                        float sd = water_sub_depth.read(tc).r;
+                        if (sfl < 5e5 && sd > 0.015) {
+                            float ssurf = sfl + sd;
+                            if (world.y >= sfl - floor_tol && world.y < ssurf) {
+                                sub_depth = ssurf - world.y;
+                                water_type = 2u; // Karst / subterranean groundwater
+                                wetness = 1.0;
+                            } else if (world.y >= sfl - 0.5 && world.y < ssurf + 0.55) {
+                                float aw = max(world.y - ssurf, 0.0);
+                                wick_above = wick_above < 0.0 ? aw : min(wick_above, aw);
+                            }
+                        }
+                    }
+                    // GPU advected receding swash / splash wetness within the 128 m secondary window (surface-exposed only).
+                    if (in_sec && abs(world.y - fl) < 1.6) {
+                        float adv_wet = secondary.sample(sec_smp, ruv, level(0.0)).b;
+                        wetness = max(wetness, adv_wet * (1.0 - smoothstep(0.5, 1.6, abs(world.y - fl))));
+                    }
                 }
             }
         }
@@ -956,6 +1028,19 @@ fragment float4 fs_terrain(TerrainV_NoCut in [[stage_in]], constant Frame &f [[b
         }
         if (f.submerged.w > 0.01 && N.y > 0.1 && sky > 0.45 && (made & 5u) == 0u) {
             wetness = max(wetness, f.submerged.w * 0.55 * saturate(N.y));
+        }
+
+        if (wetness > 0.001 || wick_above >= 0.0) {
+            float4 por = porosity_lut.read(uint2(mat & 255u, 0u));
+            porosity = por.r;
+            wet_darken = por.g;
+            wet_rough = max(por.b, 0.10);
+            if (wick_above >= 0.0) {
+                float wick_m = por.a * 0.55;
+                if (wick_above < wick_m + 0.15) {
+                    wetness = max(wetness, 1.0 - smoothstep(0.0, max(wick_m, 0.06), wick_above));
+                }
+            }
         }
     }
 
@@ -1041,7 +1126,7 @@ fragment float4 fs_terrain(TerrainV_NoCut in [[stage_in]], constant Frame &f [[b
         col = underwater_fog_base(col, rel, f) + underwater_shafts(rel, in.position.xy, f, shadow_map, shadow_smp, caustics, caust_smp);
         return float4(col, 1.0);
     }
-    return float4(apply_fog_d(col, rel, dist, in.position.xy, f, lifted, smp, seen), 1.0);
+    return float4(apply_fog_d(col, rel, dist, in.position.xy, f, cmap, smp, seen), 1.0);
 }
 
 // Near leaves: alpha-to-coverage with early discard of clear gaps before noise, shadows, and fog.
@@ -1112,7 +1197,7 @@ fragment float4 fs_leaf(TerrainV_NoCut in [[stage_in]], constant Frame &f [[buff
     col = outlined(col, rel, N, f.target, float3(1.0), f.target.w > 1.5 ? float3(2.2, 2.0, 1.2) : float3(0.0), 0.0);
     col = outlined(col, rel, N, f.mark, f.mark_size.xyz, float3(1.9, 1.2, 0.25), 0.12);
     if (f.submerged.x > 0.0) return float4(underwater_fog_base(col, rel, f), cut);
-    return float4(apply_fog_d(col, rel, dist, in.position.xy, f, lifted, smp, seen), cut);
+    return float4(apply_fog_d(col, rel, dist, in.position.xy, f, cmap, smp, seen), cut);
 }
 
 // ---- ground plants ------------------------------------------------------------------------
@@ -1275,7 +1360,7 @@ fragment float4 fs_plant(PlantV_NoCut in [[stage_in]], constant Frame &f [[buffe
     sky = open_sky(sky, info >> 10u, rel, f);
     float3 col = tex.rgb * (f.sunlight.xyz * ndl * lit * mix(1.0, ao, 0.45) + in.flat_amb_ndl.xyz * ao * sky * mix(0.7, 1.0, shade));
     if (f.submerged.x > 0.0) return float4(underwater_fog_base(col, rel, f), a);
-    return float4(apply_fog(col, rel, in.position.xy, f, lifted, smp, seen), a);
+    return float4(apply_fog(col, rel, in.position.xy, f, cmap, smp, seen), a);
 }
 
 // ---- creatures ----------------------------------------------------------------------------
@@ -1381,7 +1466,7 @@ fragment float4 fs_box(BoxF in [[stage_in]], constant Frame &f [[buffer(0)]],
         col = underwater_fog_base(col, in.rel, f) + underwater_shafts(in.rel, in.position.xy, f, shadow_map, shadow_smp, caustics, caust_smp);
         return float4(col, 1.0);
     }
-    return float4(apply_fog(col, in.rel, in.position.xy, f, lifted, smp, seen), 1.0);
+    return float4(apply_fog(col, in.rel, in.position.xy, f, cmap, smp, seen), 1.0);
 }
 
 // ---- sky, clouds, present -----------------------------------------------------------------
@@ -1468,9 +1553,9 @@ static float4 sample_fft_disp(float2 w_xz, float3 rel, float exposure, float dep
     float w0 = 1.0 - smoothstep(1400.0, 5000.0, dist);
     float w1 = 1.0 - smoothstep(260.0, 950.0, dist);
     float w2 = 1.0 - smoothstep(55.0, 220.0, dist);
-    float4 d0 = w0 > 0.001 ? fft_disp.sample(smp, w_xz / FFT_PATCH_L[0], 0u, level(0.0)) * w0 : float4(0.0);
-    float4 d1 = w1 > 0.001 ? fft_disp.sample(smp, w_xz / FFT_PATCH_L[1], 1u, level(0.0)) * w1 : float4(0.0);
-    float4 d2 = w2 > 0.001 ? fft_disp.sample(smp, w_xz / FFT_PATCH_L[2], 2u, level(0.0)) * w2 : float4(0.0);
+    float4 d0 = w0 > 0.001 ? fft_disp.sample(smp, w_xz * FFT_INV_L[0], 0u, level(0.0)) * w0 : float4(0.0);
+    float4 d1 = w1 > 0.001 ? fft_disp.sample(smp, w_xz * FFT_INV_L[1], 1u, level(0.0)) * w1 : float4(0.0);
+    float4 d2 = w2 > 0.001 ? fft_disp.sample(smp, w_xz * FFT_INV_L[2], 2u, level(0.0)) * w2 : float4(0.0);
     float4 sum = d0 + d1 + d2;
     // Clamp vertical displacement cleanly to never expose dry sea bed or pop harshly.
     float max_y = min(depth * 0.35, 1.4);
@@ -1491,7 +1576,7 @@ static half3 sample_fft_slope_var(float2 w_xz, float px, float exposure, float d
     for (uint i = 0u; i < 3u; i++) {
         float keep = 1.0 - smoothstep(0.55 * k_cell[i], 2.6 * k_cell[i], px);
         if (keep > 0.005) {
-            float2 s = fft_grad.sample(smp, w_xz / FFT_PATCH_L[i], i, level(0.0)).xy;
+            float2 s = fft_grad.sample(smp, w_xz * FFT_INV_L[i], i, level(0.0)).xy;
             slope += s * (keep * amp);
         }
         var_lost += (1.0 - keep * keep) * k_var[i] * amp * amp;
@@ -1551,18 +1636,22 @@ static half3 trace_water_reflection(float3 rel, float3 r, float roof, bool in_si
     float hit_y = world_y0;
 
     if (r.y < 0.78) {
+        // Exact height ceiling: once a rising ray passes min(island_max_h, cut_y), occ is strictly 0.
+        float max_h = min(f.cloud_map.w, f.cut.x + f.cam.y);
         // 3 short near taps against exact 1 m toroidal water_floor for narrow gorges & riverbanks.
-        if (in_sim) {
+        if (in_sim && world_y0 + r.y * 2.0 <= max_h + 0.08) {
             float near_ts[3] = { 2.0, 5.0, 10.0 };
             for (int i = 0; i < 3; i++) {
                 float t = near_ts[i];
+                float ray_y = world_y0 + r.y * t;
+                if (ray_y > max_h + 0.08) break;
                 float3 p = rel + r * t;
                 float2 pf = abs(p.xz - f.focus.xz);
                 if (pf.x < 270.0 && pf.y < 270.0) {
                     uint2 tc = uint2(int2(floor(p.xz + f.cam_world.xy)) & 1023);
                     float fl = water_floor.read(tc).r;
                     float height = min(fl, f.cut.x + f.cam.y);
-                    float occ = smoothstep(0.08, 0.75 + 0.06 * t, height - world_y0 - r.y * t);
+                    float occ = smoothstep(0.08, 0.75 + 0.06 * t, height - ray_y);
                     if (fl < 5e5 && occ > coverage) {
                         coverage = occ;
                         hit_t = t;
@@ -1575,16 +1664,17 @@ static half3 trace_water_reflection(float3 rel, float3 r, float roof, bool in_si
                 }
             }
         }
-        // 6 exponentially-spaced heightfield taps against upgraded f.lifted (G = terrain+canopy, A = albedo Y).
-        if (coverage < 0.99) {
+        // 7 exponentially-spaced heightfield taps against upgraded f.lifted (G = terrain+canopy, A = albedo Y).
+        if (coverage < 0.99 && world_y0 + r.y * 16.0 <= max_h + 0.15) {
             float far_ts[7] = { 16.0, 32.0, 56.0, 94.0, 180.0, 430.0, 1050.0 };
             for (int i = 0; i < 7; i++) {
                 float t = far_ts[i];
+                float ray_y = world_y0 + r.y * t;
+                if (ray_y > max_h + 0.15) break;
                 float2 p_xz = rel.xz + r.xz * t;
                 float2 uv_l = (p_xz + f.cloud.zw) / f.weather.w;
                 if (uv_l.x <= 0.005 || uv_l.x >= 0.995 || uv_l.y <= 0.005 || uv_l.y >= 0.995) break;
                 float4 lm = lifted.sample(smp, uv_l, level(0.0));
-                float ray_y = world_y0 + r.y * t;
                 // Fade grazing hits over the footprint of the reflected sky.
                 // A binary intersection draws the height map's contour on the water.
                 float height = min(lm.g, f.cut.x + f.cam.y);
@@ -1782,16 +1872,16 @@ static float4 shade_water_surface(
     float3 L_add = (1.0 - phi_eff) * ((1.0 - F_eff) * L_inscatter + F_eff * float3(L_reflect) + float3(L_spec) * shore_fade)
                  + phi_eff * L_foam;
 
-    return apply_fog_premul(L_add, alpha, rel, pixel, f, lifted, smp, seen);
+    return apply_fog_premul_d(L_add, alpha, rel, dist, rd, pixel, f, cmap, smp, seen);
 }
 
-// ---- 1. g.pool: Zero-VB GPU-Instanced Simulated Water Quads (depth_write = true, 0 discard) ----
+// ---- 1. g.pool: Batched Zero-VB GPU-Instanced Simulated Water Quads (depth_write = true, 0 discard) ----
 
 struct PoolV {
     float4 position [[position]];
     float3 rel;
     half2  flow;
-    half   bank;
+    half2  bank_exp; // x: bank (0 or 1), y: pre-sampled coastal exposure from lifted.b
     half4  meta;     // x: depth, y: churn/foam, z: turb, w: roof
     uint   flags [[flat]];   // water_flags of the surface cell
     float  clip [[clip_distance]];
@@ -1799,6 +1889,7 @@ struct PoolV {
 
 vertex PoolV vs_pool(uint vid [[vertex_id]], uint iid [[instance_id]],
                      constant Frame &f [[buffer(0)]], constant Draw &d [[buffer(1)]],
+                     device const float4 *pool_draws [[buffer(2)]],
                      texture2d<float> water_floor [[texture(0)]], sampler s0 [[sampler(0)]],
                      texture2d<float> water_dyn [[texture(1)]], sampler s1 [[sampler(1)]],
                      texture2d<uint>  water_flags [[texture(2)]], sampler s2 [[sampler(2)]],
@@ -1806,37 +1897,46 @@ vertex PoolV vs_pool(uint vid [[vertex_id]], uint iid [[instance_id]],
                      texture2d<float> lifted [[texture(4)]], sampler s4 [[sampler(4)]]) {
     PoolV o;
     o.flow = half2(0.0h);
-    o.bank = 0.0h;
+    o.bank_exp = half2(0.0h);
     o.meta = half4(0.0h);
     o.flags = 0u;
     o.clip = 1.0;
 
-    // Calm chunks have a 6x6 interior of four-metre quads. Each side
-    // connects its six coarse edges to 32 metre edges. Coincident inner
-    // vertices turn the surplus quads into triangles. Adjacent chunks
-    // now share *every* displaced vertex, even when only one is calm.
+    // d.origin.x = base entry index in pool_draws[], d.origin.y = mode (0: wet 8x8 blocks, 1: calm 32x32 chunks).
+    // Calm chunks have a 6x6 interior of four-metre quads + 4x32 border fans (164 quads total).
     uint2 corner = uint2(vid & 1u, vid >> 1u);
-    uint2 local_cell = uint2(iid & 31u, iid >> 5u);
-    if (d.origin.w > 2.0) {
+    uint2 local_cell;
+    float4 org;
+    bool calm_interior = false;
+    if (d.origin.y > 0.5) {
+        uint chunk_i = iid / 164u;
+        uint local_i = iid - chunk_i * 164u;
+        org = pool_draws[uint(d.origin.x) + chunk_i];
         uint2 point;
-        if (iid < 36u) {
-            point = (uint2(iid % 6u, iid / 6u) + 1u + corner) * 4u;
+        if (local_i < 36u) {
+            point = (uint2(local_i % 6u, local_i / 6u) + 1u + corner) * 4u;
         } else {
-            uint edge = (iid - 36u) >> 5u;
-            uint along = ((iid - 36u) & 31u) + corner.x;
+            uint edge = (local_i - 36u) >> 5u;
+            uint along = ((local_i - 36u) & 31u) + corner.x;
             uint inner = clamp((along + 2u) & 60u, 4u, 28u);
             uint a = corner.y == 0u ? along : inner;
             uint b = corner.y * 4u;
             point = edge == 0u ? uint2(a, b) : edge == 1u ? uint2(32u-b, a)
                   : edge == 2u ? uint2(32u-a, 32u-b) : uint2(b, 32u-a);
         }
+        calm_interior = point.x > 0u && point.x < 32u && point.y > 0u && point.y < 32u;
         local_cell = min(point, uint2(31u));
         corner = point - local_cell;
+    } else {
+        uint blk = uint(d.origin.x) + (iid >> 6u);
+        uint sub = iid & 63u;
+        org = pool_draws[blk];
+        local_cell = uint2(sub & 7u, sub >> 3u);
     }
 
     // The two fractional camera offsets cancel to an integer, up to
     // float roundoff. Flooring that sum can shift an entire tile by 1 m.
-    int2 base_cell = int2(round(d.origin.xz + f.cam_world.xy)) + int2(local_cell);
+    int2 base_cell = int2(round(org.xz + f.cam_world.xy)) + int2(local_cell);
     uint2 tc0 = uint2(base_cell & 1023);
     float fl0 = water_floor.read(tc0).r;
     float4 dyn0 = water_dyn.read(tc0);
@@ -1849,69 +1949,88 @@ vertex PoolV vs_pool(uint vid [[vertex_id]], uint iid [[instance_id]],
         return o;
     }
 
-    int u = int(corner.x);
-    int v = int(corner.y);
-    // Use the same four columns in the same order on both sides of a tile edge.
-    float sum_y = 0.0, cnt = 0.0, sum_d = 0.0, sum_roof = 0.0, sum_foam = 0.0, sum_turb = 0.0;
-    float lo_y = 1e6, hi_y = -1e6;
-    bool open_sea = true;
-    float2 sum_vel = float2(0.0);
-    for (int dz = v - 1; dz <= v; dz++) {
-        for (int dx = u - 1; dx <= u; dx++) {
-            uint2 tc = uint2((base_cell + int2(dx, dz)) & 1023);
-            float fl = water_floor.read(tc).r;
-            float4 dn = water_dyn.read(tc);
-            if (fl < 5e5 && dn.x > 0.015) {
-                uint fg = water_flags.read(tc).r;
-                open_sea = open_sea && (fg & 10u) == 2u;
-                float top = fl + dn.x;
-                sum_y += top;
-                cnt += 1.0;
-                lo_y = min(lo_y, top);
-                hi_y = max(hi_y, top);
-                sum_d += dn.x;
-                sum_roof += (fg & 8u) != 0u ? 1.0 : 0.0;
-                sum_vel += dn.yz;
-                float2 ft = unpack_foam_turb(dn.w);
-                sum_foam += ft.x;
-                sum_turb += ft.y;
+    float y, depth, foam, turb, roof, cnt;
+    float2 vel;
+    bool is_sea;
+    // Deep open-sea calm interior vertices are surrounded by 4 deep calm sea cells: skip 12 neighbor reads!
+    if (calm_interior && dyn0.x > 10.0) {
+        y = f.cam.w;
+        depth = dyn0.x;
+        vel = float2(0.0);
+        foam = 0.0;
+        turb = 0.0;
+        roof = 0.0;
+        cnt = 4.0;
+        is_sea = true;
+    } else {
+        int u = int(corner.x);
+        int v = int(corner.y);
+        // Use the same four columns in the same order on both sides of a tile edge.
+        float sum_y = 0.0, sum_d = 0.0, sum_roof = 0.0, sum_foam = 0.0, sum_turb = 0.0;
+        cnt = 0.0;
+        float lo_y = 1e6, hi_y = -1e6;
+        bool open_sea = true;
+        float2 sum_vel = float2(0.0);
+        for (int dz = v - 1; dz <= v; dz++) {
+            for (int dx = u - 1; dx <= u; dx++) {
+                uint2 tc = uint2((base_cell + int2(dx, dz)) & 1023);
+                float fl = water_floor.read(tc).r;
+                float4 dn = water_dyn.read(tc);
+                if (fl < 5e5 && dn.x > 0.015) {
+                    uint fg = water_flags.read(tc).r;
+                    open_sea = open_sea && (fg & 10u) == 2u;
+                    float top = fl + dn.x;
+                    sum_y += top;
+                    cnt += 1.0;
+                    lo_y = min(lo_y, top);
+                    hi_y = max(hi_y, top);
+                    sum_d += dn.x;
+                    sum_roof += (fg & 8u) != 0u ? 1.0 : 0.0;
+                    sum_vel += dn.yz;
+                    float2 ft = unpack_foam_turb(dn.w);
+                    sum_foam += ft.x;
+                    sum_turb += ft.y;
+                }
             }
+        }
+
+        y = cnt > 0.0 ? clamp(sum_y / cnt, fl0 + 0.01, fl0 + dyn0.x + 0.25) : (fl0 + dyn0.x);
+        depth = cnt > 0.0 ? sum_d / cnt : dyn0.x;
+        vel = cnt > 0.0 ? sum_vel / cnt : dyn0.yz;
+        // Scale slope-foam threshold above IEEE-754 f16 ULP (~depth/1024) so deep sea never draws quantization contours!
+        float q_tol = max(0.05, depth * 0.0025);
+        foam = cnt > 0.0 ? max(clamp((hi_y - lo_y - q_tol) / 0.6, 0.0, 1.0), sum_foam / cnt) : 0.0;
+        turb = cnt > 0.0 ? sum_turb / cnt : 0.0;
+        roof = cnt > 0.0 ? sum_roof / cnt : ((flg0 & 8u) != 0u ? 1.0 : 0.0);
+        if (fl0 + dyn0.x > y + 0.12) foam = 0.0;
+
+        is_sea = open_sea && cnt == 4.0;
+        // Deep open sea (> 8 m) uses exact sea surface height before FFT displacement (avoiding f16 depth stair-steps).
+        if (is_sea && depth > 8.0) {
+            y = f.cam.w;
+            foam = 0.0;
         }
     }
 
-    float y = cnt > 0.0 ? clamp(sum_y / cnt, fl0 + 0.01, fl0 + dyn0.x + 0.25) : (fl0 + dyn0.x);
-    float depth = cnt > 0.0 ? sum_d / cnt : dyn0.x;
-    float2 vel = cnt > 0.0 ? sum_vel / cnt : dyn0.yz;
-    // Scale slope-foam threshold above IEEE-754 f16 ULP (~depth/1024) so deep sea never draws quantization contours!
-    float q_tol = max(0.05, depth * 0.0025);
-    float foam = cnt > 0.0 ? max(clamp((hi_y - lo_y - q_tol) / 0.6, 0.0, 1.0), sum_foam / cnt) : 0.0;
-    float turb = cnt > 0.0 ? sum_turb / cnt : 0.0;
-    float roof = cnt > 0.0 ? sum_roof / cnt : ((flg0 & 8u) != 0u ? 1.0 : 0.0);
-    if (fl0 + dyn0.x > y + 0.12) foam = 0.0;
-
-    bool is_sea = open_sea && cnt == 4.0;
-    // Deep open sea (> 8 m) uses exact sea surface height before FFT displacement (avoiding f16 depth stair-steps).
-    if (is_sea && depth > 8.0) {
-        y = f.cam.w;
-        foam = 0.0;
-    }
-
-    float2 xz = d.origin.xz + float2(local_cell + corner);
+    float2 xz = org.xz + float2(local_cell + corner);
     float3 rel = float3(xz.x, y - f.cam.y, xz.y);
 
     // At a bank or a cave mouth the rim must stay against the block.
     // All cells meeting at one corner must agree on its displacement.
-    if (is_sea) {
-        float2 w_xz = rel.xz + f.cam.xz;
+    float exp_v = 0.0;
+    if ((flg0 & 2u) != 0u) {
         float2 uv_l = (rel.xz + f.cloud.zw) / f.weather.w;
-        float exp_v = (uv_l.x > 0.002 && uv_l.x < 0.998 && uv_l.y > 0.002 && uv_l.y < 0.998)
-            ? lifted.sample(s4, uv_l, level(0.0)).b : 0.75;
-        float4 disp = sample_fft_disp(w_xz, rel, exp_v, depth, f, fft_disp, s3);
-        rel.xyz += disp.xyz;
+        exp_v = (uv_l.x > 0.002 && uv_l.x < 0.998 && uv_l.y > 0.002 && uv_l.y < 0.998)
+            ? lifted.sample(s4, uv_l, level(0.0)).b : 0.85;
+        if (is_sea) {
+            float2 w_xz = rel.xz + f.cam.xz;
+            float4 disp = sample_fft_disp(w_xz, rel, exp_v, depth, f, fft_disp, s3);
+            rel.xyz += disp.xyz;
+        }
     }
 
     o.rel = rel;
-    o.bank = cnt < 4.0 ? 1.0h : 0.0h;
+    o.bank_exp = half2(cnt < 4.0 ? 1.0h : 0.0h, half(exp_v));
     o.flow = half2(vel);
     o.meta = half4(half(depth), half(foam), half(turb), half(roof));
     o.flags = flg0;
@@ -1945,10 +2064,7 @@ fragment float4 fs_pool(PoolV in [[stage_in]], constant Frame &f [[buffer(0)]],
     float turb = float(in.meta.z);
     float roof = float(in.meta.w);
 
-    float2 uv_l = (in.rel.xz + f.cloud.zw) / f.weather.w;
-    float4 lm = (uv_l.x > 0.002 && uv_l.x < 0.998 && uv_l.y > 0.002 && uv_l.y < 0.998)
-        ? lifted.sample(smp, uv_l, level(0.0)) : float4(0.0, -40.0, 0.85, 0.03);
-    float exposure = lm.b;
+    float exposure = float(in.bank_exp.y);
 
     // Combine multi-scale wave normals: FFT (sea) + wt.waves Toksvig atlas + 0.25 m GPU ripple PDE!
     half2 slope = half2(0.0h);
@@ -1973,14 +2089,16 @@ fragment float4 fs_pool(PoolV in [[stage_in]], constant Frame &f [[buffer(0)]],
     float2 ruv = (in.rel.xz + f.water_win.xy) / 128.0;
     float adv_foam = 0.0;
     if (ruv.x > 0.015 && ruv.x < 0.985 && ruv.y > 0.015 && ruv.y < 0.985) {
-        float inv512 = 1.0 / 512.0;
-        float hL = ripple_cur.sample(rip_smp, ruv - float2(inv512, 0.0), level(0.0)).x;
-        float hR = ripple_cur.sample(rip_smp, ruv + float2(inv512, 0.0), level(0.0)).x;
-        float hD = ripple_cur.sample(rip_smp, ruv - float2(0.0, inv512), level(0.0)).x;
-        float hU = ripple_cur.sample(rip_smp, ruv + float2(0.0, inv512), level(0.0)).x;
         float window_fade = smoothstep(0.015, 0.10, min(min(ruv.x, ruv.y), min(1.0-ruv.x, 1.0-ruv.y)));
-        float rip_fade = (1.0 - smoothstep(0.12, 0.65, px)) * window_fade;
-        slope += half2(float2(hR - hL, hU - hD) * (2.6 * rip_fade));
+        if (f.cam_world.w > 0.5) {
+            float inv512 = 1.0 / 512.0;
+            float hL = ripple_cur.sample(rip_smp, ruv - float2(inv512, 0.0), level(0.0)).x;
+            float hR = ripple_cur.sample(rip_smp, ruv + float2(inv512, 0.0), level(0.0)).x;
+            float hD = ripple_cur.sample(rip_smp, ruv - float2(0.0, inv512), level(0.0)).x;
+            float hU = ripple_cur.sample(rip_smp, ruv + float2(0.0, inv512), level(0.0)).x;
+            float rip_fade = (1.0 - smoothstep(0.12, 0.65, px)) * window_fade;
+            slope += half2(float2(hR - hL, hU - hD) * (2.6 * rip_fade));
+        }
 
         float4 sec = secondary.sample(sec_smp, ruv, level(0.0));
         adv_foam = sec.r * window_fade;
@@ -1998,18 +2116,18 @@ fragment float4 fs_pool(PoolV in [[stage_in]], constant Frame &f [[buffer(0)]],
         float swash_zone = (1.0 - smoothstep(0.12, 2.6, depth)) * smoothstep(0.02, 0.12, depth) * smoothstep(0.10, 0.42, exposure);
         float phase_s = dot(w_xz, f.water_win.zw) * (TAU_F / 24.0) - f.water_phase.x * (TAU_F * 61.0 / 256.0);
         float wave_band = pow(0.5 + 0.5 * sin(phase_s + float(wa.w) * 2.2), 3.0);
-        float shore_line = float(in.bank) * smoothstep(0.06, 0.30, exposure)
+        float shore_line = float(in.bank_exp.x) * smoothstep(0.06, 0.30, exposure)
                          * (0.45 + 0.55 * wave_band) * (0.55 + 0.85 * float(wa.w));
         foam_cov = max(foam_cov, saturate(swash_zone * wave_band * 0.85 + shore_line * 0.95));
         // Open-ocean whitecap folding foam
-        float4 fd0 = fft_disp.sample(fft_d_smp, w_xz / FFT_PATCH_L[0], 0u, level(0.0));
-        float4 fd1 = fft_disp.sample(fft_d_smp, w_xz / FFT_PATCH_L[1], 1u, level(0.0));
+        float4 fd0 = fft_disp.sample(fft_d_smp, w_xz * FFT_INV_L[0], 0u, level(0.0));
+        float4 fd1 = fft_disp.sample(fft_d_smp, w_xz * FFT_INV_L[1], 1u, level(0.0));
         float fold = saturate((fd0.w + fd1.w) * exposure - 0.18);
         foam_cov = max(foam_cov, fold * 0.75);
     }
 
     float cloud_s = cloud_shade(in.rel, f, cmap, smp);
-    float direct_s = shadow_at(in.rel, float3(0, 1, 0), f, shadow_map, shadow_smp, true, true);
+    float direct_s = f.gerstner0.x > 0.5 ? shadow_at(in.rel, float3(0, 1, 0), f, shadow_map, shadow_smp, true, true) : (f.sun.y <= -0.04 ? 0.0 : 1.0);
 
     return shade_water_surface(
         in.rel, rd, dist, in.position.xy, w_xz,
@@ -2156,6 +2274,11 @@ vertex SeaV vs_water(uint vid [[vertex_id]], uint cell [[instance_id]], constant
         if (f.cam_world.z > 1.0) {
             float r_foc = max(abs(rel.x - f.focus.x), abs(rel.z - f.focus.z));
             float bias = 0.025 * (1.0 - smoothstep(285.0, 420.0, r_foc));
+            if (f.gerstner0.y > 0.5) {
+                // Deep Early-Z sink strictly inside the fully simulated L0 ring so coarse far-sea
+                // chords never poke above displaced g.pool waves and trigger wasted fs_sea overdraw!
+                bias += 1.8 * (1.0 - smoothstep(160.0, 200.0, r_foc));
+            }
             rel.y += (f.submerged.x > 0.0 ? bias : -bias);
         }
     }
@@ -2180,23 +2303,9 @@ fragment float4 fs_sea(SeaV in [[stage_in]], constant Frame &f [[buffer(0)]],
                        texture2d_array<float> fft_grad [[texture(7)]], sampler fft_g_smp [[sampler(7)]],
                        texture2d<float> simulated [[texture(8)]], sampler sim_smp [[sampler(8)]],
                          texture2d<float> cmap [[texture(9)]]) {
-    float dist = length(in.rel);
-    float3 rd = in.rel / max(dist, 1e-4);
-    float2 w_xz = in.rel.xz + f.cam.xz;
-    // The ocean grid expands to spans of hundreds of metres. Interpolating
-    // a depth from its corners paints triangles across bays and shallows.
-    float2 map_uv = (in.rel.xz + f.cloud.zw) / f.weather.w;
-    float4 coast = lifted.sample(smp, map_uv, level(0.0));
-    float edge = min(min(map_uv.x, map_uv.y), min(1.0 - map_uv.x, 1.0 - map_uv.y));
-    float inside = smoothstep(0.0, 0.01, edge);
-    float depth = mix(120.0, max(in.rel.y + f.cam.y - coast.g, 0.0), inside);
-    float exposure = mix(0.85, coast.b, inside);
     bool cut_slice = in.slice != 0u;
 
-    // Suppress the far sea inside the loaded block volume.
-    // For surface sea, only suppress when `ch` AND all 4 cardinal neighbors are simulated: this still
-    // blocks dry inland pits below sea level while letting 4x MSAA hardware depth (.GREATER at -4 mm)
-    // seal the outermost simulated chunk rim with ZERO cracks at every grazing angle!
+    // Suppress the far sea inside the loaded block volume BEFORE sampling lifted.
     if (f.cam_world.z > 1.0) {
         int2 ch = int2(floor((in.base_xz + f.cam_world.xy) / 32.0));
         int2 fch = int2(floor((f.focus.xz + f.cam_world.xy) / 32.0));
@@ -2214,12 +2323,24 @@ fragment float4 fs_sea(SeaV in [[stage_in]], constant Frame &f [[buffer(0)]],
         }
     }
 
+    float dist = length(in.rel);
+    float3 rd = in.rel / max(dist, 1e-4);
+    float2 w_xz = in.rel.xz + f.cam.xz;
+    // The ocean grid expands to spans of hundreds of metres. Interpolating
+    // a depth from its corners paints triangles across bays and shallows.
+    float2 map_uv = (in.rel.xz + f.cloud.zw) / f.weather.w;
+    float4 coast = lifted.sample(smp, map_uv, level(0.0));
+    float edge = min(min(map_uv.x, map_uv.y), min(1.0 - map_uv.x, 1.0 - map_uv.y));
+    float inside = smoothstep(0.0, 0.01, edge);
+    float depth = mix(120.0, max(in.rel.y + f.cam.y - coast.g, 0.0), inside);
+    float exposure = mix(0.85, coast.b, inside);
+
     // Far sea cut cross-section when cut plane is below sea level: matches g.water_cap seamlessly!
     if (cut_slice) {
         if (depth <= 0.01) return float4(0.0);
         float sub_above = max(f.cam.w - (f.cam.y + in.rel.y), 0.05);
         float4 sl = water_cut_slice_rgba(sub_above, 0u, 0.0, f);
-        return apply_fog_premul(sl.rgb * sl.a, sl.a, in.rel, in.position.xy, f, lifted, smp, seen);
+        return apply_fog_premul_nocld(sl.rgb * sl.a, sl.a, in.rel, dist, rd, in.position.xy, f, seen, smp);
     }
 
     float px = water_footprint(in.rel.xz);
@@ -2238,13 +2359,13 @@ fragment float4 fs_sea(SeaV in [[stage_in]], constant Frame &f [[buffer(0)]],
         float wave_band = pow(0.5 + 0.5 * sin(phase_s + float(wa.w) * 2.2), 3.0);
         float shore_line = (1.0 - smoothstep(0.05, 0.65, depth)) * smoothstep(0.06, 0.28, exposure);
         foam_cov = saturate(swash_zone * wave_band * 0.85 + shore_line * 0.55);
-        float4 fd0 = fft_disp.sample(fft_d_smp, w_xz / FFT_PATCH_L[0], 0u, level(0.0));
-        float4 fd1 = fft_disp.sample(fft_d_smp, w_xz / FFT_PATCH_L[1], 1u, level(0.0));
+        float4 fd0 = fft_disp.sample(fft_d_smp, w_xz * FFT_INV_L[0], 0u, level(0.0));
+        float4 fd1 = fft_disp.sample(fft_d_smp, w_xz * FFT_INV_L[1], 1u, level(0.0));
         foam_cov = max(foam_cov, saturate((fd0.w + fd1.w) * exposure - 0.18) * 0.75);
     }
 
     float cloud_s = cloud_shade(in.rel, f, cmap, smp);
-    float direct_s = shadow_at(in.rel, float3(0, 1, 0), f, shadow_map, shadow_smp, true, true);
+    float direct_s = f.gerstner0.x > 0.5 ? shadow_at(in.rel, float3(0, 1, 0), f, shadow_map, shadow_smp, true, true) : (f.sun.y <= -0.04 ? 0.0 : 1.0);
 
     return shade_water_surface(
         in.rel, rd, dist, in.position.xy, w_xz,
@@ -2268,6 +2389,7 @@ struct WaterCapV {
 
 vertex WaterCapV vs_water_cap(uint vid [[vertex_id]], uint iid [[instance_id]],
                               constant Frame &f [[buffer(0)]], constant Draw &d [[buffer(1)]],
+                              device const float4 *pool_draws [[buffer(2)]],
                               texture2d<float> water_floor [[texture(0)]], sampler s0 [[sampler(0)]],
                               texture2d<float> water_dyn [[texture(1)]], sampler s1 [[sampler(1)]],
                               texture2d<uint>  water_flags [[texture(2)]], sampler s2 [[sampler(2)]],
@@ -2279,9 +2401,12 @@ vertex WaterCapV vs_water_cap(uint vid [[vertex_id]], uint iid [[instance_id]],
     o.info = 0u;
     o.clip = -1.0;
 
-    uint lx = iid & 31u;
-    uint lz = iid >> 5u;
-    int2 cell = int2(round(d.origin.xz + f.cam_world.xy)) + int2(int(lx), int(lz));
+    uint blk = uint(d.origin.x) + (iid >> 6u);
+    uint sub = iid & 63u;
+    float4 org = pool_draws[blk];
+    uint lx = sub & 7u;
+    uint lz = sub >> 3u;
+    int2 cell = int2(round(org.xz + f.cam_world.xy)) + int2(int(lx), int(lz));
     uint2 tc = uint2(cell & 1023);
     float cut_y = f.cut.x + f.cam.y;
 
@@ -2342,7 +2467,7 @@ vertex WaterCapV vs_water_cap(uint vid [[vertex_id]], uint iid [[instance_id]],
 
     uint cx_off = vid & 1u;
     uint cz_off = vid >> 1u;
-    o.rel = float3(d.origin.x + float(lx + cx_off), f.cut.x - 0.002, d.origin.z + float(lz + cz_off));
+    o.rel = float3(org.x + float(lx + cx_off), f.cut.x - 0.002, org.z + float(lz + cz_off));
     o.uv = float2(float(cx_off), float(cz_off));
     o.meta = half4(half(sub_d), half(roof), 1.0h, 0.0h);
     o.info = (wtype & 7u) | (mask << 8u);
@@ -2384,7 +2509,8 @@ fragment float4 fs_water_cap(WaterCapV in [[stage_in]], constant Frame &f [[buff
     float3 men_col = float3(0.75, 0.88, 0.95) * (f.skylight.xyz + f.sunlight.xyz * 0.35) * day_f;
     float3 L_add = mix(slice_col * alpha, men_col, meniscus * 0.85);
     float a_out = max(alpha, meniscus * 0.90);
-    return apply_fog_premul(L_add, a_out, in.rel, in.position.xy, f, lifted, smp, seen);
+    float dist = length(in.rel);
+    return apply_fog_premul_nocld(L_add, a_out, in.rel, dist, in.rel / max(dist, 1e-4), in.position.xy, f, seen, seen_smp);
 }
 
 // ---- 5. g.falls: Curved 3D Waterfalls, Impact Foam, Step Sheets & Sub-Quads (depth_write = false) ----
@@ -2482,7 +2608,7 @@ fragment float4 fs_falls(FallsV in [[stage_in]], constant Frame &f [[buffer(0)]]
         float3 glassy = mix(float3(0.02, 0.08, 0.09) * (0.2 + 0.8 * f.sky_zenith.w), sky_color(reflect(rd, geom_n), f), fres);
         float luminance = 0.66 + 0.55 * billow + 0.17 * detail.g;
         float3 col = mix(glassy, white * luminance, saturate(air * 0.67 + (body - 0.14) * 0.55));
-        return apply_fog_premul(col * opacity, opacity, in.rel, in.position.xy, f, lifted, smp, seen);
+        return apply_fog_premul_d(col * opacity, opacity, in.rel, dist, rd, in.position.xy, f, cmap, smp, seen);
     }
 
     // (b) Circular expanding plunge-pool impact foam shockwaves (mode == 1):
@@ -2499,7 +2625,7 @@ fragment float4 fs_falls(FallsV in [[stage_in]], constant Frame &f [[buffer(0)]]
         if (alpha <= 0.005) return float4(0.0);
         float3 white = float3(0.86, 0.89, 0.92) * (f.sunlight.xyz * 0.36 * shade + sky_n * 0.92);
         float3 col = white * (0.76 + 0.32 * ft0.r);
-        return apply_fog_premul(col * alpha, alpha, in.rel, in.position.xy, f, lifted, smp, seen);
+        return apply_fog_premul_d(col * alpha, alpha, in.rel, dist, rd, in.position.xy, f, cmap, smp, seen);
     }
 
     // (c) Lean-out step sheets & wet underground Extra_Span quads (mode == 0):
@@ -2601,7 +2727,7 @@ fragment float4 fs_mist(MistV in [[stage_in]], constant Frame &f [[buffer(0)]],
     float3 sky_n = mix(f.skylight.xyz, float3(dot(f.skylight.xyz, float3(0.333))), 0.65);
     float3 col = float3(0.84, 0.89, 0.92) * (f.sunlight.xyz * (0.25 + 0.32 * forward_s) * cloud_s * direct_s + sky_n * 0.92);
 
-    return apply_fog_premul(col * alpha, alpha, in.rel, in.position.xy, f, lifted, smp, seen);
+    return apply_fog_premul_d(col * alpha, alpha, in.rel, dist, rd, in.position.xy, f, cmap, smp, seen);
 }
 
 // ===========================================================================================
@@ -2628,19 +2754,20 @@ static float2 gauss_h0(int2 m, float seed_off) {
     return float2(r * cos(a), r * sin(a));
 }
 
-// Horvath (2015) TMA wave energy density S(kx, kz) * dkx * dkz.
-static float tma_spectrum(float2 kvec, constant FftU &u) {
+// Horvath (2015) TMA wave energy density S(kx, kz) * dkx * dkz for cascade parameters.
+static float tma_spectrum_c(float2 kvec, float patch_l, float wind_spd, float2 wind_dir, float swell_blend,
+                            float k_min, float k_max, float depth_m) {
     float k = length(kvec);
-    if (k < u.band.x * 0.5 || k > u.band.y * 1.5 || k < 1e-4) return 0.0;
+    if (k < k_min * 0.5 || k > k_max * 1.5 || k < 1e-4) return 0.0;
 
     float g = 9.81;
-    float depth = max(u.band.z, 2.0);
+    float depth = max(depth_m, 2.0);
     float kh = min(k * depth, 20.0);
     float th = tanh(kh);
     float omega = sqrt(g * k * th);
     float domega_dk = (g * (th + kh * (1.0 - th * th))) / max(2.0 * omega, 1e-4);
 
-    float U = max(u.patch_wind.y, 1.5);
+    float U = max(wind_spd, 1.5);
     float F = 75000.0; // fetch (m)
     float alpha = 0.0081 * pow(max(U * U / (g * F), 1e-5), 0.22);
     float omega_p = 22.0 * pow(max((g * g) / (U * F), 1e-6), 1.0 / 3.0);
@@ -2656,21 +2783,20 @@ static float tma_spectrum(float2 kvec, constant FftU &u) {
     float tma_phi = wh <= 1.0 ? (0.5 * wh * wh) : (wh < 2.0 ? (1.0 - 0.5 * (2.0 - wh) * (2.0 - wh)) : 1.0);
 
     // Directional Hasselmann/Donelan spreading aligned with island wind/swell direction.
-    float2 wdir = normalize(u.patch_wind.zw + float2(1e-5, 0.0));
+    float2 wdir = normalize(wind_dir + float2(1e-5, 0.0));
     float cos_t = dot(kvec / k, wdir);
     float spread = pow(max(cos_t, 0.0), 4.0) * 0.82 + 0.18 * pow(0.5 + 0.5 * cos_t, 2.0);
-    // Suppress back-propagating waves cleanly.
-    float dir_w = mix(spread, max(cos_t, 0.0) * max(cos_t, 0.0), u.time_param.w) / M_PI_F;
+    float dir_w = mix(spread, max(cos_t, 0.0) * max(cos_t, 0.0), swell_blend) / M_PI_F;
 
     // Non-overlapping band window across the 3 cascades (L = 250, 47, 9 m).
-    float win = smoothstep(u.band.x * 0.7, u.band.x * 1.25, k) * (1.0 - smoothstep(u.band.y * 0.85, u.band.y * 1.25, k));
-    float dk = TAU_F / u.patch_wind.x;
+    float win = smoothstep(k_min * 0.7, k_min * 1.25, k) * (1.0 - smoothstep(k_max * 0.85, k_max * 1.25, k));
+    float dk = TAU_F / patch_l;
     float s_k = jonswap * tma_phi * (domega_dk / max(k, 1e-4)) * dir_w * win;
-    // Scale gently so open-ocean Hs stays natural (~0.5-0.9 m) without over-peaking.
     return max(s_k * dk * dk * 0.55, 0.0);
 }
 
-// Compute 1a: Evaluate Horvath TMA time-evolved Hermitian spectra H(k, t) -> spec0 & spec1.
+// Compute 1a: Precompute static 3-cascade Horvath TMA H0(+k), H0(-k) & wavevector/dispersion
+// once whenever wind speed or swell direction changes (768x256 packed atlas across cascades 0..2).
 // @local_size(16, 16, 1)
 // @format(spec0, rgba32f)
 // @format(spec1, rgba32f)
@@ -2680,10 +2806,23 @@ kernel void cs_fft_spectrum(
     constant FftU &u [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
-    if (gid.x >= FFT_N || gid.y >= FFT_N) return;
-    int mx = gid.x < (FFT_N >> 1u) ? int(gid.x) : int(gid.x) - int(FFT_N);
-    int mz = gid.y < (FFT_N >> 1u) ? int(gid.y) : int(gid.y) - int(FFT_N);
-    float dk = TAU_F / u.patch_wind.x;
+    if (gid.x >= FFT_N * 3u || gid.y >= FFT_N) return;
+    uint casc = gid.x >> 8u;
+    uint gx = gid.x & 255u;
+    uint gy = gid.y;
+
+    float k_min_a[3] = { 0.015, 0.24, 1.30 };
+    float k_max_a[3] = { 0.28,  1.45, 18.0 };
+    float depth_a[3] = { 80.0,  30.0, 12.0 };
+    float patch_l = FFT_PATCH_L[casc];
+    float k_min = k_min_a[casc];
+    float k_max = k_max_a[casc];
+    float depth_m = depth_a[casc];
+    float seed_off = float(casc + 1u) * 11.7;
+
+    int mx = gx < (FFT_N >> 1u) ? int(gx) : int(gx) - int(FFT_N);
+    int mz = gy < (FFT_N >> 1u) ? int(gy) : int(gy) - int(FFT_N);
+    float dk = TAU_F / patch_l;
     float2 kv = float2(float(mx), float(mz)) * dk;
     float k = length(kv);
 
@@ -2694,108 +2833,126 @@ kernel void cs_fft_spectrum(
     }
 
     float g = 9.81;
-    float omega = sqrt(g * k * tanh(min(k * max(u.band.z, 2.0), 20.0)));
-    // Quantize dispersion frequency to integer multiples of 2*pi / 256 s -> exact seamless 256 s loop!
+    float omega = sqrt(g * k * tanh(min(k * max(depth_m, 2.0), 20.0)));
     float w0 = TAU_F / 256.0;
     float omega_q = max(round(omega / w0), 1.0) * w0;
-    float phase = omega_q * u.time_param.x;
-    float c;
-    float s = sincos(phase, c);
 
-    float s_pos = tma_spectrum( kv, u);
-    float s_neg = tma_spectrum(-kv, u);
-    float2 h0_p = gauss_h0(int2( mx,  mz), u.band.w) * sqrt(0.5 * s_pos);
-    float2 h0_n = gauss_h0(int2(-mx, -mz), u.band.w) * sqrt(0.5 * s_neg);
+    float s_pos = tma_spectrum_c( kv, patch_l, u.patch_wind.y, u.patch_wind.zw, u.time_param.w, k_min, k_max, depth_m);
+    float s_neg = tma_spectrum_c(-kv, patch_l, u.patch_wind.y, u.patch_wind.zw, u.time_param.w, k_min, k_max, depth_m);
+    float2 h0_p = gauss_h0(int2( mx,  mz), seed_off) * sqrt(0.5 * s_pos);
+    float2 h0_n = gauss_h0(int2(-mx, -mz), seed_off) * sqrt(0.5 * s_neg);
 
-    float2 hy = cmul(h0_p, float2(c, s)) + cmul(cconj(h0_n), float2(c, -s));
-
-    float inv_k = 1.0 / k;
-    // Displacement & Jacobian derivatives (all strictly Hermitian!):
-    float2 h_dx  = float2( hy.y, -hy.x) * (kv.x * inv_k);  // -i (kx/k) Hy
-    float2 h_dz  = float2( hy.y, -hy.x) * (kv.y * inv_k);  // -i (kz/k) Hy
-    float2 h_dxz = hy * (kv.x * kv.y * inv_k);
-    float2 h_sx  = float2(-hy.y,  hy.x) * kv.x;            // +i kx Hy
-    float2 h_sz  = float2(-hy.y,  hy.x) * kv.y;            // +i kz Hy
-    float2 h_dxx = hy * (kv.x * kv.x * inv_k);
-    float2 h_dzz = hy * (kv.y * kv.y * inv_k);
-
-    spec0.write(float4(cpack_real(hy, h_dxz), cpack_real(h_dx, h_dz)), gid);
-    spec1.write(float4(cpack_real(h_sx, h_sz), cpack_real(h_dxx, h_dzz)), gid);
+    spec0.write(float4(h0_p, h0_n), gid);
+    spec1.write(float4(kv.x, kv.y, 1.0 / k, omega_q), gid);
 }
 
-// Compute 1b: 256-wide threadgroup Stockham horizontal 1D IFFT on spec0 & spec1 -> tmp0 & tmp1.
-// @local_size(256, 1, 1)
+// Compute 1b: Fused time-evolution H(k,t) + lockstep 2-pass 3-cascade Radix-4 Stockham horizontal IFFT!
+// Runs Pass A & Pass B together in 16 KB shared mem -> 4 barriers instead of 9, 1x twiddle trig, rgba16f tmp!
+// @local_size(64, 1, 1)
 // @format(spec0, rgba32f)
 // @format(spec1, rgba32f)
-// @format(tmp0, rgba32f)
-// @format(tmp1, rgba32f)
+// @format(tmp0, rgba16f)
+// @format(tmp1, rgba16f)
 kernel void cs_fft_horiz(
     texture2d<float, access::read>  spec0 [[texture(0)]],
     texture2d<float, access::read>  spec1 [[texture(1)]],
     texture2d<float, access::write> tmp0  [[texture(2)]],
     texture2d<float, access::write> tmp1  [[texture(3)]],
+    constant FftU &u [[buffer(0)]],
     uint  tid [[thread_index_in_threadgroup]],
     uint3 gid [[threadgroup_position_in_grid]]
 ) {
-    threadgroup float4 s_buf[2][256];
-    uint2 coord = uint2(tid, gid.y);
+    threadgroup float4 s_a[2][288];
+    threadgroup float4 s_b[2][288];
+    uint x_off = gid.x << 8u;
+    uint y = gid.y;
+    float fft_t = u.time_param.x;
 
-    // Pass A: spec0 -> tmp0
-    s_buf[0][tid] = spec0.read(coord);
+    // Load precomputed H0 & wavevectors for 4 elements per thread, evolve in time, stage Pass A & B together.
+    // Pad indices by idx + (idx >> 3u) to eliminate 4-way/16-way float4 shared-memory bank conflicts!
+    for (uint p = 0u; p < 4u; p++) {
+        uint idx = tid + (p << 6u);
+        uint2 coord = uint2(x_off + idx, y);
+        float4 h0 = spec0.read(coord);
+        float4 km = spec1.read(coord);
+        float c;
+        float s = sincos(km.w * fft_t, c);
+        float2 hy = cmul(h0.xy, float2(c, s)) + cmul(cconj(h0.zw), float2(c, -s));
+        float kx = km.x, kz = km.y, inv_k = km.z;
+        float2 h_dx  = float2( hy.y, -hy.x) * (kx * inv_k);
+        float2 h_dz  = float2( hy.y, -hy.x) * (kz * inv_k);
+        float2 h_dxz = hy * (kx * kz * inv_k);
+        float2 h_sx  = float2(-hy.y,  hy.x) * kx;
+        float2 h_sz  = float2(-hy.y,  hy.x) * kz;
+        float2 h_dxx = hy * (kx * kx * inv_k);
+        float2 h_dzz = hy * (kz * kz * inv_k);
+        uint si = idx + (idx >> 3u);
+        s_a[0][si] = float4(cpack_real(hy, h_dxz), cpack_real(h_dx, h_dz));
+        s_b[0][si] = float4(cpack_real(h_sx, h_sz), cpack_real(h_dxx, h_dzz));
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Lockstep Pass A & B: 4-stage Radix-4 Stockham horizontal IFFT (4 barriers total, shared twiddles!).
     uint src_i = 0u;
-    for (uint s = 1u; s < FFT_N; s <<= 1u) {
+    for (uint s = 1u; s < FFT_N; s <<= 2u) {
         uint dst_i = 1u - src_i;
-        if (tid < (FFT_N >> 1u)) {
-            uint j = tid & (s - 1u);
-            uint k = tid - j;
-            float angle = M_PI_F * float(j) / float(s);
+        uint j = tid & (s - 1u);
+        uint k = tid - j;
+        uint o0 = (k << 2u) + j;
+        uint i0 = tid, i1 = tid + 64u, i2 = tid + 128u, i3 = tid + 192u;
+        uint p0 = i0 + (i0 >> 3u), p1 = i1 + (i1 >> 3u), p2 = i2 + (i2 >> 3u), p3 = i3 + (i3 >> 3u);
+        float4 ax0 = s_a[src_i][p0], bx0 = s_b[src_i][p0];
+        float4 ax1 = s_a[src_i][p1], bx1 = s_b[src_i][p1];
+        float4 ax2 = s_a[src_i][p2], bx2 = s_b[src_i][p2];
+        float4 ax3 = s_a[src_i][p3], bx3 = s_b[src_i][p3];
+        if (s > 1u) {
+            float angle = (0.5 * M_PI_F) * float(j) / float(s);
             float cw;
             float sw = sincos(angle, cw);
-            float2 w = float2(cw, sw);
-            float4 a = s_buf[src_i][tid];
-            float4 b = s_buf[src_i][tid + (FFT_N >> 1u)];
-            float4 t = float4(cmul(b.xy, w), cmul(b.zw, w));
-            uint o0 = (k << 1u) + j;
-            s_buf[dst_i][o0] = a + t;
-            s_buf[dst_i][o0 + s] = a - t;
+            float2 w1 = float2(cw, sw);
+            float2 w2 = cmul(w1, w1);
+            float2 w3 = cmul(w2, w1);
+            ax1 = float4(cmul(ax1.xy, w1), cmul(ax1.zw, w1));
+            ax2 = float4(cmul(ax2.xy, w2), cmul(ax2.zw, w2));
+            ax3 = float4(cmul(ax3.xy, w3), cmul(ax3.zw, w3));
+            bx1 = float4(cmul(bx1.xy, w1), cmul(bx1.zw, w1));
+            bx2 = float4(cmul(bx2.xy, w2), cmul(bx2.zw, w2));
+            bx3 = float4(cmul(bx3.xy, w3), cmul(bx3.zw, w3));
+        }
+        uint d0 = o0, d1 = o0 + s, d2 = o0 + s * 2u, d3 = o0 + s * 3u;
+        uint q0 = d0 + (d0 >> 3u), q1 = d1 + (d1 >> 3u), q2 = d2 + (d2 >> 3u), q3 = d3 + (d3 >> 3u);
+        {
+            float4 t0 = ax0 + ax2, t1 = ax0 - ax2, t2 = ax1 + ax3, t3 = ax1 - ax3;
+            float4 t3i = float4(-t3.y, t3.x, -t3.w, t3.z);
+            s_a[dst_i][q0] = t0 + t2;
+            s_a[dst_i][q1] = t1 + t3i;
+            s_a[dst_i][q2] = t0 - t2;
+            s_a[dst_i][q3] = t1 - t3i;
+        }
+        {
+            float4 t0 = bx0 + bx2, t1 = bx0 - bx2, t2 = bx1 + bx3, t3 = bx1 - bx3;
+            float4 t3i = float4(-t3.y, t3.x, -t3.w, t3.z);
+            s_b[dst_i][q0] = t0 + t2;
+            s_b[dst_i][q1] = t1 + t3i;
+            s_b[dst_i][q2] = t0 - t2;
+            s_b[dst_i][q3] = t1 - t3i;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         src_i = dst_i;
     }
-    tmp0.write(s_buf[src_i][tid], coord);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Pass B: spec1 -> tmp1 (reusing the same 8 KiB shared buffer!)
-    s_buf[0][tid] = spec1.read(coord);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    src_i = 0u;
-    for (uint s = 1u; s < FFT_N; s <<= 1u) {
-        uint dst_i = 1u - src_i;
-        if (tid < (FFT_N >> 1u)) {
-            uint j = tid & (s - 1u);
-            uint k = tid - j;
-            float angle = M_PI_F * float(j) / float(s);
-            float cw;
-            float sw = sincos(angle, cw);
-            float2 w = float2(cw, sw);
-            float4 a = s_buf[src_i][tid];
-            float4 b = s_buf[src_i][tid + (FFT_N >> 1u)];
-            float4 t = float4(cmul(b.xy, w), cmul(b.zw, w));
-            uint o0 = (k << 1u) + j;
-            s_buf[dst_i][o0] = a + t;
-            s_buf[dst_i][o0 + s] = a - t;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        src_i = dst_i;
+    for (uint p = 0u; p < 4u; p++) {
+        uint idx = tid + (p << 6u);
+        uint si = idx + (idx >> 3u);
+        uint2 oc = uint2(x_off + idx, y);
+        tmp0.write(s_a[src_i][si], oc);
+        tmp1.write(s_b[src_i][si], oc);
     }
-    tmp1.write(s_buf[src_i][tid], coord);
 }
 
-// Compute 1c: 256-wide threadgroup Stockham vertical 1D IFFT -> cascade layer disp_out & grad_out.
-// @local_size(256, 1, 1)
-// @format(tmp0, rgba32f)
-// @format(tmp1, rgba32f)
+// Compute 1c: Lockstep 2-pass 3-cascade batched 256-point Radix-4 Stockham vertical IFFT -> 768x256 disp & grad.
+// @local_size(64, 1, 1)
+// @format(tmp0, rgba16f)
+// @format(tmp1, rgba16f)
 // @format(disp_out, rgba16f)
 // @format(grad_out, rgba16f)
 kernel void cs_fft_vert(
@@ -2803,81 +2960,95 @@ kernel void cs_fft_vert(
     texture2d<float, access::read>  tmp1     [[texture(1)]],
     texture2d<float, access::write> disp_out [[texture(2)]],
     texture2d<float, access::write> grad_out [[texture(3)]],
-    constant FftU &u [[buffer(0)]],
     uint  tid [[thread_index_in_threadgroup]],
     uint3 gid [[threadgroup_position_in_grid]]
 ) {
-    threadgroup float4 s_buf[2][256];
-    uint2 coord = uint2(gid.y, tid);
+    threadgroup float4 s_a[2][288];
+    threadgroup float4 s_b[2][288];
+    uint casc = gid.x;
+    uint x = (casc << 8u) + gid.y;
+    float chop_a[3] = { 0.95, 0.85, 0.55 };
+    float lam = chop_a[casc];
 
-    // Pass A: tmp0 -> r0 (eta, dxz, Dx, Dz)
-    s_buf[0][tid] = tmp0.read(coord);
+    for (uint p = 0u; p < 4u; p++) {
+        uint idx = tid + (p << 6u);
+        uint si = idx + (idx >> 3u);
+        uint2 ic = uint2(x, idx);
+        s_a[0][si] = tmp0.read(ic);
+        s_b[0][si] = tmp1.read(ic);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+
     uint src_i = 0u;
-    for (uint s = 1u; s < FFT_N; s <<= 1u) {
+    for (uint s = 1u; s < FFT_N; s <<= 2u) {
         uint dst_i = 1u - src_i;
-        if (tid < (FFT_N >> 1u)) {
-            uint j = tid & (s - 1u);
-            uint k = tid - j;
-            float angle = M_PI_F * float(j) / float(s);
+        uint j = tid & (s - 1u);
+        uint k = tid - j;
+        uint o0 = (k << 2u) + j;
+        uint i0 = tid, i1 = tid + 64u, i2 = tid + 128u, i3 = tid + 192u;
+        uint p0 = i0 + (i0 >> 3u), p1 = i1 + (i1 >> 3u), p2 = i2 + (i2 >> 3u), p3 = i3 + (i3 >> 3u);
+        float4 ax0 = s_a[src_i][p0], bx0 = s_b[src_i][p0];
+        float4 ax1 = s_a[src_i][p1], bx1 = s_b[src_i][p1];
+        float4 ax2 = s_a[src_i][p2], bx2 = s_b[src_i][p2];
+        float4 ax3 = s_a[src_i][p3], bx3 = s_b[src_i][p3];
+        if (s > 1u) {
+            float angle = (0.5 * M_PI_F) * float(j) / float(s);
             float cw;
             float sw = sincos(angle, cw);
-            float2 w = float2(cw, sw);
-            float4 a = s_buf[src_i][tid];
-            float4 b = s_buf[src_i][tid + (FFT_N >> 1u)];
-            float4 t = float4(cmul(b.xy, w), cmul(b.zw, w));
-            uint o0 = (k << 1u) + j;
-            s_buf[dst_i][o0] = a + t;
-            s_buf[dst_i][o0 + s] = a - t;
+            float2 w1 = float2(cw, sw);
+            float2 w2 = cmul(w1, w1);
+            float2 w3 = cmul(w2, w1);
+            ax1 = float4(cmul(ax1.xy, w1), cmul(ax1.zw, w1));
+            ax2 = float4(cmul(ax2.xy, w2), cmul(ax2.zw, w2));
+            ax3 = float4(cmul(ax3.xy, w3), cmul(ax3.zw, w3));
+            bx1 = float4(cmul(bx1.xy, w1), cmul(bx1.zw, w1));
+            bx2 = float4(cmul(bx2.xy, w2), cmul(bx2.zw, w2));
+            bx3 = float4(cmul(bx3.xy, w3), cmul(bx3.zw, w3));
+        }
+        uint d0 = o0, d1 = o0 + s, d2 = o0 + s * 2u, d3 = o0 + s * 3u;
+        uint q0 = d0 + (d0 >> 3u), q1 = d1 + (d1 >> 3u), q2 = d2 + (d2 >> 3u), q3 = d3 + (d3 >> 3u);
+        {
+            float4 t0 = ax0 + ax2, t1 = ax0 - ax2, t2 = ax1 + ax3, t3 = ax1 - ax3;
+            float4 t3i = float4(-t3.y, t3.x, -t3.w, t3.z);
+            s_a[dst_i][q0] = t0 + t2;
+            s_a[dst_i][q1] = t1 + t3i;
+            s_a[dst_i][q2] = t0 - t2;
+            s_a[dst_i][q3] = t1 - t3i;
+        }
+        {
+            float4 t0 = bx0 + bx2, t1 = bx0 - bx2, t2 = bx1 + bx3, t3 = bx1 - bx3;
+            float4 t3i = float4(-t3.y, t3.x, -t3.w, t3.z);
+            s_b[dst_i][q0] = t0 + t2;
+            s_b[dst_i][q1] = t1 + t3i;
+            s_b[dst_i][q2] = t0 - t2;
+            s_b[dst_i][q3] = t1 - t3i;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         src_i = dst_i;
     }
-    float4 r0 = s_buf[src_i][tid];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Pass B: tmp1 -> r1 (sx, sz, dxx, dzz)
-    s_buf[0][tid] = tmp1.read(coord);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    src_i = 0u;
-    for (uint s = 1u; s < FFT_N; s <<= 1u) {
-        uint dst_i = 1u - src_i;
-        if (tid < (FFT_N >> 1u)) {
-            uint j = tid & (s - 1u);
-            uint k = tid - j;
-            float angle = M_PI_F * float(j) / float(s);
-            float cw;
-            float sw = sincos(angle, cw);
-            float2 w = float2(cw, sw);
-            float4 a = s_buf[src_i][tid];
-            float4 b = s_buf[src_i][tid + (FFT_N >> 1u)];
-            float4 t = float4(cmul(b.xy, w), cmul(b.zw, w));
-            uint o0 = (k << 1u) + j;
-            s_buf[dst_i][o0] = a + t;
-            s_buf[dst_i][o0 + s] = a - t;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        src_i = dst_i;
+    for (uint p = 0u; p < 4u; p++) {
+        uint idx = tid + (p << 6u);
+        uint si = idx + (idx >> 3u);
+        float4 a = s_a[src_i][si];
+        float4 b = s_b[src_i][si];
+        float eta = a.x;
+        float dxz = lam * a.y;
+        float Dx  = lam * a.z;
+        float Dz  = lam * a.w;
+        float sx  = b.x;
+        float sz  = b.y;
+        float dxx = lam * b.z;
+        float dzz = lam * b.w;
+        float J = (1.0 + dxx) * (1.0 + dzz) - dxz * dxz;
+        float fold = saturate(0.88 - J);
+        disp_out.write(float4(Dx, eta, Dz, fold), uint2(x, idx));
+        grad_out.write(float4(sx, sz, dxx, dzz), uint2(x, idx));
     }
-    float4 r1 = s_buf[src_i][tid];
-
-    float lam = u.time_param.z;
-    float eta = r0.x;
-    float dxz = lam * r0.y;
-    float Dx  = lam * r0.z;
-    float Dz  = lam * r0.w;
-    float sx  = r1.x;
-    float sz  = r1.y;
-    float dxx = lam * r1.z;
-    float dzz = lam * r1.w;
-    float J = (1.0 + dxx) * (1.0 + dzz) - dxz * dxz;
-    float fold = saturate(0.88 - J);
-
-    disp_out.write(float4(Dx, eta, Dz, fold), coord);
-    grad_out.write(float4(sx, sz, dxx, dzz), coord);
 }
 
-// Compute 2: 512x512 (0.25 m/cell) Flow-Advected Local Wave/Ripple PDE with Neumann reflection + impulses + rain.
+// Compute 2: 512x512 (0.25 m/cell) Flow-Advected Local Wave/Ripple PDE with 6x6 shared-memory
+// 1 m water tile cache (16x fewer global texture fetches!) + Neumann reflection + impulses + rain.
 // @local_size(16, 16, 1)
 // @format(ripple_out, rg16f)
 kernel void cs_ripple_step(
@@ -2888,45 +3059,62 @@ kernel void cs_ripple_step(
     texture2d<float, access::write> ripple_out [[texture(4)]],
     constant RippleU &u [[buffer(0)]],
     device const GpuImpulse *impulses [[buffer(1)]],
-    uint2 gid [[thread_position_in_grid]]
+    uint2 gid [[thread_position_in_grid]],
+    uint3 wgid [[threadgroup_position_in_grid]],
+    uint2 lid [[thread_position_in_threadgroup]],
+    uint  lidx [[thread_index_in_threadgroup]]
 ) {
-    if (gid.x >= 512u || gid.y >= 512u) return;
-    float2 local_m = (float2(gid) + 0.5) * 0.25;
-    float2 world_xz = u.origin_shift.xy + local_m;
-    int2 cell = int2(floor(u.eye_mod.xy + local_m)) & 1023;
-    float fl = water_floor.read(uint2(cell)).r;
-    float4 dyn = water_dyn.read(uint2(cell));
-    uint flg = water_flags.read(uint2(cell)).r;
+    threadgroup float4 s_dyn[36];
+    threadgroup uint   s_fl[36];
 
-    if (fl > 5e5 || dyn.x <= 0.015) {
+    // Load 6x6 1 m cell neighborhood ONCE per 16x16 workgroup (36 reads instead of 768+ reads!).
+    if (lidx < 36u) {
+        uint sx = lidx % 6u;
+        uint sy = lidx / 6u;
+        int2 c = (int2(u.eye_mod.xy) + int2(wgid.xy * 4u) + int2(int(sx) - 1, int(sy) - 1)) & 1023;
+        uint2 tc = uint2(c);
+        float fl = water_floor.read(tc).r;
+        float4 dn = water_dyn.read(tc);
+        uint fg = water_flags.read(tc).r;
+        s_dyn[lidx] = dn;
+        s_fl[lidx] = fg | (fl < 5e5 ? 0x100u : 0u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (gid.x >= 512u || gid.y >= 512u) return;
+    uint sidx = (1u + (lid.y >> 2u)) * 6u + (1u + (lid.x >> 2u));
+    float4 dyn = s_dyn[sidx];
+    uint fl_fg = s_fl[sidx];
+
+    if ((fl_fg & 0x100u) == 0u || dyn.x <= 0.015) {
         ripple_out.write(float4(0.0), gid);
         return;
     }
 
+    float2 local_m = (float2(gid) + 0.5) * 0.25;
+    float2 world_xz = u.origin_shift.xy + local_m;
     float dt = clamp(u.params.x, 0.0, 0.033);
     float2 vel = dyn.yz;
     // Semi-Lagrangian backtrace along SWE flow velocity + camera window shift.
     float2 back_tex = float2(gid) + 0.5 + u.origin_shift.zw - vel * (dt * 4.0);
     float2 uv = back_tex / 512.0;
-    // Newly exposed texels have no wave history, but still receive this tick's splashes.
     float h_now = 0.0, h_next = 0.0;
     if (uv.x > 0.002 && uv.x < 0.998 && uv.y > 0.002 && uv.y < 0.998) {
         float2 prev_state = ripple_prev.sample(rip_smp, uv, level(0.0)).xy;
         h_now = prev_state.x;
         float h_prev = prev_state.y;
 
-        // 5-point Laplacian with Neumann reflection against solid/dry boundaries.
+        // 5-point Laplacian with Neumann reflection from shared 6x6 tile cache!
         float inv512 = 1.0 / 512.0;
         float hL = ripple_prev.sample(rip_smp, uv + float2(-inv512, 0.0), level(0.0)).x;
         float hR = ripple_prev.sample(rip_smp, uv + float2( inv512, 0.0), level(0.0)).x;
         float hD = ripple_prev.sample(rip_smp, uv + float2(0.0, -inv512), level(0.0)).x;
         float hU = ripple_prev.sample(rip_smp, uv + float2(0.0,  inv512), level(0.0)).x;
 
-        // Only the boundary texel of each 4x4 group touches the next metre cell.
-        if ((gid.x & 3u) == 0u && water_dyn.read(uint2((cell + int2(-1, 0)) & 1023)).x <= 0.015) hL = h_now;
-        if ((gid.x & 3u) == 3u && water_dyn.read(uint2((cell + int2( 1, 0)) & 1023)).x <= 0.015) hR = h_now;
-        if ((gid.y & 3u) == 0u && water_dyn.read(uint2((cell + int2( 0,-1)) & 1023)).x <= 0.015) hD = h_now;
-        if ((gid.y & 3u) == 3u && water_dyn.read(uint2((cell + int2( 0, 1)) & 1023)).x <= 0.015) hU = h_now;
+        if ((gid.x & 3u) == 0u && s_dyn[sidx - 1u].x <= 0.015) hL = h_now;
+        if ((gid.x & 3u) == 3u && s_dyn[sidx + 1u].x <= 0.015) hR = h_now;
+        if ((gid.y & 3u) == 0u && s_dyn[sidx - 6u].x <= 0.015) hD = h_now;
+        if ((gid.y & 3u) == 3u && s_dyn[sidx + 6u].x <= 0.015) hU = h_now;
 
         float lap = hL + hR + hD + hU - 4.0 * h_now;
         h_next = 2.0 * h_now - h_prev + 0.19 * lap;
@@ -2937,7 +3125,7 @@ kernel void cs_ripple_step(
     h_next *= damp;
 
     // Stamp wakes, splashes, waterfall impacts, and swash pulses.
-    uint n_imp = min(uint(u.params.w + 0.5), 256u);
+    uint n_imp = min(uint(max(u.params.w, 0.0) + 0.5), 256u);
     for (uint i = 0u; i < n_imp; i++) {
         GpuImpulse imp = impulses[i];
         float2 dv = world_xz - imp.pos_rad_str.xy;
@@ -2947,18 +3135,16 @@ kernel void cs_ripple_step(
             float r = sqrt(d2) / rad;
             float g_w = exp(-r * r * 1.8);
             if (imp.dir_kind.z < 0.5) {
-                // Wake dipole: bow wave ahead, trough behind.
                 float ahead = dot(dv, imp.dir_kind.xy) / rad;
                 h_next += imp.pos_rad_str.w * ahead * g_w;
             } else {
-                // Concentric splash / waterfall impact ring.
                 h_next += imp.pos_rad_str.w * cos(r * 2.4) * g_w;
             }
         }
     }
 
     // Procedural GPU raindrops when overcast/raining (on open-sky water only).
-    if (u.params.y > 0.01 && (flg & 8u) == 0u) {
+    if (u.params.y > 0.01 && (fl_fg & 8u) == 0u) {
         float t_bucket = round(u.params.z * 60.0);
         float rn = hash21(floor(world_xz * 2.0) + float2(t_bucket * 3.17, t_bucket * 7.31));
         if (rn > 1.0 - 0.0028 * u.params.y) {
@@ -2970,7 +3156,8 @@ kernel void cs_ripple_step(
     ripple_out.write(float4(h_next, h_now, 0.0, 0.0), gid);
 }
 
-// Compute 3: 512x512 GPU Advected Secondary Fields (R=foam, G=sediment/turb, B=wet-bank sat, A=tint).
+// Compute 3: 512x512 GPU Advected Secondary Fields (R=foam, G=sediment/turb, B=wet-bank sat, A=tint)
+// using 6x6 shared-memory 1 m water tile cache (16x-30x fewer global texture fetches!).
 // @local_size(16, 16, 1)
 // @format(sec_out, rgba16f)
 kernel void cs_secondary_advect(
@@ -2981,46 +3168,60 @@ kernel void cs_secondary_advect(
     texture2d<float> ripple_cur  [[texture(4)]], sampler rip_smp [[sampler(4)]],
     texture2d<float, access::write> sec_out [[texture(5)]],
     constant RippleU &u [[buffer(0)]],
-    uint2 gid [[thread_position_in_grid]]
+    uint2 gid [[thread_position_in_grid]],
+    uint3 wgid [[threadgroup_position_in_grid]],
+    uint2 lid [[thread_position_in_threadgroup]],
+    uint  lidx [[thread_index_in_threadgroup]]
 ) {
+    threadgroup float4 s_dyn[36];
+    threadgroup uint   s_fl[36];
+
+    if (lidx < 36u) {
+        uint sx = lidx % 6u;
+        uint sy = lidx / 6u;
+        int2 c = (int2(u.eye_mod.xy) + int2(wgid.xy * 4u) + int2(int(sx) - 1, int(sy) - 1)) & 1023;
+        uint2 tc = uint2(c);
+        float fl = water_floor.read(tc).r;
+        float4 dn = water_dyn.read(tc);
+        uint fg = water_flags.read(tc).r;
+        s_dyn[lidx] = dn;
+        s_fl[lidx] = fg | (fl < 5e5 ? 0x100u : 0u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     if (gid.x >= 512u || gid.y >= 512u) return;
-    float2 local_m = (float2(gid) + 0.5) * 0.25;
-    int2 cell = int2(floor(u.eye_mod.xy + local_m)) & 1023;
-    float fl = water_floor.read(uint2(cell)).r;
-    float4 dyn = water_dyn.read(uint2(cell));
-    float dt = clamp(u.params.x, 0.0, 0.05);
-
-    float2 shift_uv = (float2(gid) + 0.5 + u.origin_shift.zw) / 512.0;
-    float4 prev_still = (shift_uv.x > 0.002 && shift_uv.x < 0.998 && shift_uv.y > 0.002 && shift_uv.y < 0.998)
-        ? sec_prev.sample(sec_smp, shift_uv, level(0.0)) : float4(0.0);
-
-    if (fl > 5e5) {
+    uint sidx = (1u + (lid.y >> 2u)) * 6u + (1u + (lid.x >> 2u));
+    float4 dyn = s_dyn[sidx];
+    uint fl_fg = s_fl[sidx];
+    if ((fl_fg & 0x100u) == 0u) {
         sec_out.write(float4(0.0), gid);
         return;
     }
 
+    float dt = clamp(u.params.x, 0.0, 0.05);
     if (dyn.x > 0.015) {
-        uint flg = water_flags.read(uint2(cell)).r;
         float2 back_uv = (float2(gid) + 0.5 + u.origin_shift.zw - dyn.yz * (dt * 4.0)) / 512.0;
         float4 adv = (back_uv.x > 0.002 && back_uv.x < 0.998 && back_uv.y > 0.002 && back_uv.y < 0.998)
             ? sec_prev.sample(sec_smp, back_uv, level(0.0)) : float4(0.0);
         float2 ft = unpack_foam_turb(dyn.w);
-        float rip_e = abs(ripple_cur.sample(rip_smp, (float2(gid) + 0.5) / 512.0, level(0.0)).x);
+        float rip_e = u.params.w >= 0.0 ? abs(ripple_cur.sample(rip_smp, (float2(gid) + 0.5) / 512.0, level(0.0)).x) : 0.0;
         float spd = length(dyn.yz);
-        float open_f = (flg & 8u) == 0u ? 1.0 : 0.35;
+        float open_f = (fl_fg & 8u) == 0u ? 1.0 : 0.35;
         float foam = max(adv.r * exp(-dt * 0.35), ft.x);
         foam = saturate(foam + (rip_e * 1.8 * open_f + smoothstep(1.8, 4.0, spd) * 0.45) * dt);
         float turb = saturate(max(adv.g * exp(-dt * 0.12), ft.y) + smoothstep(2.0, 5.0, spd) * 0.12 * dt);
         float tint = saturate(mix(adv.a, turb * 0.6 + foam * 0.4, dt * 0.5));
         sec_out.write(float4(foam, turb, 1.0, tint), gid);
     } else {
-        // Dry bank: retain receding wetness saturation (B channel) and dry slowly over ~18 s!
-        float wet = prev_still.b * exp(-dt * 0.055);
-        // Capillary splash from immediate wet neighbors
-        bool near_wet = water_dyn.read(uint2((cell + int2( 1, 0)) & 1023)).x > 0.02 ||
-                        water_dyn.read(uint2((cell + int2(-1, 0)) & 1023)).x > 0.02 ||
-                        water_dyn.read(uint2((cell + int2( 0, 1)) & 1023)).x > 0.02 ||
-                        water_dyn.read(uint2((cell + int2( 0,-1)) & 1023)).x > 0.02;
+        float2 shift_uv = (float2(gid) + 0.5 + u.origin_shift.zw) / 512.0;
+        float prev_wet = (shift_uv.x > 0.002 && shift_uv.x < 0.998 && shift_uv.y > 0.002 && shift_uv.y < 0.998)
+            ? sec_prev.sample(sec_smp, shift_uv, level(0.0)).b : 0.0;
+        float wet = prev_wet * exp(-dt * 0.055);
+        // Capillary splash from shared 6x6 cache (0 global reads!)
+        bool near_wet = s_dyn[sidx + 1u].x > 0.02 ||
+                        s_dyn[sidx - 1u].x > 0.02 ||
+                        s_dyn[sidx + 6u].x > 0.02 ||
+                        s_dyn[sidx - 6u].x > 0.02;
         if (near_wet) wet = max(wet, 0.75);
         sec_out.write(float4(0.0, 0.0, saturate(wet), 0.0), gid);
     }

@@ -264,6 +264,7 @@ main :: proc() {
 	}
 	w := new(World)
 	w.flood = flood_pulse(opt.day)
+	w.water.coastal_swash_enabled = opt.surf
 	world_init(w)
 	world_enqueue_initial(w, init_centre)
 
@@ -495,7 +496,7 @@ main :: proc() {
 		idle_frames = idle_frames + 1 if backlog == 0 else 0
 		if !late_started && (idle_frames > 0 || seconds > 0.5) {
 			late_started = true
-			islands_form(others[soon:], 3, .Low, true)
+			islands_form(others[soon:], 3, .Low, true, w.flood)
 		}
 		if len(opt.digs) > 0 && idle_frames > 3 {
 			for b in opt.digs {
