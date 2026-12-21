@@ -146,14 +146,15 @@ places_make :: proc() {
 			if g.z[c] > g.z[survey.top] do survey.top = c
 		}
 	}
-	for y in 0..<8 do for x in 0..<8 {
+	sq_side := min(8, n*int(g.d)/1024)
+	for y in 0..<sq_side do for x in 0..<sq_side {
 		cells := 0
 		for j in 0..<1024/int(g.d) do for i in 0..<1024/int(g.d) do cells += int(!g.sea[(y*1024/int(g.d) + j)*n + x*1024/int(g.d) + i])
 		if cells*4 >= (1024/int(g.d))*(1024/int(g.d)) do survey.squares |= 1 << uint(y*8 + x)
 	}
 	survey.land = f32(len(g.order))*g.d*g.d/1e6
 	for f in region.features do survey.features[f.kind] += 1
-	long := make([]f32, len(g.order) + 1, context.temp_allocator)   // the river's length from each stream cell to the sea
+	long := make([]f32, land_slots(g), context.temp_allocator)   // the river's length from each stream cell to the sea
 	for ci in g.order do if c := int(ci); g.area[c] >= CHANNEL_AREA && g.next[c] != SINK {
 		li := land_idx(c)
 		r := g.next[c]
@@ -222,7 +223,7 @@ places_make :: proc() {
 	}
 	up := sparse_make(i32, n*n)
 	defer sparse_free(up)
-	col := make([]i32, m_ord + 1, context.temp_allocator)
+	col := make([]i32, land_slots(g), context.temp_allocator)
 	slice.fill(up, -1)
 	find :: #force_inline proc(up: [^]i32, c: i32) -> i32 #no_bounds_check {
 		r := c
@@ -233,12 +234,19 @@ places_make :: proc() {
 	{
 		up_raw, col_raw := raw_data(up), raw_data(col)
 		z_raw := raw_data(g.z)
+		offsets := OFFSETS
 		ahead := [8]i32{1, -1, i32(n), -i32(n), i32(n) + 1, -i32(n) + 1, i32(n) - 1, -i32(n) - 1}
 		#no_bounds_check for cz in cells {
 			c := cz.c
 			up_raw[c] = c
 			col_raw[land_idx(int(c))] = -1
-			for off in ahead do if k := c + off; up_raw[k] >= 0 {
+			for off, j in ahead {
+				if region.on_continent {
+					x, z := int(c)%n + offsets[j].x, int(c)/n + offsets[j].y
+					if x < 0 || z < 0 || x >= n || z >= n do continue
+				}
+				k := c + off
+				if up_raw[k] < 0 do continue
 				a, b := find(up_raw, c), find(up_raw, k)
 				if a == b do continue
 				if z_raw[a] < z_raw[b] do a, b = b, a
@@ -264,7 +272,7 @@ places_make :: proc() {
 
 	// Faces: from each cell the drop down the drainage while the ground stays steeper than 45°, as
 	// land_stats finds the tallest, and the tallest of them 400 m apart.
-	drop, foot := make([]f32, m_ord + 1, context.temp_allocator), make([]i32, m_ord + 1, context.temp_allocator)
+	drop, foot := make([]f32, land_slots(g), context.temp_allocator), make([]i32, land_slots(g), context.temp_allocator)
 	tops := make([dynamic]Cell_Z, context.temp_allocator)
 	#no_bounds_check for ci in g.order {
 		c, r := int(ci), g.next[ci]
@@ -304,15 +312,26 @@ places_make :: proc() {
 		add(.Fall, f.at, f.level + 1, h*math.sqrt(river_half(f.size)/2), math.sqrt(h*2*river_half(f.size)), i, fall_rock(f), fmt.aprintf("a fall %.0f m high over %v, draining %.2f km² (%.2f m³/s)%s", h, fall_rock(f), area, f.size,
 			fmt.tprintf(", into a gorge %.0f m long", f.reach) if f.reach > 30 else ""))
 	case .Lake:
-		add(.Lake, f.at, f.level + 1, f.size/1e4, math.sqrt(f.size), i, landslide.rock, fmt.aprintf("a lake of %.1f ha, %.0f m deep, dammed %s years ago", f.size/1e4, f.measured[0].value, years(f.age)))
+		if f.cause < 0 {
+			lc := land_cell(f.at.x, f.at.y)
+			add(.Lake, f.at, f.level + 1, f.size/1e4, math.sqrt(f.size), i, rock_at(lc, f.level - 2), fmt.aprintf("a continental lake of %.1f ha, %.0f m deep", f.size/1e4, f.measured[0].value))
+		} else {
+			add(.Lake, f.at, f.level + 1, f.size/1e4, math.sqrt(f.size), i, landslide.rock, fmt.aprintf("a lake of %.1f ha, %.0f m deep, dammed %s years ago", f.size/1e4, f.measured[0].value, years(f.age)))
+		}
 	case .Slide:
 		add(.Slide, f.at, land_at(land.z[0], n, f.at.x, f.at.y), f.size/1e6, f.reach*clamp(1 - f.age/500, 0.05, 1), i, landslide.rock, fmt.aprintf("a slide %s years ago that took %.1f million m³ of %v from the hillside", years(f.age), f.size/1e6, landslide.rock))
 	case .Karst, .Tube:
 		add(.Karst if f.kind == .Karst else .Tube, f.at, f.level + 1, f.reach, 6, i, rock_in(f.level - 0.5, rock_base(f.at.x, f.at.y, 1), 0), fmt.aprintf("a %s with %.0f m of connected passage", PASSAGES[f.kind].name, f.reach))
 	case .Cave, .Notch:   // looked at from the sea before its mouth
 		at, by := f.at, f64(1e9)
-		for dy in -6..=6 do for dx in -6..=6 do if c := land_cell(f.at.x, f.at.y) + dy*n + dx; g.sea[c] && math.hypot(f64(dx), f64(dy)) < by do at, by = middle_of(g, c), math.hypot(f64(dx), f64(dy))
-		add(.Cave if f.kind == .Cave else .Notch, at, 3, f.reach, 10 if f.kind == .Cave else 3, i, rock_at(land_cell(f.at.x, f.at.y), 2), fmt.aprintf("a %s %.0f m long, cut by the swell", PLACE_ROWS[.Cave if f.kind == .Cave else .Notch].what, f.reach))
+		base_c := land_cell(f.at.x, f.at.y)
+		bx, bz := base_c%n, base_c/n
+		for dy in -6..=6 do for dx in -6..=6 {
+			nx, nz := bx + dx, bz + dy
+			if nx < 0 || nz < 0 || nx >= n || nz >= n do continue
+			if c := nz*n + nx; g.sea[c] && math.hypot(f64(dx), f64(dy)) < by do at, by = middle_of(g, c), math.hypot(f64(dx), f64(dy))
+		}
+		add(.Cave if f.kind == .Cave else .Notch, at, 3, f.reach, 10 if f.kind == .Cave else 3, i, rock_at(base_c, 2), fmt.aprintf("a %s %.0f m long, cut by the swell", PLACE_ROWS[.Cave if f.kind == .Cave else .Notch].what, f.reach))
 	case .Shelter:
 		add(.Shelter, f.at, f.level, f.reach, 3, i, rock_at(land_cell(f.at.x, f.at.y), f.level + 1), fmt.aprintf("a rock shelter %.0f m long under %v", f.reach, rock_at(land_cell(f.at.x, f.at.y), f.level + 1)))
 	case .Spring:
@@ -505,7 +524,7 @@ place_name :: proc(i: int) -> string {
 	else if r < 1.5 do append(&words, Word{row.small, 0.7})
 	if land.exposed[cell] >= 0.8 do append(&words, Word{"Windy", 1})
 	if slid && c.kind != .Slide do append(&words, Word{"Slip", 3})
-	if c.kind == .Slide && region.features[landslide.feature].age < 100 do append(&words, Word{"New", 2})
+	if c.kind == .Slide && landslide.feature < len(region.features) && region.features[landslide.feature].age < 100 do append(&words, Word{"New", 2})
 	if c.kind == .Fall do append(&words, Word{"White", 1})
 	if c.kind == .Wood do append(&words, Word{"Old", 2})
 	if c.kind == .Cave || c.kind == .Karst || c.kind == .Tube || (c.kind == .Fall && region.features[c.feature].reach > 40) do append(&words, Word{"Dark", 1})

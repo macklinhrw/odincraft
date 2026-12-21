@@ -10,11 +10,16 @@ import "core:thread"
 // level of detail. A chunk at level L has cells of 2^L metres, so each ring reaches twice
 // as far as the one inside it with the same number of chunks. Chunks are built on worker
 // threads from the generator and the player's edits; the frame thread only uploads them.
-// The rings reach about 256 m at the nearest level and 65 km at the farthest, where the round
-// world has taken land of a few hundred metres under the horizon (drawn, shaders.metal).
+// The rings reach about 256 m at the nearest level and 524 km at the farthest, where the round
+// world has taken distant continental peaks under the horizon (drawn, shaders.metal).
 
-LEVELS :: 9   // cells of 1 m to 256 m
-RADIUS :: 8   // chunks kept on each side of the camera, per level
+LEVELS    :: 12  // cells of 1 m to 2,048 m (524 km reach)
+RADIUS    :: 8   // chunks kept on each side of the camera, per level
+// Keep the last detailed ring wholly inside the keeper's one-tile margin.
+// Coarser rings always read the continent, never a patchwork of cached tiles.
+FAR_LEVEL :: 3
+DETAIL_CHUNK :: CHUNK << (FAR_LEVEL - 1)
+#assert(DETAIL_CHUNK == 128 && (RADIUS + 2)*DETAIL_CHUNK < TILE_CORE)
 
 Key :: struct { level, x, z: i32 }
 
@@ -84,6 +89,7 @@ Built_Water :: struct {
 }
 
 Built :: struct {
+	mainland: bool,
 	key:                Key,
 	quads, plants:      []Quad,
 	ranges:             [4][6][2]u32,
@@ -107,6 +113,8 @@ Built :: struct {
 }
 
 World :: struct {
+	tile_generation: u64,
+	waiting: bool,
 	flood: f32, // fraction of seasonal rise on the selected day
 	chunks:       map[Key]^Chunk,
 	ready_list:   [dynamic]^Chunk,          // dense list of ready chunks (for fast render iteration)
@@ -202,16 +210,26 @@ build :: proc(job: Job, c: ^Columns) -> (b: Built) {
 	if open_sea(job.key) do return   // no faces to make
 	c^ = {}
 	defer free_all(context.temp_allocator)
-	gen_columns(job.key.level, job.key.x, job.key.z, c, job.flood)
+
+	s := i32(1) << u32(job.key.level)
+	cell := f64(s)
+	pad := f64(32) if job.key.level == 0 else f64(TREE_REACH)
+	lo_x, lo_z := f64(job.key.x*CHUNK - 1)*cell - pad, f64(job.key.z*CHUNK - 1)*cell - pad
+	hi_x, hi_z := f64(job.key.x*CHUNK - 1 + P)*cell + pad, f64(job.key.z*CHUNK - 1 + P)*cell + pad
+	box := regions_acquire_box(lo_x, lo_z, hi_x, hi_z, job.key.level < FAR_LEVEL)
+	defer regions_release_box(&box)
+	defer if home != nil do bind(home)   // never leave thread-local pointers on a released tile slot
+
+	gen_columns(job.key.level, job.key.x, job.key.z, c, job.flood, &box)
 
 	quads := make([dynamic]Quad, 0, 4096, context.temp_allocator)
 	plants: [dynamic]Quad
 	parts: [4][2]u32
 	if job.key.level == 0 {
-		b.blocks, b.y_base, b.h = build_volume(job.key, c, job.edits)
+		b.blocks, b.y_base, b.h = build_volume(job.key, c, job.edits, &box)
 		b.under = make([]Under, P*P)
 		copy(b.under, c.under[:])
-		outer, inner := mesh_volume(b.blocks, b.h, c, &quads, &plants, {job.key.x*CHUNK - region.origin.x, b.y_base, job.key.z*CHUNK - region.origin.y})
+		outer, inner := mesh_volume(b.blocks, b.h, c, &quads, &plants, {job.key.x*CHUNK - region.origin.x, b.y_base, job.key.z*CHUNK - region.origin.y}, &box)
 		all := u32(len(quads))
 		parts[0], parts[1], parts[2] = {0, all - outer - inner}, {all - outer - inner, outer}, {all - inner, inner}   // at this level: the solid faces, the crowns' outer faces, the faces within them
 		b.y_lo, b.y_hi = b.y_base, b.y_base + b.h
@@ -269,8 +287,12 @@ build :: proc(job: Job, c: ^Columns) -> (b: Built) {
 		b.plant_y_lo = max(i32)
 		for pq in plants do b.plant_y_lo = min(b.plant_y_lo, b.y_base + i32(pq.y))
 	} else {
-		s := i32(1) << u32(job.key.level)
-		b.y_base = c.lo - 2*s - 1
+		if cf := regions_lookup(&box, f64((job.key.x*CHUNK + CHUNK/2)*s), f64((job.key.z*CHUNK + CHUNK/2)*s)); cf != nil {
+			bind(cf)
+			b.mainland = cf.region.on_continent
+		} else if home != nil do bind(home)
+		skirt := column_skirt(s)
+		b.y_base = c.lo - skirt - 1
 		mesh_columns(c, s, b.y_base, &quads, &parts)
 		b.y_lo, b.y_hi = b.y_base, c.hi
 	}
@@ -280,13 +302,13 @@ build :: proc(job: Job, c: ^Columns) -> (b: Built) {
 }
 
 // The block volume for a nearest-level chunk: the generated world, then the player's edits.
-build_volume :: proc(key: Key, c: ^Columns, edits: []Edit) -> (blocks: []Mat, y_base, h: i32) {
+build_volume :: proc(key: Key, c: ^Columns, edits: []Edit, box: ^Region_Box = nil) -> (blocks: []Mat, y_base, h: i32) {
 	lo, hi := max(i32), min(i32)
 	for e in edits {
 		lo = min(lo, e.y)
 		hi = max(hi, e.y + 1)
 	}
-	blocks, y_base, h = gen_volume(key.x, key.z, c, lo, hi)
+	blocks, y_base, h = gen_volume(key.x, key.z, c, lo, hi, box)
 	ox, oz := key.x*CHUNK - 1, key.z*CHUNK - 1
 	for e in edits {
 		blocks[int(e.x - ox) + int(e.z - oz)*P + int(e.y - y_base)*P*P] = e.mat
@@ -313,19 +335,44 @@ clearance_height :: proc(wx, wz: f64, mip: int) -> f32 {
 }
 
 // How far it is from a point to the nearest ground or sea, crowns and all: the land tried at eighty-one
-// points round it at each of five spacings, the wider ones allowed more relief between points.
+// points round it at each of eight spacings (out to 32 km), the wider ones allowed more relief between points.
 clearance :: proc(p: [3]f64) -> (clear: f64) {
-	top0 := f64(max(clearance_height(p.x, p.z, 2), SEA_SURFACE)) + 30 + 16
-	if p.y <= top0 + f64(RADIUS*CHUNK) do return max(p.y - top0, 0)
 	clear = max(f64)
-	for l in 0..<5 {
+	max_l := 8 if p.y >= 2000 else 5
+	// Acquire overlapping regions/tiles once for the 4 km near box instead of locking 405 times per check.
+	box := regions_acquire_box(p.x - 4096, p.z - 4096, p.x + 4096, p.z + 4096)
+	was := here
+	defer {
+		bind(was)
+		regions_release_box(&box)
+	}
+	last_f: ^Formed
+	for l in 0..<max_l {
 		step := f64(i32(CHUNK*2) << u32(l))
-		mip := min(l + 2, len(Land{}.z) - 1)
 		for j in -4..=4 do for i in -4..=4 {
+			// The previous grid has already measured the central 5×5,
+			// with a smaller margin. At 8 km spacing rechecking the
+			// point below the eye would invent 2 km of extra relief.
+			if l > 0 && abs(i) <= 2 && abs(j) <= 2 do continue
 			d := [2]f64{f64(i), f64(j)}*step
-			top := f64(max(clearance_height(p.x + d.x, p.z + d.y, mip), SEA_SURFACE)) + 30 + step/4
-			dy := max(p.y - top, 0)
-			clear = min(clear, math.sqrt(d.x*d.x + d.y*d.y + dy*dy))
+			wx, wz := p.x + d.x, p.z + d.y
+			h: f32
+			if l < 5 {
+				f := regions_lookup(&box, wx, wz)
+				if f != nil {
+					if f != last_f { bind(f); last_f = f }
+					h = height_at(wx - f64(region.origin.x), wz - f64(region.origin.y), step)
+				} else if continent_world.ready {
+					h = far_ground(wx, wz, step)
+				} else {
+					h = SEA_BED
+				}
+			} else {
+				h = height_in_world(wx, wz, step)
+				last_f = nil
+			}
+			top := f64(max(h, SEA_SURFACE)) + 30 + step/4
+			clear = min(clear, math.sqrt(d.x*d.x + d.y*d.y + math.pow(max(p.y - top, 0), 2)))
 		}
 	}
 	return
@@ -435,7 +482,12 @@ world_enqueue_initial :: proc(w: ^World, cam: [3]f64) {
 		for dz in -i32(RADIUS)..=RADIUS {
 			for dx in -i32(RADIUS)..=RADIUS {
 				key := Key{l, w.center[l].x + dx, w.center[l].y + dz}
-				if key in w.chunks || (!w.all_formed && waits(key)) do continue
+
+				if key in w.chunks do continue
+				if (!w.all_formed || key.level < FAR_LEVEL) && waits(key) {
+					w.waiting = true
+					continue
+				}
 				c := new(Chunk)
 				c.key = key
 				c.building = true
@@ -497,6 +549,15 @@ world_update :: proc(w: ^World, g: ^Gpu, cam: [3]f64) {
 	}
 	w.islands = islands
 
+	// While the local simulation catches up the parent remains visible,
+	// with its own river. Only missing children need to be queued on arrival.
+	if w.finest < FAR_LEVEL {
+		tiles_update(cam.x, cam.z)
+		generation := sync.atomic_load_explicit(&tile_pool.ready_gen, .Acquire)
+		if generation != w.tile_generation do moved, global_moved = true, true
+		w.tile_generation = generation
+	}
+
 	if moved {
 		w.started = true
 		// Chunks get one chunk of slack before they are dropped, so pacing back and forth
@@ -505,6 +566,7 @@ world_update :: proc(w: ^World, g: ^Gpu, cam: [3]f64) {
 		for key in w.chunks do if !in_ring(w, key, RADIUS + 1) || key.level < w.finest do append(&gone, key)
 		vol_evicted := false
 		for key in gone {
+			if key.level == FAR_LEVEL - 1 do water_detail(&w.water, key, false)
 			c := w.chunks[key]
 			if c.ready {
 				if c.quad_span.count > 0 || len(c.cap_quads) > 0 do shadow_mark_chunk(w, c)
@@ -536,13 +598,19 @@ world_update :: proc(w: ^World, g: ^Gpu, cam: [3]f64) {
 
 		// Prepare new jobs outside the mutex so workers are never stalled during map lookups.
 		// Only scan levels whose centre changed (or all levels on finest/island/startup changes).
+		if global_moved do w.waiting = false
 		new_jobs := make([dynamic]Job, context.temp_allocator)
 		for l in w.finest..<i32(LEVELS) {
 			if !global_moved && !level_moved[l] do continue
 			for dz in -i32(RADIUS)..=RADIUS {
 				for dx in -i32(RADIUS)..=RADIUS {
 					key := Key{l, w.center[l].x + dx, w.center[l].y + dz}
-					if key in w.chunks || (!w.all_formed && waits(key)) do continue
+
+					if key in w.chunks do continue
+					if (!w.all_formed || key.level < FAR_LEVEL) && waits(key) {
+						w.waiting = true
+						continue
+					}
 					c := new(Chunk)
 					c.key = key
 					c.building = true
@@ -593,7 +661,8 @@ world_update :: proc(w: ^World, g: ^Gpu, cam: [3]f64) {
 		}
 	}
 
-	// Rebuild chunks the player has changed. The old mesh stays up until the new one lands.
+	// Rebuild chunks the player has changed.
+	// The old mesh stays up until the new one lands.
 	for i := len(w.dirty) - 1; i >= 0; i -= 1 {
 		c := w.chunks[w.dirty[i]] or_else nil
 		if c != nil && c.building do continue
@@ -670,6 +739,7 @@ world_update :: proc(w: ^World, g: ^Gpu, cam: [3]f64) {
 		}
 		delete(c.blocks)
 		delete(c.under)
+		if b.key.level == FAR_LEVEL - 1 do water_detail(&w.water, b.key, b.mainland)
 		c.under = b.under
 		if b.key.level == 0 {
 			w.volume += 1
@@ -739,7 +809,7 @@ world_update :: proc(w: ^World, g: ^Gpu, cam: [3]f64) {
 }
 
 // Whether a chunk, with its border and the trees reaching into it, lies over an island not yet
-// formed. It is not built until the island is, and nothing is drawn there meanwhile.
+// formed, or (at fine levels `< FAR_LEVEL`) an active-ring continental tile still forming.
 waits :: proc(key: Key) -> bool {
 	s := f64(i32(CHUNK) << u32(key.level))
 	lo, hi := [2]f64{f64(key.x), f64(key.z)}*s - s/CHUNK - TREE_REACH, [2]f64{f64(key.x + 1), f64(key.z + 1)}*s + s/CHUNK + TREE_REACH
@@ -747,13 +817,14 @@ waits :: proc(key: Key) -> bool {
 		o, h := [2]f64{f64(f.island.origin.x), f64(f.island.origin.y)}, f.island.size/2
 		if !is_formed(&f) && lo.x < o.x + h && hi.x > o.x - h && lo.y < o.y + h && hi.y > o.y - h do return true
 	}
+	if key.level < FAR_LEVEL && tiles_waiting_box(lo.x, lo.y, hi.x, hi.y) do return true
 	return false
 }
 
 // Work still queued, building or waiting for upload; at least one while a worker holds the queue.
 world_backlog :: proc(w: ^World) -> int {
 	if !sync.try_lock(&w.mutex) do return max(w.backlog, 1)
-	w.backlog = len(w.pending) + w.active + len(w.done)
+	w.backlog = len(w.pending) + w.active + len(w.done) + int(w.waiting || w.behind)
 	sync.unlock(&w.mutex)
 	return w.backlog
 }

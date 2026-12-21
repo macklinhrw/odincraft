@@ -83,6 +83,21 @@ WATER_POROSITY := [Mat]Water_Porosity{
 	.Leaves    = {0.08, 0.88, 0.18, 0.06},
 	.Gravel    = {0.80, 0.44, 0.16, 0.78},
 
+	// Continental covers
+	.Dry_Grass        = {0.68, 0.54, 0.20, 0.62},
+	.Tundra_Heath     = {0.68, 0.54, 0.20, 0.62},
+	.Marsh_Reeds      = {0.68, 0.54, 0.20, 0.62},
+	.Sage_Scrub       = {0.68, 0.54, 0.20, 0.62},
+	.Conifer_Needles  = {0.08, 0.88, 0.18, 0.06},
+	.Olive_Leaves     = {0.08, 0.88, 0.18, 0.06},
+	.Deep_Canopy      = {0.08, 0.88, 0.18, 0.06},
+	.Steppe_Earth     = {0.84, 0.43, 0.18, 0.86},
+	.Red_Earth        = {0.84, 0.43, 0.18, 0.86},
+	.Mudflat          = {0.84, 0.43, 0.18, 0.86},
+	.Alkali_Flat      = {0.50, 0.60, 0.16, 0.40},
+	.Lichen_Rock      = {0.50, 0.60, 0.16, 0.40},
+	.Glacier_Ice      = {0.12, 0.85, 0.24, 0.12},
+
 	// Species bark and foliage
 	.Shii_Bark       = {0.60, 0.52, 0.21, 0.56},
 	.Shii_Leaves     = {0.08, 0.88, 0.18, 0.06},
@@ -1039,7 +1054,7 @@ island_rock_mat :: proc(f: ^Formed, c: int, z: f32) -> Mat {
 	return m
 }
 
-@(private="file")
+@(private)
 linear_luma :: #force_inline proc "contextless" (rgb: [3]f32) -> f32 {
 	return 0.2126*rgb.r + 0.7152*rgb.g + 0.0722*rgb.b
 }

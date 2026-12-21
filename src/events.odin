@@ -364,10 +364,62 @@ lake_patch :: proc(c: int) -> ^Feature {
 }
 
 lake_near :: proc(x, z: f64) -> ^Feature {
-	if !in_slide(x, z) do return nil
+	if !in_slide(x, z) && !land.has_lakes do return nil
 	c := land_cell(x - LAND_CELL/2, z - LAND_CELL/2)
 	if c%land.n == land.n - 1 || c/land.n == land.n - 1 do return nil
 	return lake_patch(c)
+}
+
+// Register continental Macro lakes intersecting a tile from Macro spill sills, using trace=0
+// so every lake basin holds a flat water surface matching adjacent tiles seamlessly.
+continental_lakes_make :: proc(g: ^Grid) {
+	if g.lake_floor == nil do return
+	n := g.n
+	wet := make([]bool, n*n, context.temp_allocator)
+	any_wet := false
+	for c in 0..<n*n {
+		if !g.sea[c] && g.lake_floor[c] > NO_LAKE*0.5 && g.z[c] < g.lake_floor[c] {
+			wet[c], any_wet = true, true
+		}
+	}
+	if !any_wet do return
+	route(g, trace = 0)
+	group, sizes := patches(n, wet, 1)
+	if len(sizes) == 0 do return
+	for k in 0..<len(sizes) {
+		if sizes[k] < 4 || len(region.features) >= 254 do continue
+		level_sum, deepest, inflow := f64(0), f32(0), f32(0)
+		at := [2]f64{}
+		cells := 0
+		for c in 0..<n*n do if group[c] == i32(k) {
+			level_sum += f64(g.lake_floor[c])
+			cells += 1
+		}
+		if cells == 0 do continue
+		// Snap to the same block-aligned water level on every tile sharing this Macro lake.
+		level := math.floor(f32(level_sum/f64(cells)) - 0.55) + 0.55
+		feat_id := u8(len(region.features) + 1)
+		kept := 0
+		for c in 0..<n*n do if group[c] == i32(k) && g.z[c] < level {
+			land.lake[c] = feat_id
+			at += middle_of(g, c)
+			deepest = max(deepest, level - g.z[c])
+			inflow = max(inflow, g.area[c])
+			kept += 1
+		}
+		if kept == 0 do continue
+		at /= f64(kept)
+		reach: f32
+		for c in 0..<n*n do if land.lake[c] == feat_id {
+			reach = max(reach, f32(math.hypot(middle_of(g, c).x - at.x, middle_of(g, c).y - at.y)) + g.d/2)
+		}
+		f := Feature{
+			kind = .Lake, at = at, reach = reach, size = f32(kept)*g.d*g.d, level = level, age = 10_000, cause = -1,
+			measured = {{"its deepest, metres", deepest}, {"km² draining into it", inflow/1e6}, {"m³ of silt its streams have laid in it", 0}},
+		}
+		append(&region.features, f)
+		land.has_lakes = true
+	}
 }
 
 // Metres of slide debris at a point.
@@ -384,7 +436,12 @@ lakes_draw :: proc() {
 		return {f32(x), level, f32(z), 2 + depth}
 	}
 	D :: LAND_CELL/2
-	for z in 0..<land.n - 1 do for x in 0..<land.n - 1 {
+	lo, hi := 0, land.n - 1
+	if region.on_continent {
+		off := TILE_CROP/LAND_CELL
+		lo, hi = off, min(off + TILE_CORE/LAND_CELL, land.n - 1)
+	}
+	for z in lo..<hi do for x in lo..<hi {
 		c := z*land.n + x
 		lake := lake_patch(c)
 		if lake == nil do continue
@@ -420,6 +477,11 @@ feature_words :: proc(x, z: f64, h: f32) {
 		grade := f.measured[1].value
 		fmt.printfln("on what a stream lays at its mouth, %.0f m off: it drains %.2f km² and falls 1 in %.0f over its last 300 m to the sea, so its floods bring %s (Yamamoto's segments of Japan's rivers); its shore is %.2f open to the swell.",
 			math.hypot(x - f.at.x, z - f.at.y), f.measured[0].value, 1/max(grade, 1e-4), "blocks too large for the waves to move" if grade > BLOCKS_GRADE else "gravel" if grade > SAND_GRADE else "sand and silt", f.measured[2].value)
+	}
+	if f := lake_near(x, z); f != nil && f.cause < 0 {
+		level, under := f.level, h < f.level
+		fmt.printfln("%s a continental lake of %.1f ha whose water stands at %.1f m%s, draining %.1f km².",
+			"in" if under else "on the shore of", f.size/1e4, f.level, fmt.tprintf(", %.1f m deep here", level - h) if under else "", f.measured[1].value)
 	}
 	if !in_slide(x, z) do return
 	s := region.features[landslide.feature]
@@ -509,6 +571,8 @@ hollows_make :: proc() {
 	made: [Feature_Kind]int
 	first := len(region.features)
 	scores := make([]f32, len(g.order), context.temp_allocator)
+	margin := region.size/2 - 160
+	hs := hash_seed()
 	for row, kind in HOLLOWS do if len(row.host) > 0 {
 		H_Ctx :: struct { kind: Feature_Kind, windows: []Window, scores: []f32, dm: Fast_Div }
 		hctx := H_Ctx{kind = kind, windows = row.host, scores = scores, dm = fast_div_make(g.n)}
@@ -557,9 +621,19 @@ hollows_make :: proc() {
 		})
 		Spot :: struct { s: f32, c: i32 }
 		spots := make([dynamic]Spot, context.temp_allocator)
-		for s, i in scores do if s > 0.5 do append(&spots, Spot{s + 0.05*hash01(g.order[i], i32(kind), seed + 720), g.order[i]})
+		for s, i in scores do if s > 0.5 {
+			c := g.order[i]
+			if region.on_continent {
+				at := middle_of(g, int(c))
+				if abs(at.x) > margin || abs(at.y) > margin do continue
+				gx, gz := grid_world_cell(g, int(c))
+				append(&spots, Spot{s + 0.05*hash01(gx ~ (gz*31), i32(kind), hs + 720), c})
+			} else {
+				append(&spots, Spot{s + 0.05*hash01(c, i32(kind), seed + 720), c})
+			}
+		}
 		slice.sort_by(spots[:], proc(a, b: Spot) -> bool { return a.s > b.s })
-		most := int(math.round(math.lerp(row.most[0], row.most[1], hash01(i32(kind), 0, seed + 721))))
+		most := int(math.round(math.lerp(row.most[0], row.most[1], hash01(i32(kind), 0, hs + 721))))
 		next: for sp in spots {
 			if made[kind] >= most do break
 			at := middle_of(g, int(sp.c))
@@ -633,9 +707,11 @@ stack_at :: proc(x, z, cell: f64, ground: f32, under: Under) -> (h: f32, rubble:
 		u, v := f32(dx*p.along.x + dz*p.along.y)/(p.r*p.long + grow), f32(dz*p.along.x - dx*p.along.y)/(p.r/math.sqrt(p.long) + grow)
 		ragged := 0.25*fbm(x, z, f64(1.5*p.r), cell, 3, seed + 732)
 		top := p.top*(1 - 0.15*(1 + fbm(x, z, f64(p.r), cell, 2, seed + 733)))
+		beds, _, bed_idx := rock_stack_for(under)
 		for y := top; y > ground; y -= 1 {   // from the top down, the first bed that reaches out to here
-			n := rocks.bed[stack_index(y, under)]
-			wide := (0.6 + 0.5*MATERIALS[rocks.beds[n].kind if y >= under.roof else under.body].strength + 0.3*(hash01(i32(n), 0, seed + 734) - 0.5))*(1 + 0.7*(1 - y/p.top)*(1 - y/p.top))
+			n := bed_idx[stack_index(y, under)]
+			m := beds[n].kind if y >= under.roof && int(n) < len(beds) else under.body
+			wide := (0.6 + 0.5*MATERIALS[m].strength + 0.3*(hash01(i32(n), 0, seed + 734) - 0.5))*(1 + 0.7*(1 - y/p.top)*(1 - y/p.top))
 			if du, dv := u - 0.3*(hash01(i32(n), 1, seed + 734) - 0.5), v - 0.3*(hash01(i32(n), 2, seed + 734) - 0.5); math.sqrt(du*du + dv*dv)*(1 + ragged) < wide {
 				if y > h do h, rubble = y, false
 				break
@@ -743,10 +819,12 @@ hollow_carve :: proc(kind: Feature_Kind, c: int, at: [2]f64) -> bool {
 	draw :: proc(r: [2]f32, i, k: i32) -> f32 { return math.lerp(r[0], r[1], hash01(i, k, seed + 722)) }
 	reach, deep, high := draw(row.reach, i, 0), draw(row.deep, i, 1), draw(row.high, i, 2)
 	contrast, contact: f32
+	c_under := grid_under(g, c)
+	c_beds, _, c_bed_idx := rock_stack_for(c_under)
 	strong: int
 	if kind == .Shelter {
 		contrast, contact = contact_at(c)
-		strong = int(rocks.bed[stack_index(contact + 0.5, grid_under(g, c))])
+		strong = int(c_bed_idx[stack_index(contact + 0.5, c_under)])
 		// A more resistant cap lets a weak contact retreat farther into the face.
 		growth := smoothstep(0.25, 0.55, contrast)
 		reach *= 1 + 0.55*growth
@@ -805,11 +883,17 @@ hollow_carve :: proc(kind: Feature_Kind, c: int, at: [2]f64) -> bool {
 					span[k] = {i16(math.round(floor)), i16(math.round(roof)), top}
 					continue
 				}
-				floor, roof := cc.row_floor, cc.row_floor + cc.high*(1 + 0.25*fbm(x, z, 16, 1, 2, seed + 723))
+				hx, hz := hash_pos(x, z)
+				floor, roof := cc.row_floor, cc.row_floor + cc.high*(1 + 0.25*fbm(hx, hz, 16, 1, 2, hash_seed() + 723))
 				if cc.kind == .Shelter {   // its roof is the underside of the strong bed, wherever that lies here
+					_, local_floor, local_bed := rock_stack_for(gr.under)
+					if cc.strong >= len(local_floor) {
+						span[k][2], far[k] = i16(math.round(gr.h)), 1e9
+						continue
+					}
 					b := bed_base(cc.strong, gr.under)
-					y := math.floor(b + STACK_LO + rocks.floor[cc.strong]) - 1
-					for int(rocks.bed[clamp(int(y + 0.5 - b - STACK_LO), 0, STACK_LEN - 1)]) < cc.strong do y += 1
+					y := math.floor(b + STACK_LO + local_floor[cc.strong]) - 1
+					for int(local_bed[clamp(int(y + 0.5 - b - STACK_LO), 0, STACK_LEN - 1)]) < cc.strong do y += 1
 					floor, roof = y - cc.high, y
 					if gr.water != NO_WATER {
 						span[k][2] = i16(math.round(gr.h))
@@ -867,10 +951,11 @@ hollow_carve :: proc(kind: Feature_Kind, c: int, at: [2]f64) -> bool {
 		delete(h.span)
 		return false
 	}
+	strong_kind := c_beds[strong].kind if strong < len(c_beds) else rock_in(contact + 0.5, c_under, 0)
 	measured := #partial [Feature_Kind][3]Measure{
 		.Slide = {}, .Lake = {}, .Pond = {},
 		.Notch = {{"how open its shore is to the swell", land.swell[land_idx(c)]}, {"the steepness of the cliff, rise over run", land.slope[c]}, {"the strength of its rock", MATERIALS[rock_in(0, grid_under(g, c), 0)].strength}},
-		.Shelter = {{"how much stronger its roof's bed is than the bed under it", contrast}, {"the steepness of the face against what its rock holds", land.slope[c]/rocks.law[rocks.beds[strong].kind].limit}, {"metres to the sea", land.inland[c]}},
+		.Shelter = {{"how much stronger its roof's bed is than the bed under it", contrast}, {"the steepness of the face against what its rock holds", land.slope[c]/rocks.law[strong_kind].limit}, {"metres to the sea", land.inland[c]}},
 		.Cave = {{"the share of sea within 48 m of the headland", headland(c)}, {"how open its shore is to the swell", land.swell[land_idx(c)]}, {"metres between the cracks of its rock", MATERIALS[rock_in(0, grid_under(g, c), 0)].crack}},
 	}
 	append(&region.features, Feature{kind = kind, at = middle if kind == .Cave else at, reach = reach, size = carved, level = f32(row.floor) if kind != .Shelter else contact, age = region.history[len(region.history) - 1].years*region.history[len(region.history) - 1].steps if kind != .Shelter else 0, cause = -1, measured = measured[kind]})
@@ -920,6 +1005,18 @@ hollow_rock :: proc(x, y, z: i32) -> (rock, known: bool) {
 		s := h.span[(z - h.z0)*h.w + x - h.x0]
 		if s[2] == 0 && (region.features[h.feature].kind == .Karst || region.features[h.feature].kind == .Tube) do return false, false
 		return y < i32(s[2]) && (y < i32(s[0]) || y >= i32(s[1])), true
+	}
+	return false, false
+}
+
+// Same check in a specific Formed record using world coordinates, safe across tile borders.
+hollow_rock_in :: proc(f: ^Formed, wx, wy, wz: i32) -> (rock, known: bool) {
+	if f == nil do return false, false
+	x, z := wx - f.region.origin.x, wz - f.region.origin.y
+	for h in f.hollows do if x >= h.x0 && z >= h.z0 && x < h.x0 + h.w && z < h.z0 + h.w {
+		s := h.span[(z - h.z0)*h.w + x - h.x0]
+		if s[2] == 0 && (f.region.features[h.feature].kind == .Karst || f.region.features[h.feature].kind == .Tube) do return false, false
+		return wy < i32(s[2]) && (wy < i32(s[0]) || wy >= i32(s[1])), true
 	}
 	return false, false
 }

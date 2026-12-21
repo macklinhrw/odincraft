@@ -148,6 +148,35 @@ main :: proc() {
 		known_map(opt.known)
 		return
 	}
+	if opt.relief_grid != "" {
+		if !opt.has_over {
+			fmt.eprintln("--relief-grid needs --over=x,z on the mainland")
+			os.exit(2)
+		}
+		continent_form()
+		far_rivers_init()
+		// Same cell size and height as the 64 m flight ring, north first.
+		grid := make([]f32, 512*512)
+		defer delete(grid)
+		columns := new(Columns)
+		defer free(columns)
+		for z in 0..<512 do for x in 0..<512 {
+			p := opt.over + [2]f64{f64(x) - 255.5, f64(z) - 255.5}*64
+			grid[z*512 + x] = far_column(p.x, p.y, 64, 6, columns, 0)
+		}
+		if err := os.write_entire_file(opt.relief_grid, slice.to_bytes(grid)); err != nil {
+			fmt.eprintfln("cannot write %s (%v)", opt.relief_grid, err)
+			os.exit(1)
+		}
+		return
+	}
+	if opt.continent != "" || opt.continent_info {
+		continent_form()
+		fmt.printfln("continent cache: %s", continent_path())
+		continent_info()
+		if opt.continent != "" do continent_map(opt.continent, opt.overlay)
+		return
+	}
 	if opt.island < 0 || opt.island >= len(archipelago) {
 		fmt.eprintfln("no island %d: there are %d near the start, from 0", opt.island, len(archipelago))
 		os.exit(2)
@@ -203,17 +232,65 @@ main :: proc() {
 		return
 	}
 	if opt.has_why {
-		why_at(opt.why.x, opt.why.y)
+		if in_any_island(opt.why.x, opt.why.y) {
+			if f := island_at(opt.why.x, opt.why.y); f != nil && is_formed(f) do bind(f)
+			why_at(opt.why.x, opt.why.y)
+		} else {
+			continent_form()
+			if tk := tile_key_at(opt.why.x, opt.why.y); tile_has_land(tk.x, tk.y) {
+				tiles_warm(opt.why.x, opt.why.y, 0)
+				hold := region_acquire_at(opt.why.x, opt.why.y)
+				defer region_release(hold)
+				if hold.formed != nil {
+					bound(hold.formed)
+					why_at(opt.why.x, opt.why.y)
+					return
+				}
+			}
+			s := continent_ground(opt.why.x, opt.why.y)
+			fmt.printfln("at %.0f, %.0f: open ocean / continental shelf (%.1f m, %s)", opt.why.x, opt.why.y, s.h, PROVINCES[s.province].name)
+		}
 		return
 	}
-	early_waited := false
-	if opt.above && opt.place == 0 {
-		if island_at(opt.pos.x, opt.pos.z) != home {
-			islands_done(early, others[:soon])
-			early_waited = true
+	islands_done(early, others[:soon])
+	continent_form()
+	far_rivers_init()
+	fmt.printfln("continent: %dx%d at %.0f m cells (%s in %.2f s)", continent_world.n, continent_world.n, continent_world.cell, "loaded from cache" if continent_world.from_cache else "formed", continent_world.took)
+	if opt.mainland && !opt.has_pos && !opt.has_over {
+		if mx, mz, myaw, mok := mainland_start_spot(); mok {
+			tiles_warm(mx, mz, 0)   // only this tile can supply the bank
+			mpos := [3]f64{mx, math.round(f64(height_in_world(mx, mz, 1))) + 0.1, mz}
+			hold := region_acquire_at(mx, mz)
+			if hold.formed != nil {
+				bound(hold.formed)
+				sp, sy := mainland_find_start()
+				if sp.x >= region.core_lo.x && sp.x < region.core_hi.x && sp.z >= region.core_lo.y && sp.z < region.core_hi.y {
+					mpos, myaw = sp, sy
+				}
+			}
+			bind(home)
+			region_release(hold)
+			if opt.fly || opt.first || opt.has_look || opt.bench > 0 {
+				opt.pos, opt.has_pos = mpos, true
+				if !opt.has_look do opt.yaw = math.to_degrees(myaw)
+			} else {
+				opt.over, opt.has_over = mpos.xz, true
+				if !opt.has_turn do opt.turn, opt.has_turn = math.to_degrees(myaw), true
+			}
+			fmt.printfln("mainland start: %.1f, %.1f, %.1f (facing %.0f°)", mpos.x, mpos.y, mpos.z, math.to_degrees(myaw))
 		}
-		opt.pos.y += f64(height_in_world(opt.pos.x, opt.pos.z, 1))
 	}
+	// Synchronously warm nearby 16 m continental tiles when starting near the mainland (never on
+	// offshore islands or high-altitude >5 km overviews), before resolving `--above` ground height.
+	if opt.has_pos && !in_any_island(opt.pos.x, opt.pos.z) {
+		need_warm := (opt.above && opt.pos.y < 1500) || (!opt.above && opt.pos.y - f64(far_ground(opt.pos.x, opt.pos.z, 16)) < 1500)
+		if need_warm {
+			tiles_warm(opt.pos.x, opt.pos.z, (RADIUS + 2)*DETAIL_CHUNK)
+		}
+	} else if opt.has_over && opt.span <= 5000 && !in_any_island(opt.over.x, opt.over.y) {
+		tiles_warm(opt.over.x, opt.over.y, (RADIUS + 2)*DETAIL_CHUNK)
+	}
+	if opt.above && opt.place == 0 do opt.pos.y += f64(height_in_world(opt.pos.x, opt.pos.z, 1))
 	// With no day named, the first fair day from the March equinox on: a person looking at the
 	// land sees it in sunlight, and pictures taken on different days of work can be compared.
 	if !opt.has_day do for c, _ := weather_at(opt.day, opt.hour); c > FAIR && opt.day < 140; c, _ = weather_at(opt.day, opt.hour) do opt.day += 1
@@ -252,10 +329,6 @@ main :: proc() {
 	if opt.has_turn do a.yaw = math.to_radians(opt.turn)
 	init_centre := p.pos + [3]f64{0, p.eye, 0}
 	if !afoot {
-		if !early_waited && island_at(a.at.x, a.at.z) != home {
-			islands_done(early, others[:soon])
-			early_waited = true
-		}
 		a_tmp := a
 		ground := ground_top(a_tmp.at.x, a_tmp.at.z)
 		if a_tmp.follow do a_tmp.level = ground + HEADROOM
@@ -284,7 +357,6 @@ main :: proc() {
 	gpu_init(&g, window)
 	g.unseen = unseen
 	g.uncapped = opt.uncapped
-	if !early_waited do islands_done(early, others[:soon])
 	water_init(&w.water, g.dev)
 	water_set_flood(&w.water, w.flood)
 	w.water.coastal_swash_enabled = opt.surf
@@ -292,9 +364,12 @@ main :: proc() {
 	// Island bearings say where waves come from. Swash, spray and drifting foam travel away from it.
 	w.water.swell_dir = {-math.sin(swell_rad), math.cos(swell_rad)}
 	creatures_box_spray = false
+	tiles_start()
 
 	clock := Clock{speed = 2 if opt.pace == 4 else max(opt.pace - 1, 0), paused = opt.pace == 0}
-	late_started := soon >= len(others) || (opt.shot != "" && opt.after == 0 && opt.bench == 0)
+	// A still can see well beyond the synchronous island radius. Start
+	// the late queue too, or a visible ring could wait for it forever.
+	late_started := soon >= len(others)
 	hour := opt.hour
 	place := Mat.Stone
 	captured := false
@@ -491,7 +566,7 @@ main :: proc() {
 			if clear || p.fly do world_set(w, before.x, before.y, before.z, place)
 		}
 
-		// A requested screenshot waits until the world has finished loading.
+		// A requested screenshot waits until the world has finished loading (and tile water masks synced).
 		backlog := world_backlog(w) + water_backlog(&w.water)
 		idle_frames = idle_frames + 1 if backlog == 0 else 0
 		if !late_started && (idle_frames > 0 || seconds > 0.5) {
@@ -596,8 +671,17 @@ main :: proc() {
 			recent := intervals[title_from:]
 			at := p.pos if afoot else a.at
 			island := island_near(at.x, at.z)
-			bound(island)
-			near, far := place_near(at.x - f64(region.origin.x), at.z - f64(region.origin.y))
+			where_str := "continent"
+			if island != nil && off_island(island, at.x, at.z) <= 2000 {
+				bound(island)
+				near, far := place_near(at.x - f64(region.origin.x), at.z - f64(region.origin.y))
+				where_str = fmt.tprintf("island %d   %s", island.island.id, "" if near < 0 else fmt.tprintf("at %s", places[near].name) if far < GATHER else fmt.tprintf("%s %.1f km", places[near].name, far/1000))
+			} else if hold := region_acquire_at(at.x, at.z); hold.formed != nil {
+				bound(hold.formed)
+				near, far := place_near(at.x - f64(region.origin.x), at.z - f64(region.origin.y))
+				if near >= 0 do where_str = fmt.tprintf("continent   %s", fmt.tprintf("at %s", places[near].name) if far < GATHER else fmt.tprintf("%s %.1f km", places[near].name, far/1000))
+				region_release(hold)
+			}
 			speeds := SPEEDS
 			view := fmt.tprintf("%s%s", "flying" if p.fly else "walking", "" if captured else "   (click to look around)")
 			if !afoot {
@@ -605,9 +689,9 @@ main :: proc() {
 				if aiming do view = fmt.tprintf("%s   block %d %d %d %v", view, hit.x, hit.y, hit.z, block_made(w, hit))
 			}
 			sdl.SetWindowTitle(window, fmt.ctprintf(
-				"OdinCraft   %.0f fps   worst %.1f ms   %d k quads   %d loading   %.0f %.0f %.0f   island %d   %s   %02d:%02d   %s   %s",
+				"OdinCraft   %.0f fps   worst %.1f ms   %d k quads   %d loading   %.0f %.0f %.0f   %s   %02d:%02d   %s   %s",
 				f64(len(recent))/(seconds - title_at), slice.max(recent)*1000, g.quads_drawn/1000, backlog,
-				at.x, at.y, at.z, island.island.id, "" if near < 0 else fmt.tprintf("at %s", places[near].name) if far < GATHER else fmt.tprintf("%s %.1f km", places[near].name, far/1000),
+				at.x, at.y, at.z, where_str,
 				int(hour), int(hour*60)%60, "paused" if clock.paused else fmt.tprintf("x%.0f", speeds[clock.speed]), view,
 			))
 			title_at, title_from = seconds, len(intervals)
@@ -696,13 +780,99 @@ main :: proc() {
 	}
 	water_destroy(&w.water, g.dev)
 	world_destroy(w)
+	tiles_stop()
 }
 
 // No worker result, edited block, water surface or shadow still waiting
 // for another frame. The caller checks the worker and water backlogs.
 settled :: proc(w: ^World, shadows: ^Shadow_Cache) -> bool {
-	if w.behind || len(w.dirty) != 0 || w.water.mask_stale do return false
+	if w.behind || len(w.dirty) != 0 || w.water.mask_stale || tiles_gpu_pending() do return false
 	if shadows.day && shadows.current != {true, true, true, true} do return false
 	for c, i in w.water.chunks do if c != nil && w.water.stale[i] do return false
 	return true
+}
+
+// The mainland has no island landmark catalogue. Search the warmed river tile for a bank.
+mainland_find_start :: proc() -> (pos: [3]f64, yaw: f32) {
+	ox, oz := f64(region.origin.x), f64(region.origin.y)
+	spots := rivers.spots
+	if len(spots) == 0 {
+		spots = make([dynamic]Spot, context.temp_allocator)
+		g := land.grid
+		for ci in g.order do if c := int(ci); c%g.n%2 == 0 && c/g.n%2 == 0 && g.z[c] >= 12 && g.z[c] <= 30 {
+			at := middle_of(g, c)
+			append(&spots, Spot{{f32(at.x), g.z[c], f32(at.y)}, math.to_radians(land.facing[c]), {}, -land.inland[c]})
+		}
+	}
+	slice.sort_by(spots[:], proc(a, b: Spot) -> bool { return a.rank > b.rank })
+	trees: [dynamic]Tree
+	defer delete(trees)
+	// A single wet cell may be a puddle or standing water among reeds.
+	// Prefer a stretch of open channel with a clear bank to stand on.
+	best := 0
+	for allow_hidden in ([2]bool{false, true}) {
+		if best > 0 do return
+		if allow_hidden && !region.on_continent do break
+		for clear_of in ([2]f32{6, 3}) do for steep in ([2]f32{0.2, 1e9}) do for s in spots {
+			if s.p.y < (3 if region.on_continent else 12) || land.slope[land_cell(f64(s.p.x), f64(s.p.z))] > steep do continue
+			if region.on_continent {
+				wx, wz := f64(s.p.x) + ox, f64(s.p.z) + oz
+				if wx < region.core_lo.x + 64 || wx >= region.core_hi.x - 64 || wz < region.core_lo.y + 64 || wz >= region.core_hi.y - 64 do continue
+			}
+			clear(&trees)
+			trees_in(i32(s.p.x) - 6, i32(s.p.z) - 6, i32(s.p.x) + 6, i32(s.p.z) + 6, &trees, true)
+			near := false
+			for t in trees do near ||= max(abs(f32(t.x) - s.p.x), abs(f32(t.z) - s.p.z)) <= (clear_of if t.form <= .Between else clear_of/2)
+			if near do continue
+			x, z := math.floor(f64(s.p.x)) + 0.5, math.floor(f64(s.p.z)) + 0.5
+			foot := ground(x, z, 1)
+			if foot.water > foot.h do continue   // a bank a lake has drowned
+			hidden := false   // nor one where a plant or a rise in the three strides ahead fills the first view
+			look := [2]f64{math.sin(f64(s.yaw)), -math.cos(f64(s.yaw))}
+			bank := region.on_continent && len(rivers.spots) > 0 && !allow_hidden
+			d0, d1 := 0 if region.on_continent else 1, 6 if bank else 3
+			base := foot.h if bank else s.p.y
+			for d in d0..=d1 {
+				p := [2]f64{x, z} + f64(d)*look
+				if bank do p = {math.floor(p.x) + 0.5, math.floor(p.y) + 0.5}
+				at: Point
+				g, m, com := surface_at(p.x, p.y, 1, &at)
+				kind, ok := plant_at(&at, m, com)
+				hidden ||= g.h > base + 1.5 || ok && (GROUND_PLANTS[kind].tall || g.h > base + 0.5)
+				if hidden do break
+			}
+			if hidden && (steep < 1 || (region.on_continent && !allow_hidden)) do continue
+			if bank {
+				wet := 0
+				for d in ([6]f64{3, 5, 8, 12, 18, 26}) {
+					p := [2]f64{x, z} + d*look
+					g := ground(p.x, p.y, 1)
+					if g.h > base + 1.5 do break
+					if g.water > math.round(g.h) + 0.2 do wet += 1
+				}
+				if wet == 0 || 2*wet <= best do continue
+				// Tall plants can fill half the view from either side of
+				// the sightline even when its centre is clear.
+				score := 2*wet
+				for side in ([2]f64{-1, 1}) {
+					for d in 0..=3 {
+						p := [2]f64{x, z} + f64(d)*look + side*[2]f64{-look.y, look.x}
+						at: Point
+						g, m, com := surface_at(math.floor(p.x) + 0.5, math.floor(p.y) + 0.5, 1, &at)
+						kind, ok := plant_at(&at, m, com)
+						if g.h > base + 1.5 || ok && GROUND_PLANTS[kind].tall {
+							score -= 3
+							break
+						}
+					}
+				}
+				score = max(score, 1)
+				if score <= best do continue
+				best = score
+			}
+			pos, yaw = {x + ox, math.round(f64(foot.h)) + 0.1, z + oz}, s.yaw
+			if !bank || best == 12 do return
+		}
+	}
+	return {0.5 + ox, math.round(f64(height_at(0.5, 0.5, 1))) + 0.1, 0.5 + oz}, 0
 }

@@ -2570,8 +2570,6 @@ Spread_Task :: struct {
 @(private="file") founder_old_lim: f32
 @(private="file") founder_oldest: [8]f32
 @(private="file") founder_moved: [8]f64
-@(private="file") rflow_slump: f32
-@(private="file") rflow_moved: int
 
 // One step of the history.
 globe_step :: proc() {
@@ -2889,363 +2887,52 @@ globe_step :: proc() {
 			freshes := raw_data(g.fresh)
 			sanks := raw_data(g.sank)
 			centres := raw_data(g.centre)
-			cx_arr, cy_arr, cz_arr := raw_data(g.cx), raw_data(g.cy), raw_data(g.cz)
 			blocks := raw_data(g.block)
 			breach := raw_data(g.block_reach)
 			bounds := raw_data(g.bound)
 			nbrs := raw_data(g.nbr)
-			win := g.window
-			east := g.east
-			north := g.north
-			wx4, wy4, wz4 := simd.f32x4(win.x), simd.f32x4(win.y), simd.f32x4(win.z)
-			ex4, ey4, ez4 := simd.f32x4(east.x), simd.f32x4(east.y), simd.f32x4(east.z)
-			nx4, ny4, nz4 := simd.f32x4(north.x), simd.f32x4(north.y), simd.f32x4(north.z)
-			half_side := f32(REGION_SIDE/2)
-			zero4 := simd.f32x4(0)
-			planet4 := simd.f32x4(PLANET)
-			half4 := simd.f32x4(REGION_SIDE/2)
-			rkm4 := simd.f32x4(REGION_KM)
-			rn4 := simd.f32x4(REGION_N)
-			rn_i4 := simd.i32x4(REGION_N)
-			neg1_i4 := simd.i32x4(-1)
-			ALL4 :: bit_set[0..=3]{0, 1, 2, 3}
-			patch_cell_4 :: #force_inline proc(
-				bs: ^[9]simd.f32x4,
-				vx, vy, vz: simd.f32x4,
-				wx4, wy4, wz4, ex4, ey4, ez4, nx4, ny4, nz4, zero4, planet4, half4, rkm4, rn4: simd.f32x4,
-				rn_i4, neg1_i4: simd.i32x4,
-			) -> [4]i32 {
-				px := fmuladd4(bs[2], vz, fmuladd4(bs[1], vy, bs[0]*vx))
-				py := fmuladd4(bs[5], vz, fmuladd4(bs[4], vy, bs[3]*vx))
-				pz := fmuladd4(bs[8], vz, fmuladd4(bs[7], vy, bs[6]*vx))
-				d := (px*wx4 + py*wy4) + pz*wz4
-				if !all4(simd.lanes_gt(d, zero4)) {
-					pxa, pya, pza := simd.to_array(px), simd.to_array(py), simd.to_array(pz)
-					return {
-						i32(patch_cell({pxa[0], pya[0], pza[0]})),
-						i32(patch_cell({pxa[1], pya[1], pza[1]})),
-						i32(patch_cell({pxa[2], pya[2], pza[2]})),
-						i32(patch_cell({pxa[3], pya[3], pza[3]})),
-					}
-				}
-				qx := px/d - wx4
-				qy := py/d - wy4
-				qz := pz/d - wz4
-				u := (((qx*ex4 + qy*ey4) + qz*ez4)*planet4 + half4)/rkm4
-				v := (-((qx*nx4 + qy*ny4) + qz*nz4)*planet4 + half4)/rkm4
-				in_box := simd.lanes_ge(u, zero4) & simd.lanes_ge(v, zero4) & simd.lanes_lt(u, rn4) & simd.lanes_lt(v, rn4)
-				k := simd.i32x4(v)*rn_i4 + simd.i32x4(u)
-				return simd.to_array(simd.select(in_box, k, neg1_i4))
-			}
 			c := lo
 			for c < hi {
-				blk := blocks[c]
-				reach := breach[blk]
-				r0, r1 := reach[0], reach[1]
-				cnt := int(intrinsics.count_ones(r0)) + int(intrinsics.count_ones(r1))
-				if cnt == 1 {
-					p := int(intrinsics.count_trailing_zeros(r0)) if r0 != 0 else 64 + int(intrinsics.count_trailing_zeros(r1))
-					up := u8(p)
-					up4 := u32(up)*0x01010101
-					bs := &g.back_splat[p]
-					back := g.back_mat[p]
-					pq := g.plate_quat[p]
-					span_end := c
-					for span_end < hi && breach[blocks[span_end]] == reach do span_end += 1
-					for c + 4 <= span_end {
-						ks := patch_cell_4(bs, uload_f4(&cx_arr[c]), uload_f4(&cy_arr[c]), uload_f4(&cz_arr[c]),
-							wx4, wy4, wz4, ex4, ey4, ez4, nx4, ny4, nz4, zero4, planet4, half4, rkm4, rn4, rn_i4, neg1_i4)
-						k0, k1, k2, k3 := int(ks[0]), int(ks[1]), int(ks[2]), int(ks[3])
-						if k0 >= 0 && k1 >= 0 && k2 >= 0 && k3 >= 0 &&
-						   plates[k0] == up && plates[k1] == up && plates[k2] == up && plates[k3] == up {
-							ustore_u32(&nplates[c], up4)
-							if k1 == k0 + 1 && k2 == k0 + 2 && k3 == k0 + 3 {
-								ustore_u32(&nconts[c], uload_u32(&conts[k0]))
-								ustore_f4(&nthicks[c], uload_f4(&thicks[k0]))
-								ustore_f4(&nborns[c], uload_f4(&borns[k0]))
-								ustore_f4(&nlifts[c], uload_f4(&lifts[k0]))
-								ustore_u64(&nwents[c], uload_u64(&wents[k0]))
-							} else {
-								nconts[c], nconts[c + 1], nconts[c + 2], nconts[c + 3] = conts[k0], conts[k1], conts[k2], conts[k3]
-								nthicks[c], nthicks[c + 1], nthicks[c + 2], nthicks[c + 3] = thicks[k0], thicks[k1], thicks[k2], thicks[k3]
-								nborns[c], nborns[c + 1], nborns[c + 2], nborns[c + 3] = borns[k0], borns[k1], borns[k2], borns[k3]
-								nlifts[c], nlifts[c + 1], nlifts[c + 2], nlifts[c + 3] = lifts[k0], lifts[k1], lifts[k2], lifts[k3]
-								nwents[c], nwents[c + 1], nwents[c + 2], nwents[c + 3] = wents[k0], wents[k1], wents[k2], wents[k3]
-							}
-							nqs[c], nqs[c + 1], nqs[c + 2], nqs[c + 3] = pq*qs[k0], pq*qs[k1], pq*qs[k2], pq*qs[k3]
-							srcs[c], srcs[c + 1], srcs[c + 2], srcs[c + 3] = i32(k0), i32(k1), i32(k2), i32(k3)
-						} else {
-							for q in 0..<4 {
-								cq := c + q
-								kq := int(ks[q])
-								if kq >= 0 && plates[kq] == up {
-									nplates[cq] = up; nconts[cq] = conts[kq]; nthicks[cq] = thicks[kq]; nborns[cq] = borns[kq]
-									nqs[cq] = pq*qs[kq]; nlifts[cq] = lifts[kq]; nwents[cq] = wents[kq]; srcs[cq] = i32(kq)
-								} else if kq < 0 && p < MICRO {
-									if cr, ok := planet_crust(inflow[p].back*centres[cq], p); ok {
-										nplates[cq] = cr.plate; nconts[cq] = cr.cont; nthicks[cq] = cr.thick; nborns[cq] = cr.born
-										nqs[cq] = inflow[p].q*cr.q; nlifts[cq] = 0; nwents[cq] = 0; srcs[cq] = -2
-									} else {
-										nplates[cq] = 255; nconts[cq] = false; nthicks[cq] = 0; nborns[cq] = 0; nqs[cq] = {}; nlifts[cq] = 0; nwents[cq] = 0
-										srcs[cq] = -1; freshes[cq] = 255; append(gaps, i32(cq))
-									}
-								} else {
-									nplates[cq] = 255; nconts[cq] = false; nthicks[cq] = 0; nborns[cq] = 0; nqs[cq] = {}; nlifts[cq] = 0; nwents[cq] = 0
-									srcs[cq] = -1; freshes[cq] = 255; append(gaps, i32(cq))
-								}
-							}
-						}
-						c += 4
-					}
-					for c < span_end {
-						pt := back*centres[c]
-						d := linalg.dot(pt, win)
-						k := -1
-						if d > 0 {
-							q := pt/d - win
-							u := (linalg.dot(q, east)*PLANET + half_side)/REGION_KM
-							v := (-linalg.dot(q, north)*PLANET + half_side)/REGION_KM
-							if u >= 0 && v >= 0 && u < REGION_N && v < REGION_N do k = int(v)*REGION_N + int(u)
-						}
-						if k >= 0 && plates[k] == up {
-							nplates[c] = up; nconts[c] = conts[k]; nthicks[c] = thicks[k]; nborns[c] = borns[k]
-							nqs[c] = pq*qs[k]; nlifts[c] = lifts[k]; nwents[c] = wents[k]; srcs[c] = i32(k)
-						} else if k < 0 && p < MICRO {
-							if cr, ok := planet_crust(inflow[p].back*centres[c], p); ok {
-								nplates[c] = cr.plate; nconts[c] = cr.cont; nthicks[c] = cr.thick; nborns[c] = cr.born
-								nqs[c] = inflow[p].q*cr.q; nlifts[c] = 0; nwents[c] = 0; srcs[c] = -2
-							} else {
-								nplates[c] = 255; nconts[c] = false; nthicks[c] = 0; nborns[c] = 0; nqs[c] = {}; nlifts[c] = 0; nwents[c] = 0
-								srcs[c] = -1; freshes[c] = 255; append(gaps, i32(c))
-							}
-						} else {
-							nplates[c] = 255; nconts[c] = false; nthicks[c] = 0; nborns[c] = 0; nqs[c] = {}; nlifts[c] = 0; nwents[c] = 0
-							srcs[c] = -1; freshes[c] = 255; append(gaps, i32(c))
-						}
-						c += 1
-					}
-					continue
-				} else if cnt == 2 {
-					p0, p1: int
-					if r0 != 0 && r1 == 0 {
-						p0 = int(intrinsics.count_trailing_zeros(r0))
-						p1 = int(intrinsics.count_trailing_zeros(r0 & (r0 - 1)))
-					} else if r0 == 0 {
-						p0 = 64 + int(intrinsics.count_trailing_zeros(r1))
-						p1 = 64 + int(intrinsics.count_trailing_zeros(r1 & (r1 - 1)))
-					} else {
-						p0 = int(intrinsics.count_trailing_zeros(r0))
-						p1 = 64 + int(intrinsics.count_trailing_zeros(r1))
-					}
-					up0, up1 := u8(p0), u8(p1)
-					up0_4, up1_4 := u32(up0)*0x01010101, u32(up1)*0x01010101
-					bs0, bs1 := &g.back_splat[p0], &g.back_splat[p1]
-					pq0, pq1 := g.plate_quat[p0], g.plate_quat[p1]
-					span_end := c
-					for span_end < hi && breach[blocks[span_end]] == reach do span_end += 1
-					for c + 4 <= span_end {
-						vx := uload_f4(&cx_arr[c])
-						vy := uload_f4(&cy_arr[c])
-						vz := uload_f4(&cz_arr[c])
-						ka := patch_cell_4(bs0, vx, vy, vz, wx4, wy4, wz4, ex4, ey4, ez4, nx4, ny4, nz4, zero4, planet4, half4, rkm4, rn4, rn_i4, neg1_i4)
-						kb := patch_cell_4(bs1, vx, vy, vz, wx4, wy4, wz4, ex4, ey4, ez4, nx4, ny4, nz4, zero4, planet4, half4, rkm4, rn4, rn_i4, neg1_i4)
-						if ka[0] >= 0 && ka[1] >= 0 && ka[2] >= 0 && ka[3] >= 0 &&
-						   kb[0] >= 0 && kb[1] >= 0 && kb[2] >= 0 && kb[3] >= 0 {
-							a0, a1, a2, a3 := int(ka[0]), int(ka[1]), int(ka[2]), int(ka[3])
-							b0, b1, b2, b3 := int(kb[0]), int(kb[1]), int(kb[2]), int(kb[3])
-							ma := int(plates[a0] == up0) | (int(plates[a1] == up0) << 1) | (int(plates[a2] == up0) << 2) | (int(plates[a3] == up0) << 3)
-							mb := int(plates[b0] == up1) | (int(plates[b1] == up1) << 1) | (int(plates[b2] == up1) << 2) | (int(plates[b3] == up1) << 3)
-							if ma == 15 && mb == 0 {
-								ustore_u32(&nplates[c], up0_4)
-								if a1 == a0 + 1 && a2 == a0 + 2 && a3 == a0 + 3 {
-									ustore_u32(&nconts[c], uload_u32(&conts[a0]))
-									ustore_f4(&nthicks[c], uload_f4(&thicks[a0]))
-									ustore_f4(&nborns[c], uload_f4(&borns[a0]))
-									ustore_f4(&nlifts[c], uload_f4(&lifts[a0]))
-									ustore_u64(&nwents[c], uload_u64(&wents[a0]))
-								} else {
-									nconts[c], nconts[c + 1], nconts[c + 2], nconts[c + 3] = conts[a0], conts[a1], conts[a2], conts[a3]
-									nthicks[c], nthicks[c + 1], nthicks[c + 2], nthicks[c + 3] = thicks[a0], thicks[a1], thicks[a2], thicks[a3]
-									nborns[c], nborns[c + 1], nborns[c + 2], nborns[c + 3] = borns[a0], borns[a1], borns[a2], borns[a3]
-									nlifts[c], nlifts[c + 1], nlifts[c + 2], nlifts[c + 3] = lifts[a0], lifts[a1], lifts[a2], lifts[a3]
-									nwents[c], nwents[c + 1], nwents[c + 2], nwents[c + 3] = wents[a0], wents[a1], wents[a2], wents[a3]
-								}
-								nqs[c], nqs[c + 1], nqs[c + 2], nqs[c + 3] = pq0*qs[a0], pq0*qs[a1], pq0*qs[a2], pq0*qs[a3]
-								srcs[c], srcs[c + 1], srcs[c + 2], srcs[c + 3] = i32(a0), i32(a1), i32(a2), i32(a3)
-								c += 4
-								continue
-							} else if mb == 15 && ma == 0 {
-								ustore_u32(&nplates[c], up1_4)
-								if b1 == b0 + 1 && b2 == b0 + 2 && b3 == b0 + 3 {
-									ustore_u32(&nconts[c], uload_u32(&conts[b0]))
-									ustore_f4(&nthicks[c], uload_f4(&thicks[b0]))
-									ustore_f4(&nborns[c], uload_f4(&borns[b0]))
-									ustore_f4(&nlifts[c], uload_f4(&lifts[b0]))
-									ustore_u64(&nwents[c], uload_u64(&wents[b0]))
-								} else {
-									nconts[c], nconts[c + 1], nconts[c + 2], nconts[c + 3] = conts[b0], conts[b1], conts[b2], conts[b3]
-									nthicks[c], nthicks[c + 1], nthicks[c + 2], nthicks[c + 3] = thicks[b0], thicks[b1], thicks[b2], thicks[b3]
-									nborns[c], nborns[c + 1], nborns[c + 2], nborns[c + 3] = borns[b0], borns[b1], borns[b2], borns[b3]
-									nlifts[c], nlifts[c + 1], nlifts[c + 2], nlifts[c + 3] = lifts[b0], lifts[b1], lifts[b2], lifts[b3]
-									nwents[c], nwents[c + 1], nwents[c + 2], nwents[c + 3] = wents[b0], wents[b1], wents[b2], wents[b3]
-								}
-								nqs[c], nqs[c + 1], nqs[c + 2], nqs[c + 3] = pq1*qs[b0], pq1*qs[b1], pq1*qs[b2], pq1*qs[b3]
-								srcs[c], srcs[c + 1], srcs[c + 2], srcs[c + 3] = i32(b0), i32(b1), i32(b2), i32(b3)
-								c += 4
-								continue
-							}
-						}
-						// Resolve the 4 cells individually reusing precomputed ka, kb.
-						ps2 := [2]int{p0, p1}
-						for q in 0..<4 {
-							cq := c + q
-							xc := centres[cq]
-							ks2 := [2]int{int(ka[q]), int(kb[q])}
-							won, has, from := Crust{}, false, i32(-1)
-							sank_p := u8(255)
-							closing_done := false
-							stack: f32
-							for pi in 0..<2 {
-								p := ps2[pi]
-								k := ks2[pi]
-								cr: Crust
-								if k >= 0 {
-									if int(plates[k]) != p do continue
-									cr = {q = g.plate_quat[p]*qs[k], thick = thicks[k], born = borns[k], lift = lifts[k], plate = u8(p), cont = conts[k], went = wents[k]}
-								} else {
-									if p >= MICRO do continue
-									ok: bool
-									if cr, ok = planet_crust(inflow[p].back*xc, p); !ok do continue
-									cr.q = inflow[p].q*cr.q
-									k = -2
-								}
-								if !has {
-									won, has, from = cr, true, i32(k)
-								} else {
-									if !closing_done {
-										closing := bounds[cq] == 1
-										for n in nbrs[cq][:4] do closing ||= bounds[n] == 1
-										stack = STACK if closing else 0
-										closing_done = true
-									}
-									if overrides(cr, won) {
-										if !floats(won) do sank_p = won.plate
-										if accretes(cr, won) do cr.plate = won.plate
-										if floats(won) do cr.thick = min(cr.thick + stack*won.thick, 75)
-										won, from = cr, i32(k)
-									} else {
-										if !floats(cr) do sank_p = cr.plate
-										if accretes(won, cr) do won.plate = cr.plate
-										if floats(cr) do won.thick = min(won.thick + stack*cr.thick, 75)
-									}
-								}
-							}
-							if sank_p != 255 { sanks[cq] = sank_p; append(sank_cells, i32(cq)) }
-							srcs[cq] = from
-							if has {
-								nplates[cq] = won.plate; nconts[cq] = won.cont; nthicks[cq] = won.thick; nborns[cq] = won.born
-								nqs[cq] = won.q; nlifts[cq] = won.lift; nwents[cq] = won.went
-							} else {
-								nplates[cq] = 255; nconts[cq] = false; nthicks[cq] = 0; nborns[cq] = 0; nqs[cq] = {}; nlifts[cq] = 0; nwents[cq] = 0
-								freshes[cq] = 255; append(gaps, i32(cq))
-							}
-						}
-						c += 4
-					}
-					if c < span_end {
-						// Tail < 4 cells falls through to generic loop below.
-					} else {
-						continue
-					}
-				} else if cnt >= 3 && cnt <= 16 {
-					ps: [16]int
-					n_ps := 0
-					for half in 0..<2 do for bits := reach[half]; bits != 0; bits &= bits - 1 {
-						ps[n_ps] = half*64 + int(intrinsics.count_trailing_zeros(bits))
-						n_ps += 1
-					}
-					span_end := c
-					for span_end < hi && breach[blocks[span_end]] == reach do span_end += 1
-					ks_mat: [16][4]i32
-					for c + 4 <= span_end {
-						vx := uload_f4(&cx_arr[c])
-						vy := uload_f4(&cy_arr[c])
-						vz := uload_f4(&cz_arr[c])
-						for pi in 0..<n_ps {
-							ks_mat[pi] = patch_cell_4(&g.back_splat[ps[pi]], vx, vy, vz, wx4, wy4, wz4, ex4, ey4, ez4, nx4, ny4, nz4, zero4, planet4, half4, rkm4, rn4, rn_i4, neg1_i4)
-						}
-						for q in 0..<4 {
-							cq := c + q
-							xc := centres[cq]
-							won, has, from := Crust{}, false, i32(-1)
-							sank_p := u8(255)
-							closing_done := false
-							stack: f32
-							for pi in 0..<n_ps {
-								p := ps[pi]
-								k := int(ks_mat[pi][q])
-								cr: Crust
-								if k >= 0 {
-									if int(plates[k]) != p do continue
-									cr = {q = g.plate_quat[p]*qs[k], thick = thicks[k], born = borns[k], lift = lifts[k], plate = u8(p), cont = conts[k], went = wents[k]}
-								} else {
-									if p >= MICRO do continue
-									ok: bool
-									if cr, ok = planet_crust(inflow[p].back*xc, p); !ok do continue
-									cr.q = inflow[p].q*cr.q
-									k = -2
-								}
-								if !has {
-									won, has, from = cr, true, i32(k)
-								} else {
-									if !closing_done {
-										closing := bounds[cq] == 1
-										for n in nbrs[cq][:4] do closing ||= bounds[n] == 1
-										stack = STACK if closing else 0
-										closing_done = true
-									}
-									if overrides(cr, won) {
-										if !floats(won) do sank_p = won.plate
-										if accretes(cr, won) do cr.plate = won.plate
-										if floats(won) do cr.thick = min(cr.thick + stack*won.thick, 75)
-										won, from = cr, i32(k)
-									} else {
-										if !floats(cr) do sank_p = cr.plate
-										if accretes(won, cr) do won.plate = cr.plate
-										if floats(cr) do won.thick = min(won.thick + stack*cr.thick, 75)
-									}
-								}
-							}
-							if sank_p != 255 { sanks[cq] = sank_p; append(sank_cells, i32(cq)) }
-							srcs[cq] = from
-							if has {
-								nplates[cq] = won.plate; nconts[cq] = won.cont; nthicks[cq] = won.thick; nborns[cq] = won.born
-								nqs[cq] = won.q; nlifts[cq] = won.lift; nwents[cq] = won.went
-							} else {
-								nplates[cq] = 255; nconts[cq] = false; nthicks[cq] = 0; nborns[cq] = 0; nqs[cq] = {}; nlifts[cq] = 0; nwents[cq] = 0
-								freshes[cq] = 255; append(gaps, i32(cq))
-							}
-						}
-						c += 4
-					}
-					if c < span_end {
-						// Tail < 4 cells falls through to generic loop below.
-					} else {
-						continue
-					}
-				}
+				reach := breach[blocks[c]]
 				xc := centres[c]
 				won, has, from := Crust{}, false, i32(-1)
 				sank_p := u8(255)
-				closing_done := false
-				stack: f32
+				closing := bounds[c] == 1
+				for n in nbrs[c][:4] do closing ||= bounds[n] == 1
+				stack := f32(0.35) if closing else 0
 				for half in 0..<2 do for bits := reach[half]; bits != 0; bits &= bits - 1 {
 					p := half*64 + int(intrinsics.count_trailing_zeros(bits))
-					k := patch_cell(g.back_mat[p]*xc)
+					u, v, inside := patch_uv(g.back_mat[p]*xc)
+					k: int
 					cr: Crust
-					if k >= 0 {
+					if inside {
+						k = clamp(int(math.floor(v + 0.5)), 0, REGION_N - 1)*REGION_N + clamp(int(math.floor(u + 0.5)), 0, REGION_N - 1)
 						if int(plates[k]) != p do continue
 						cr = {q = g.plate_quat[p]*qs[k], thick = thicks[k], born = borns[k], lift = lifts[k], plate = u8(p), cont = conts[k], went = wents[k]}
+						// Semi-Lagrangian bilinear advection across matching crust on the same plate,
+						// avoiding 6 km grid staircasing as mountains and margins move over 40 steps.
+						i0, j0 := clamp(int(math.floor(u)), 0, REGION_N - 2), clamp(int(math.floor(v)), 0, REGION_N - 2)
+						fx, fy := clamp(u - f32(i0), 0, 1), clamp(v - f32(j0), 0, 1)
+						cs := [4]int{j0*REGION_N + i0, j0*REGION_N + i0 + 1, (j0 + 1)*REGION_N + i0, (j0 + 1)*REGION_N + i0 + 1}
+						ws := [4]f32{(1 - fx)*(1 - fy), fx*(1 - fy), (1 - fx)*fy, fx*fy}
+						thick, born, lift, wsum: f32
+						max_went := cr.went
+						for m, idx in cs do if int(plates[m]) == p && conts[m] == cr.cont {
+							thick += ws[idx]*thicks[m]
+							born += ws[idx]*borns[m]
+							lift += ws[idx]*lifts[m]
+							wsum += ws[idx]
+							if closing && wents[m] > max_went do max_went = wents[m]
+						}
+						if wsum > 0 {
+							cr.thick, cr.born, cr.lift = thick/wsum, born/wsum, lift/wsum
+						}
+						// Carry slab depth across immediately adjacent migrating trench cells so a smoothly
+						// curving trench never resets to zero and fractures into circular arc artifacts.
+						if closing {
+							for nb in g.nbr[k][:4] do if int(plates[nb]) == p && wents[nb] > max_went do max_went = wents[nb]
+							cr.went = max_went
+						}
 					} else {   // into a regional history from the planet round it, as the planet stood when the planet's step began
 						if p >= MICRO do continue
 						ok: bool
@@ -3256,21 +2943,15 @@ globe_step :: proc() {
 					if !has {
 						won, has, from = cr, true, i32(k)
 					} else {
-						if !closing_done {
-							closing := bounds[c] == 1
-							for n in nbrs[c][:4] do closing ||= bounds[n] == 1
-							stack = STACK if closing else 0
-							closing_done = true
-						}
 						if overrides(cr, won) {
 							if !floats(won) do sank_p = won.plate
 							if accretes(cr, won) do cr.plate = won.plate
-							if floats(won) do cr.thick = min(cr.thick + stack*won.thick, 75)
+							if floats(won) do cr.thick = min(cr.thick + stack*won.thick, 58)
 							won, from = cr, i32(k)
 						} else {
 							if !floats(cr) do sank_p = cr.plate
 							if accretes(won, cr) do won.plate = cr.plate
-							if floats(cr) do won.thick = min(won.thick + stack*cr.thick, 75)
+							if floats(cr) do won.thick = min(won.thick + stack*cr.thick, 58)
 						}
 					}
 				}
@@ -3604,7 +3285,7 @@ globe_step :: proc() {
 				g.next_q_id[c] = u16(qid)
 			}
 			freshes[c] = upass
-			spreading := pass > 1 || bounds[c] == 2
+			spreading := (pass > 3 if is_patch else pass > 1) || bounds[c] == 2
 			if !spreading {
 				if nb8_reg {
 					spreading = bounds[c + 1] == 2 || bounds[c - 1] == 2 || bounds[c + GLOBE_N] == 2 || bounds[c - GLOBE_N] == 2 ||
@@ -3613,20 +3294,27 @@ globe_step :: proc() {
 					for nb in nbrs[c] do spreading ||= bounds[nb] == 2
 				}
 			}
-			if !spreading do for k in nb4 do if freshes[k] == 0 && nplates[k] == bp {
+			if !spreading && is_patch {
+				thick, born, lift, total, cont: f32
+				for k in nbrs[c] do if freshes[k] < upass && nplates[k] == bp {
+					if total == 0 do g.next_q[c], g.next_went[c], g.src[c] = g.next_q[k], g.next_went[k], g.src[k]
+					thick += nthicks[k]
+					born += nborns[k]
+					lift += g.next_lift[k]
+					total += 1
+					if nconts[k] do cont += 1
+				}
+				if total > 0 {
+					nthicks[c], nborns[c], g.next_lift[c] = thick/total, born/total, lift/total
+					nconts[c] = cont >= 0.5*total
+				}
+			} else if !spreading do for k in nb4 do if freshes[k] == 0 && nplates[k] == bp {
 				nthicks[c] = nthicks[k]
 				nborns[c] = nborns[k]
 				nplates[c] = nplates[k]
 				nconts[c] = nconts[k]
-				if is_patch {
-					g.next_q[c] = g.next_q[k]
-					g.next_lift[c] = g.next_lift[k]
-					g.next_went[c] = g.next_went[k]
-					g.src[c] = g.src[k]
-				} else {
-					g.next_q_id[c] = g.next_q_id[k]
-					if rec do g.src[c] = g.src[k]
-				}
+				g.next_q_id[c] = g.next_q_id[k]
+				if rec do g.src[c] = g.src[k]
 				break
 			}
 		}
@@ -3871,6 +3559,25 @@ globe_step :: proc() {
 			}
 		})
 	}
+	// A regional cell that switched plates takes its new neighbours'
+	// crust. Only read cells that retained their plate during rounding.
+	if g.patch {
+		for np, c in g.plate do if np != g.next_plate[c] {
+			thick, born, lift, total, cont: f32
+			for n in g.nbr[c] do if g.next_plate[n] == np && g.plate[n] == np {
+				if total == 0 do g.next_q[c], g.next_went[c] = g.next_q[n], g.next_went[n]
+				thick += g.next_thick[n]
+				born += g.next_born[n]
+				lift += g.next_lift[n]
+				total += 1
+				if g.next_cont[n] do cont += 1
+			}
+			if total > 0 {
+				g.next_thick[c], g.next_born[c], g.next_lift[c] = thick/total, born/total, lift/total
+				g.next_cont[c] = cont >= 0.5*total
+			}
+		}
+	}
 	// Swap SoA crust buffers (g.plate already holds the smoothed new plates!).
 	g.cont, g.next_cont = g.next_cont, g.cont
 	g.thick, g.next_thick = g.next_thick, g.thick
@@ -4061,7 +3768,7 @@ globe_step :: proc() {
 						rel := va - velocity(int(pb), x)
 						speed := linalg.length(rel)
 						closing := linalg.dot(rel, dir)
-						kind: u8 = 0 if speed < 3 else 1 if closing > (0.2 if was == 1 else 0.5)*speed else 2 if closing < -0.5*speed else 3
+						kind: u8 = 0 if speed < 3 else 1 if closing > (0.15 if was == 1 else (0.35 if g.patch else 0.5))*speed else 2 if closing < -0.5*speed else 3
 						if kind != 0 && (bounds[c] == 0 || kind < bounds[c]) do bounds[c] = kind
 						bcont := conts[n]
 						bthick := thicks[n]
@@ -4789,8 +4496,8 @@ globe_step :: proc() {
 						#unroll for m in 0..<4 {
 							cm := c + m
 							h := ha[m]
-							if sv := sdf[cm]; sv.tag >= svis_sh && sv.dist < 150 do h -= 2500*(1 - sv.dist/150)
-							if pv := pdf[cm]; pv.tag >= pvis_sh && pv.dist < 400 do h += 900*(1 - pv.dist/400)
+							if sv := sdf[cm]; sv.tag >= svis_sh && sv.dist < 150 do h -= 2500*smoothstep(150, 0, sv.dist)
+							if pv := pdf[cm]; pv.tag >= pvis_sh && pv.dist < 400 do h += 900*smoothstep(400, 0, pv.dist)
 							if fdf[cm].tag < fvis_sh && lifts[cm] == 0 {
 								s := srcs[cm]
 								roses[cm] = (h - sea - befores[s])/dt if s >= 0 else 0
@@ -4837,8 +4544,8 @@ globe_step :: proc() {
 							#unroll for m in 0..<4 {
 								cm := c + m
 								h := ha[m]
-								if sv := sdf[cm]; sv.tag >= svis_sh && sv.dist < 150 do h -= 2500*(1 - sv.dist/150)
-								if pv := pdf[cm]; pv.tag >= pvis_sh && pv.dist < 400 do h += 900*(1 - pv.dist/400)
+								if sv := sdf[cm]; sv.tag >= svis_sh && sv.dist < 150 do h -= 2500*smoothstep(150, 0, sv.dist)
+								if pv := pdf[cm]; pv.tag >= pvis_sh && pv.dist < 400 do h += 900*smoothstep(400, 0, pv.dist)
 								if fdf[cm].tag < fvis_sh && lifts[cm] == 0 {
 									s := srcs[cm]
 									roses[cm] = (h - sea - befores[s])/dt if s >= 0 else 0
@@ -4863,8 +4570,8 @@ globe_step :: proc() {
 					depth := 2600 + 365*math.sqrt(a) if a < 20 else ocean_depth_ge20(a, half_d, cache)
 					h = -depth + (th - 7)*217
 				}
-				if sv := sdf[c]; sv.tag >= svis_sh && sv.dist < 150 do h -= 2500*(1 - sv.dist/150)
-				if pv := pdf[c]; pv.tag >= pvis_sh && pv.dist < 400 do h += 900*(1 - pv.dist/400)
+				if sv := sdf[c]; sv.tag >= svis_sh && sv.dist < 150 do h -= 2500*smoothstep(150, 0, sv.dist)
+				if pv := pdf[c]; pv.tag >= pvis_sh && pv.dist < 400 do h += 900*smoothstep(400, 0, pv.dist)
 				if fdf[c].tag < fvis_sh && lifts[c] == 0 {
 					s := srcs[c]
 					roses[c] = (h - sea - befores[s])/dt if s >= 0 else 0
@@ -5133,46 +4840,11 @@ globe_step :: proc() {
 			g := globe
 			sea := g.sea
 			dt := g.dt
-			hs := raw_data(g.h)
-			thicks := raw_data(g.thick)
-			conts := raw_data(g.cont)
-			plates := raw_data(g.plate)
-			nbrs := raw_data(g.nbr)
-			worns := raw_data(g.worn)
-			flows := raw_data(g.flow)
-			slump := SLUMP*g.cell_km/CELL_KM
-			sea4 := simd.f32x4(sea)
-			low4 := simd.f32x4(LOWLAND)
-			zero4 := simd.f32x4(0)
-			ALL4 :: bit_set[0..=3]{0, 1, 2, 3}
-			c := lo
-			for c < hi {
-				if c + 4 <= hi && uload_u32(&conts[c]) == 0 {
-					over4 := uload_f4(&hs[c]) - sea4
-					if all4(simd.lanes_le(over4, low4)) {
-						ustore_f4(&worns[c], zero4)
-						ustore_f4(&flows[c], zero4)
-						c += 4
-						continue
-					}
-				}
+			for c in lo..<hi {
 				w: f32
-				if over := hs[c] - sea; over > LOWLAND do w = min((over - LOWLAND)/152*dt/WEAR*min(1, over/1500), thicks[c] - 7)
-				worns[c] = w
-				f: f32
-				if conts[c] {
-					pc := plates[c]
-					tc := thicks[c]
-					nb := nbrs[c]
-					#unroll for j in 0..<4 {
-						n := nb[j]
-						if plates[n] == pc && conts[n] {
-							if d := thicks[n] - tc; d > slump { f += FLOW*(d - slump) } else if d < -slump { f += FLOW*(d + slump) }
-						}
-					}
-				}
-				flows[c] = f
-				c += 1
+				if over := g.h[c] - sea; over > LOWLAND do w = min((over - LOWLAND)/152*dt/WEAR*min(1, over/1500), g.thick[c] - 7)
+				g.worn[c] = w
+				g.flow[c] = regional_flow(g, c)
 			}
 			}
 		})
@@ -5202,108 +4874,25 @@ globe_step :: proc() {
 			}
 		})
 		// A regional history's finer cells spread thickened crust as often as it takes to spread it as far.
-		// Parallel 4-wide SIMD grid pass (8 parts, zero cont_cells list, early exit when converged).
-		extra := int(math.round(CELL_KM*CELL_KM/DT/(g.cell_km*g.cell_km/g.dt))) - 1
-		if extra > 0 {
-			rflow_slump = SLUMP*g.cell_km/CELL_KM
-			for _ in 0..<extra {
-				rflow_moved = 0
-				crew_run_dyn(g.n_cells, proc(id, lo, hi: int) {
-					#no_bounds_check {
-					g := globe
-					slump := rflow_slump
-					plates := raw_data(g.plate)
-					conts := raw_data(g.cont)
-					nbrs := raw_data(g.nbr)
-					src := raw_data(g.thick)
-					dst := raw_data(g.next_thick)
-					slump4 := simd.f32x4(slump)
-					neg_slump4 := simd.f32x4(-slump)
-					flow4 := simd.f32x4(FLOW)
-					zero4 := simd.f32x4(0)
-					ALL4 :: bit_set[0..=3]{0, 1, 2, 3}
-					moved := false
-					c := lo
-					for c < hi {
-						if c + 16 <= hi && (uload_u64(&conts[c]) | uload_u64(&conts[c + 8])) == 0 {
-							ustore_f4(&dst[c], uload_f4(&src[c]))
-							ustore_f4(&dst[c + 4], uload_f4(&src[c + 4]))
-							ustore_f4(&dst[c + 8], uload_f4(&src[c + 8]))
-							ustore_f4(&dst[c + 12], uload_f4(&src[c + 12]))
-							c += 16
-							continue
-						}
-						if c + 4 <= hi {
-							cb4 := uload_u32(&conts[c])
-							if cb4 == 0 {
-								ustore_f4(&dst[c], uload_f4(&src[c]))
-								c += 4
-								continue
-							} else if cb4 == 0x01010101 {
-								j := c/REGION_N
-								i := c - j*REGION_N
-								if j >= 1 && j <= REGION_N - 2 && i >= 1 && i <= REGION_N - 5 {
-									tc4 := uload_f4(&src[c])
-									d0 := uload_f4(&src[c + 1]) - tc4
-									d1 := uload_f4(&src[c - 1]) - tc4
-									d2 := uload_f4(&src[c + REGION_N]) - tc4
-									d3 := uload_f4(&src[c - REGION_N]) - tc4
-									flat := simd.lanes_le(simd_abs4(d0), slump4) &
-									        simd.lanes_le(simd_abs4(d1), slump4) &
-									        simd.lanes_le(simd_abs4(d2), slump4) &
-									        simd.lanes_le(simd_abs4(d3), slump4)
-									if all4(flat) {
-										ustore_f4(&dst[c], tc4)
-										c += 4
-										continue
-									}
-									pc4 := u32(plates[c])*0x01010101
-									if uload_u32(&plates[c]) == pc4 && uload_u32(&plates[c - 1]) == pc4 && uload_u32(&plates[c + 1]) == pc4 &&
-									   uload_u32(&plates[c - REGION_N]) == pc4 && uload_u32(&plates[c + REGION_N]) == pc4 &&
-									   uload_u32(&conts[c - 1]) == 0x01010101 && uload_u32(&conts[c + 1]) == 0x01010101 &&
-									   uload_u32(&conts[c - REGION_N]) == 0x01010101 && uload_u32(&conts[c + REGION_N]) == 0x01010101 {
-										f4 := simd.select(simd.lanes_gt(d0, slump4), flow4*(d0 - slump4), simd.select(simd.lanes_lt(d0, neg_slump4), flow4*(d0 + slump4), zero4))
-										f4 += simd.select(simd.lanes_gt(d1, slump4), flow4*(d1 - slump4), simd.select(simd.lanes_lt(d1, neg_slump4), flow4*(d1 + slump4), zero4))
-										f4 += simd.select(simd.lanes_gt(d2, slump4), flow4*(d2 - slump4), simd.select(simd.lanes_lt(d2, neg_slump4), flow4*(d2 + slump4), zero4))
-										f4 += simd.select(simd.lanes_gt(d3, slump4), flow4*(d3 - slump4), simd.select(simd.lanes_lt(d3, neg_slump4), flow4*(d3 + slump4), zero4))
-										ustore_f4(&dst[c], tc4 + f4)
-										moved = true
-										c += 4
-										continue
-									}
-								}
-							}
-						}
-						tc := src[c]
-						if !conts[c] {
-							dst[c] = tc
-							c += 1
-							continue
-						}
-						pc := plates[c]
-						nb := nbrs[c]
-						f: f32
-						#unroll for j in 0..<4 {
-							n := nb[j]
-							if plates[n] == pc && conts[n] {
-								if d := src[n] - tc; d > slump { f += FLOW*(d - slump) } else if d < -slump { f += FLOW*(d + slump) }
-							}
-						}
-						if f != 0 {
-							dst[c] = tc + f
-							moved = true
-						} else {
-							dst[c] = tc
-						}
-						c += 1
-					}
-					if moved do sync.atomic_store_explicit(&rflow_moved, 1, .Relaxed)
-					}
-				})
-				g.thick, g.next_thick = g.next_thick, g.thick
-				if rflow_moved == 0 do break
-			}
+		for _ in 1..<int(math.round(CELL_KM*CELL_KM/DT/(g.cell_km*g.cell_km/g.dt))) {
+			crew_run_dyn(g.n_cells, proc(id, lo, hi: int) {
+				g := globe
+				for c in lo..<hi do g.next_thick[c] = g.thick[c] + regional_flow(g, c)
+			})
+			g.thick, g.next_thick = g.next_thick, g.thick
 		}
+		// Recompute the land surface after the last spreading pass.
+		crew_run_dyn(g.n_cells, proc(id, lo, hi: int) {
+			g := globe
+			slab := u32(g.exp_gen[.Slab]*4) << SPREAD_SHIFT
+			spot := u32(g.exp_gen[.Spot]*4) << SPREAD_SHIFT
+			for c in lo..<hi {
+				h := float_height({thick = g.thick[c], born = g.born[c], cont = g.cont[c]}, g.t)
+				if d := g.df[.Slab][c]; d.tag >= slab && d.dist < 150 do h -= 2500*smoothstep(150, 0, d.dist)
+				if d := g.df[.Spot][c]; d.tag >= spot && d.dist < 400 do h += 900*smoothstep(400, 0, d.dist)
+				g.h[c] = h + g.lift[c]
+			}
+		})
 	} else {
 		// Pass 1 (parallel): 4-wide SIMD ocean/continent wear & flow writing directly to g.next_thick;
 		// coastal cliff cells write worns[k] = w and mark 64-cell sea_bits for parallel Pass 2 deposits!
@@ -5693,16 +5282,18 @@ globe_step :: proc() {
 
 // Continental crust thicker than its neighbour on the same plate by more than SLUMP km over a cell of
 // the planet's size spreads into it, FLOW of the excess a step: km it takes from its neighbours.
-flow :: #force_inline proc(c: int) -> (f: f32) {
-	g := globe
-	if !g.cont[c] do return
+regional_flow :: #force_inline proc(g: ^Globe, c: int) -> (f: f32) {
+	if !floats_at(g, c) do return
 	slump := SLUMP*g.cell_km/CELL_KM
-	pc := g.plate[c]
-	tc := g.thick[c]
-	for n in g.nbr[c][:4] {
-		if g.plate[n] == pc && g.cont[n] {
-			if d := g.thick[n] - tc; abs(d) > slump do f += FLOW*(d - math.sign(d)*slump)
-		}
+	// Spread crust across a suture as well as along it, with diagonal
+	// neighbours carrying half the weight of the cardinal neighbours.
+	for n, i in g.nbr[c] {
+		if !floats_at(g, int(n)) do continue
+		w := f32(2.0/3.0) if i < 4 else f32(1.0/3.0)
+		if g.plate[n] != g.plate[c] do w *= 0.90
+		d := g.thick[n] - g.thick[c]
+		excess := d - math.sign(d)*slump if abs(d) > slump else 0
+		f += w*FLOW*(0.88*excess + 0.09*d)
 	}
 	return
 }
@@ -6831,11 +6422,11 @@ window_choose :: proc() {
 	}
 	bins: [LON_BINS][dynamic][3]f32
 	for &b in bins do b = make([dynamic][3]f32, context.temp_allocator)
-	for v in g.volcanoes do if !v.gone && v.top > 0 && v.at.z >= 0.25 && v.at.z <= 0.72 {
+	for v in g.volcanoes do if !v.gone && v.top > 0 && g.h[cube_cell(v.at)] <= g.sea && v.at.z >= 0.25 && v.at.z <= 0.72 {
 		append(&bins[lon_bin(v.at)], v.at)
 	}
 	for b in 0..<LON_BINS do window_top_bins[b] = bins[b][:]
-	n_cands := (GLOBE_CELLS + 2)/3
+	n_cands := GLOBE_CELLS/2
 	crew_run_dyn(n_cands, proc(id, lo, hi: int) {
 		g := globe
 		best: f32 = -1e9
@@ -6847,13 +6438,13 @@ window_choose :: proc() {
 			return clamp(int(a*(LON_BINS/(2*math.PI))), 0, LON_BINS - 1)
 		}
 		for idx in lo..<hi {
-			c := idx*3
+			c := idx*2
 			x := g.centre[c]
 			if x.z < 0.342 || x.z > 0.643 do continue
 			lat := math.to_degrees(math.asin(x.z))
 			if lat < 20 || lat > 40 do continue
 			e, n := east_north(x)
-			land, cont, arc, spot: f32
+			land, core_land, rim_sea, high, cont, arc, arc_sea, arc_mid, spot: f32
 			fvis_sh := u32(g.exp_gen[.Front]*4) << SPREAD_SHIFT
 			svis_sh := u32(g.exp_gen[.Spot]*4) << SPREAD_SHIFT
 			fdf := g.df[.Front]
@@ -6861,10 +6452,24 @@ window_choose :: proc() {
 			for j in 0..<7 do for i in 0..<7 {
 				p := linalg.normalize(x + ((f32(i) - 3)*e - (f32(j) - 3)*n)*f32(WINDOW/6/PLANET))
 				k := cube_cell(p)
-				if g.h[k] > g.sea do land += 1.0/49
+				over := g.h[k] - g.sea
+				is_land := over > 0
+				if is_land do land += 1.0/49
+				in_core := i >= 1 && i <= 5 && j >= 1 && j <= 5
+				in_mid := i >= 2 && i <= 4 && j >= 2 && j <= 4
+				if in_core {
+					if is_land do core_land += 1.0/25
+					if fdf[k].tag >= fvis_sh && abs(fdf[k].dist) < 120 {
+						arc = 1
+						if !is_land do arc_sea = 1
+						if in_mid do arc_mid = 1
+					}
+					if sdf[k].tag >= svis_sh && sdf[k].dist < 300 do spot = 1
+				} else {
+					if !is_land do rim_sea += 1.0/24
+				}
+				if over > 1100 && g.cont[k] do high += 1.0/49
 				if g.cont[k] do cont += 1.0/49
-				if fv := fdf[k]; fv.tag >= fvis_sh && abs(fv.dist) < 100 do arc = 1
-				if sv := sdf[k]; sv.tag >= svis_sh && sv.dist < 300 do spot = 1
 			}
 			islands: f32
 			lb := lon_bin(x)
@@ -6872,10 +6477,10 @@ window_choose :: proc() {
 				b := (lb + db + LON_BINS)%LON_BINS
 				for v in window_top_bins[b] {
 					diff := v - x
-					if diff.x*diff.x + diff.y*diff.y + diff.z*diff.z < rad2_hi && km(v, x) < WINDOW/2 do islands += 1
+					if diff.x*diff.x + diff.y*diff.y + diff.z*diff.z < rad2_hi && km(v, x) < 360 do islands += 1
 				}
 			}
-			score := -4*abs(land - 0.3) + min(islands, 20)/4 + 2*arc + 0.5*spot + (1 if cont > 0.1 else 0)
+			score := -3.6*abs(land - 0.40) - 2.6*abs(core_land - 0.48) + 2.4*rim_sea + min(high*6, 1.5) + min(islands, 16)*0.28 + 1.2*arc + 1.0*arc_sea + 0.8*arc_mid + 0.6*spot + (1.2 if cont > 0.22 else 0)
 			if score > best do best, best_c = score, c
 		}
 		crew.dyn[id].best_score = best
@@ -7061,6 +6666,16 @@ toward :: proc(c: int, plate: u8) -> (d: [3]f32) {
 	return
 }
 
+patch_uv :: proc(p: [3]f32) -> (u, v: f32, ok: bool) {
+	g := globe
+	d := linalg.dot(p, g.window)
+	if d <= 0 do return 0, 0, false
+	q := p/d - g.window
+	u = (linalg.dot(q, g.east)*PLANET + REGION_SIDE/2)/REGION_KM - 0.5
+	v = (-linalg.dot(q, g.north)*PLANET + REGION_SIDE/2)/REGION_KM - 0.5
+	return u, v, u >= -0.5 && v >= -0.5 && u < f32(REGION_N) - 0.5 && v < f32(REGION_N) - 0.5
+}
+
 // The cell of a regional history's square a point lies in, or -1 outside it.
 patch_cell :: #force_inline proc(p: [3]f32) -> int {
 	g := globe
@@ -7094,114 +6709,115 @@ outer_lift :: #force_inline proc(c: int, h: f32) -> f32 {
 	return h + lf
 }
 
-// The planet's crust at a point, of plate p if p is not -1 (or false): of the plate most of the nine
-// cells round the point ride, each counted by a bell of its distance from the point (SMOOTH), and of
-// its crust the kind most of them have (continent, ocean floor that floats, ocean floor that sinks),
-// its thickness and age blended over those cells. So a regional history takes on boundaries, coasts
-// and the ocean floor's depth as they run over many of the planet's cells, not along their edges: a
-// vote of the four cells at the point's corners, by their bilinear shares, still stepped them every
-// 36 km.
-SMOOTH :: f32(0.6)   // the bell's width, in the planet's cells: a cell beside the nearest counts a quarter as much, one at its corner a sixteenth
+// Smooth two-band displacement on the sphere, breaking the 39 km cube-sphere axes when reading
+// the planet into a regional history while staying invertible (Lipschitz < 0.35).
+planet_warp :: proc(p: [3]f32) -> [3]f32 {
+	d1 := [3]f32{noise3(p, 360, 2, world_seed + 61), noise3(p, 360, 2, world_seed + 62), noise3(p, 360, 2, world_seed + 63)}
+	d2 := [3]f32{noise3(p, 125, 2, world_seed + 64), noise3(p, 125, 2, world_seed + 65), noise3(p, 125, 2, world_seed + 66)}
+	return linalg.normalize(p + (36*d1 + 12*d2)/PLANET)
+}
+
+// The planet's crust at a point, of plate p if p is not -1 (or false): sampled at a smoothly warped
+// point over a compact C2 Wendland 2-ring stencil (radius 1.45 cells, strictly inside the 21-cell
+// neighborhood so weights vanish before the stencil boundary with zero jump across cube-sphere
+// cell edges). Across a passive margin (continent and ocean on the same plate), crust thickness
+// tapers smoothly through a continental shelf, slope and rise rather than dropping 4 km vertically.
+SMOOTH_R :: f32(1.45)*CELL_KM
 planet_crust :: proc(at: [3]f32, p := -1) -> (cr: Crust, ok: bool) {
 	pv := planet_view
-	c := cube_cell(at)
-	cells: [9]i32
+	q := planet_warp(at)
+	c := cube_cell(q)
+	cells: [25]i32
+	n_cells := 1
 	cells[0] = i32(c)
-	nbr := planet.nbr[c]
-	for i in 0..<8 do cells[i + 1] = nbr[i]
-	mcells: [9]i32
-	if bm := pv.band_map; bm != nil {
-		for i in 0..<9 do mcells[i] = bm[cells[i]]
-	} else {
-		mcells = cells
+	add_unique :: proc(cells: ^[25]i32, n: ^int, k: i32) {
+		for i in 0..<n^ do if cells[i] == k do return
+		if n^ < len(cells) { cells[n^] = k; n^ += 1 }
 	}
-	// Check whether plate p is present in cells[0..8] BEFORE computing any math.exp or 9x9 loops!
-	plates: [9]u8
-	p0 := pv.plate[mcells[0]]
-	plates[0] = p0
-	has_p := p < 0 || int(p0) == p
-	all_same := true
-	for i in 1..<9 {
-		pl := pv.plate[mcells[i]]
-		plates[i] = pl
-		if int(pl) == p do has_p = true
-		if pl != p0 do all_same = false
+	for nb in planet.nbr[c] do add_unique(&cells, &n_cells, nb)
+	ring1 := n_cells
+	for i in 1..<ring1 do for nb in planet.nbr[cells[i]][:4] do add_unique(&cells, &n_cells, nb)
+
+	// Planet snapshots store only the latitude band around the window.
+	mapped := cells
+	if pv.band_map != nil {
+		for i in 0..<n_cells do mapped[i] = pv.band_map[cells[i]]
 	}
-	if !has_p do return {}, false
-	w: [9]f32
-	for k, i in cells {
-		u := km(at, planet.centre[k])/(SMOOTH*CELL_KM)
-		w[i] = math.exp(-0.5*(u*u))
+	w: [25]f32
+	for i in 0..<n_cells {
+		u := clamp(1 - km(q, planet.centre[cells[i]])/SMOOTH_R, 0, 1)
+		u2 := u*u
+		w[i] = u2*u2*(5 - 4*u)   // compactly supported Wendland C2 kernel
 	}
-	most := 0
-	plate: u8
-	if all_same {
-		plate = p0
-		for i in 1..<9 do if w[i] > w[most] do most = i
-	} else {
-		by: [9]f32
-		for i in 0..<9 {
-			pi := plates[i]
-			s: f32
-			for j in 0..<9 do if pi == plates[j] do s += w[j]
-			by[i] = s
+	// Vote winning plate by smooth weights.
+	plates: [25]u8
+	pw: [25]f32
+	np := 0
+	for i in 0..<n_cells do if w[i] > 0 {
+		pl := pv.plate[mapped[i]]
+		found := false
+		for j in 0..<np do if plates[j] == pl { pw[j] += w[i]; found = true; break }
+		if !found { plates[np], pw[np] = pl, w[i]; np += 1 }
+	}
+	best_p := 0
+	for j in 1..<np do if pw[j] > pw[best_p] || pw[j] == pw[best_p] && plates[j] < plates[best_p] do best_p = j
+	plate := plates[best_p]
+	if p >= 0 && int(plate) != p do return {}, false
+
+	// Within the winning plate, accumulate continental and oceanic crust separately so passive
+	// margins form a natural shelf, slope and rise while keeping active trenches sharp.
+	w_cont, thick_cont, born_cont: f32
+	w_ocean, thick_ocean, born_ocean: f32
+	best_w: f32 = -1
+	best_cell := mapped[0]
+	for i in 0..<n_cells do if w[i] > 0 {
+		k := mapped[i]
+		if pv.plate[k] != plate do continue
+		if w[i] > best_w { best_w, best_cell = w[i], k }
+		if pv.cont[k] {
+			w_cont += w[i]; thick_cont += w[i]*pv.thick[k]; born_cont += w[i]*pv.born[k]
+		} else {
+			w_ocean += w[i]; thick_ocean += w[i]*pv.thick[k]; born_ocean += w[i]*pv.born[k]
 		}
-		for i in 1..<9 do if by[i] > by[most] || by[i] == by[most] && w[i] > w[most] do most = i
-		plate = plates[most]
-		if p >= 0 && int(plate) != p do return {}, false
 	}
-	kinds: [9]u8
-	first_kind := u8(255)
-	same_kind := true
-	for mk, i in mcells {
-		if plates[i] != plate { kinds[i] = 255; continue }
-		kd: u8 = 0 if pv.cont[mk] else 1 if pv.thick[mk] > BUOYANT else 2
-		kinds[i] = kd
-		if first_kind == 255 { first_kind = kd } else if kd != first_kind { same_kind = false }
+	cr.q = pv.q_table[pv.q_id[best_cell]]
+	cr.plate = plate
+	w_all := w_cont + w_ocean
+	if w_cont == 0 {
+		cr.cont = false
+		cr.thick, cr.born = thick_ocean/w_ocean, born_ocean/w_ocean
+		return cr, true
 	}
-	if !same_kind {
-		by: [9]f32
-		for i in 0..<9 {
-			ki := kinds[i]
-			if ki == 255 do continue
-			s: f32
-			for j in 0..<9 do if kinds[j] == ki do s += w[j]
-			by[i] = s
-		}
-		for i in 0..<9 do if by[i] > by[most] || by[i] == by[most] && w[i] > w[most] do most = i
+	if w_ocean == 0 {
+		cr.cont = true
+		cr.thick, cr.born = thick_cont/w_cont, born_cont/w_cont
+		return cr, true
 	}
-	mk := mcells[most]
-	cr = Crust{q = pv.q_table[pv.q_id[mk]], thick = pv.thick[mk], born = pv.born[mk], plate = plate, cont = pv.cont[mk]}
-	win_kind := kinds[most]
-	thick, born, total: f32
-	for k, n in mcells do if kinds[n] == win_kind {
-		thick, born, total = thick + w[n]*pv.thick[k], born + w[n]*pv.born[k], total + w[n]
+	tc, bc := thick_cont/w_cont, born_cont/w_cont
+	to, bo := thick_ocean/w_ocean, born_ocean/w_ocean
+	share := w_cont/w_all
+	// Ocean-side continental rise stays below BUOYANT so subduction mechanics remain intact,
+	// and continental-side slope meets its exact floating elevation at share == 0.42.
+	rise_thick := max(to, 16.5)
+	h_join := -ocean_depth(planet.t - bo) + (rise_thick - 7)*217
+	foot_thick := clamp(FLOATS + h_join/217, min(tc, 16.0), min(tc, 22.0))
+	if share >= 0.42 {
+		cr.cont = true
+		shelf := math.pow(smoothstep(0.42, 0.94, share), 0.72)
+		cr.thick = math.lerp(foot_thick, tc, shelf)
+		cr.born = bc
+	} else {
+		cr.cont = false
+		rise := smoothstep(0.06, 0.42, share)
+		cr.thick = math.lerp(to, rise_thick, rise)
+		cr.born = bo
 	}
-	cr.thick, cr.born = thick/total, born/total
 	return cr, true
 }
 
 // The plate the planet's crust at a point rides, by the same vote.
-planet_plate :: proc(at: [3]f32) -> u8 {
-	pv := planet_view
-	c := cube_cell(at)
-	nbr := planet.nbr[c]
-	if bm := pv.band_map; bm != nil {
-		p0 := pv.plate[bm[c]]
-		if pv.plate[bm[nbr[0]]] == p0 && pv.plate[bm[nbr[1]]] == p0 && pv.plate[bm[nbr[2]]] == p0 && pv.plate[bm[nbr[3]]] == p0 &&
-		   pv.plate[bm[nbr[4]]] == p0 && pv.plate[bm[nbr[5]]] == p0 && pv.plate[bm[nbr[6]]] == p0 && pv.plate[bm[nbr[7]]] == p0 {
-			return p0
-		}
-	} else {
-		p0 := pv.plate[c]
-		if pv.plate[nbr[0]] == p0 && pv.plate[nbr[1]] == p0 && pv.plate[nbr[2]] == p0 && pv.plate[nbr[3]] == p0 &&
-		   pv.plate[nbr[4]] == p0 && pv.plate[nbr[5]] == p0 && pv.plate[nbr[6]] == p0 && pv.plate[nbr[7]] == p0 {
-			return p0
-		}
-	}
-	cr, _ := planet_crust(at)
-	return cr.plate
-}
+planet_plate :: proc(at: [3]f32) -> u8 { cr, _ := planet_crust(at); return cr.plate }
+
 
 // Record a compact [0°, 64°] latitude-band snapshot in parallel into pre-allocated slabs
 // (window_choose strictly chooses lat in [20°, 40°], so [0°, 64°] gives > 900 km safety margin!).
@@ -7377,7 +6993,7 @@ regional_init :: proc(s0: ^Planet_Snap) {
 				r.setback[cm] = math.lerp(ARC_FRONT[0], ARC_FRONT[1], clamp(0.5 + 0.8*ns[m], 0, 1))
 				cr, _ := planet_crust(p)
 				r.plate[cm], r.cont[cm], r.thick[cm], r.born[cm], r.q[cm] = cr.plate, cr.cont, cr.thick, cr.born, cr.q
-				k := cube_cell(p)
+				k := cube_cell(planet_warp(p))
 				r.bound[cm] = pbound[bm[k]]
 				near_t := pbound[bm[k]] == 1
 				for n in planet.nbr[k] do near_t ||= pbound[bm[n]] == 1
@@ -7399,7 +7015,7 @@ regional_init :: proc(s0: ^Planet_Snap) {
 			r.setback[c] = math.lerp(ARC_FRONT[0], ARC_FRONT[1], clamp(0.5 + 0.8*noise3(p, 1200, 2, ws77), 0, 1))
 			cr, _ := planet_crust(p)
 			r.plate[c], r.cont[c], r.thick[c], r.born[c], r.q[c] = cr.plate, cr.cont, cr.thick, cr.born, cr.q
-			k := cube_cell(p)
+			k := cube_cell(planet_warp(p))
 			r.bound[c] = pbound[bm[k]]
 			near_t := pbound[bm[k]] == 1
 			for n in planet.nbr[k] do near_t ||= pbound[bm[n]] == 1

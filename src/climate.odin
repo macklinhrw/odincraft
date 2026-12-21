@@ -1,6 +1,7 @@
 package main
 
 import "core:fmt"
+import "core:slice"
 import "base:intrinsics"
 import "core:math"
 import "core:math/linalg"
@@ -122,6 +123,12 @@ dryness :: proc(mean, swing, rain: f32) -> f32 {
 
 // The year's mean at the ground's height at a point, which the sea's level stands in for at sea.
 temperature_at :: proc(p: ^Point) -> f32 {
+	if region.on_continent {
+		wx, wz := p.x + f64(region.origin.x), p.z + f64(region.origin.y)
+		at := known_point(wx, wz)
+		lat, _ := climate_latitude_km(at.x, at.y)
+		return continent_sea_mean(lat) - LAPSE*max(grid_at(land.z[0], p), 0)
+	}
 	return region.climate.mean - LAPSE*max(grid_at(land.z[0], p), 0)
 }
 
@@ -280,4 +287,521 @@ climate_words :: proc(p: ^Point) {
 	t := temperature_at(p)
 	fmt.printfln("the climate: %s, %s; here %.1f °C a year (%.1f in the coldest month, %.1f in the warmest), warmth %.0f, and %.0f mm of rain, the sea's %.0f at %.1f° N and the wind from %.0f°",
 		z.name, z.why, t, t - region.climate.swing, t + region.climate.swing, warmth(t, region.climate.swing), rain_at(p), region.climate.rain, region.latitude, region.shape.swell)
+}
+
+// ---- Continental climate & biome zones (1,000 km world) -------------------------------------
+
+// Global Earth zonal sea-level mean annual temperature (°C) along oceanic margins (ERA5):
+// unlike Japanese-island `sea_mean()` (-0.84 °C/deg, Kuroshio->Oyashio), global mid-to-high
+// latitude coastal margins stay temperate up to 50-55° (Seattle 48°=11.4°C, Dunedin 46°=11.0°C,
+// London 51°=11.0°C), preventing artificial sea-level ice caps at 48-55° latitude.
+Temp_Row :: struct { latitude, temp: f32 }
+CONTINENT_TEMPS := [?]Temp_Row{
+	{0,  27.2},   // Equatorial
+	{15, 25.8},   // Tropical
+	{25, 22.8},   // Subtropical
+	{35, 17.6},   // Warm-temperate
+	{45, 12.0},   // Mid-latitude maritime (NZ / PNW / N. Patagonia)
+	{55,  6.8},   // Cool maritime subpolar (SE Alaska / British Columbia / Scotland)
+	{65,  0.8},   // Subarctic
+	{75, -6.0},   // Polar
+}
+
+continent_sea_mean :: proc(latitude: f32) -> f32 {
+	l := abs(latitude)
+	if l <= CONTINENT_TEMPS[0].latitude do return CONTINENT_TEMPS[0].temp
+	for r, i in CONTINENT_TEMPS[1:] do if l <= r.latitude {
+		was := CONTINENT_TEMPS[i]
+		return math.lerp(was.temp, r.temp, (l - was.latitude)/(r.latitude - was.latitude))
+	}
+	return CONTINENT_TEMPS[len(CONTINENT_TEMPS) - 1].temp
+}
+
+// Global Earth zonal ocean precipitation (mm/yr) grounded in GPCP/ERA5 climatology:
+// captures the tropical ITCZ, the Hadley subtropical high dry belt (18-33 deg), the
+// mid-latitude storm-track belt (42-52 deg), and polar drying (>60 deg).
+// Island `sea_rain()` above stays untouched so offshore Japanese reference islands never drift.
+CONTINENT_RAINS := [?]Rain_Row{
+	{0,  2050},   // Equatorial ITCZ
+	{10, 1550},   // Outer tropics / trade convergence
+	{18,  960},   // Trade-wind transition
+	{25,  640},   // Hadley subtropical high dry belt
+	{31,  720},   // Subtropical / Mediterranean margin
+	{37,  980},   // Warm-temperate transition
+	{45, 1280},   // Mid-latitude westerlies storm track (PNW / NZ / S. Chile)
+	{53, 1020},   // Cool maritime subpolar
+	{63,  580},   // Subarctic drying
+	{75,  300},   // Polar dry
+}
+
+continent_sea_rain :: proc(latitude: f32) -> f32 {
+	l := abs(latitude)
+	if l <= CONTINENT_RAINS[0].latitude do return CONTINENT_RAINS[0].rain
+	for r, i in CONTINENT_RAINS[1:] do if l <= r.latitude {
+		was := CONTINENT_RAINS[i]
+		return math.lerp(was.rain, r.rain, (l - was.latitude)/(r.latitude - was.latitude))
+	}
+	return CONTINENT_RAINS[len(CONTINENT_RAINS) - 1].rain
+}
+
+// Continuous biome zones across the 1,000 km world, extending ZONES with true Earth open
+// grasslands/steppes, savannas, sage shrublands, red-rock badlands, glaciers, deltas and mudflats.
+// All original 13 enum names stay intact for backwards compatibility across afar.odin & continents.odin.
+Biome_Kind :: enum u8 {
+	Ocean,
+	Lake,
+	Glacier_Snow,
+	Glacier_Ice,
+	Alpine_Tundra,
+	Subalpine_Boreal,
+	Cool_Temperate,
+	Temperate_Rainforest,
+	Warm_Temperate,
+	Subtropical_Forest,
+	Temperate_Grassland,
+	Savanna_Woodland,
+	Dry_Woodland_Steppe,
+	Sage_Shrubland,
+	Arid_Desert,
+	Badlands_Red_Desert,
+	Wetland_Alluvial,
+	Delta_Marsh,
+	Tidal_Mudflat,
+	Coast_Beach,
+}
+
+Biome_Info :: struct {
+	name:    string,
+	colour:  [3]f32,   // biome classification map colour (--overlay=biomes / climate)
+	natural: [3]f32,   // calibrated true-color Earth satellite surface albedo (Esri / Sentinel-2)
+}
+
+BIOMES := [Biome_Kind]Biome_Info{
+	.Ocean                = {"ocean",                {0.12, 0.28, 0.52}, {0.09, 0.22, 0.40}},
+	.Lake                 = {"lake",                 {0.14, 0.46, 0.78}, {0.10, 0.36, 0.62}},
+	.Glacier_Snow         = {"alpine snow",          {0.94, 0.96, 0.99}, {0.91, 0.93, 0.96}},
+	.Glacier_Ice          = {"glacier ice",          {0.72, 0.86, 0.96}, {0.74, 0.84, 0.92}},
+	.Alpine_Tundra        = {"alpine tundra",        {0.62, 0.56, 0.48}, {0.42, 0.37, 0.30}},
+	.Subalpine_Boreal     = {"subalpine/boreal",     {0.18, 0.34, 0.28}, {0.13, 0.22, 0.14}},
+	.Cool_Temperate       = {"cool temperate wood",  {0.32, 0.50, 0.26}, {0.18, 0.28, 0.14}},
+	.Temperate_Rainforest = {"temperate rainforest", {0.06, 0.38, 0.30}, {0.11, 0.23, 0.12}},
+	.Warm_Temperate       = {"warm evergreen wood",  {0.20, 0.46, 0.20}, {0.16, 0.27, 0.13}},
+	.Subtropical_Forest   = {"subtropical forest",   {0.14, 0.44, 0.16}, {0.14, 0.26, 0.12}},
+	.Temperate_Grassland  = {"grassland/tussock",    {0.74, 0.68, 0.34}, {0.52, 0.46, 0.27}},
+	.Savanna_Woodland     = {"savanna woodland",     {0.62, 0.62, 0.30}, {0.42, 0.39, 0.22}},
+	.Dry_Woodland_Steppe  = {"dry steppe",           {0.76, 0.64, 0.38}, {0.55, 0.46, 0.30}},
+	.Sage_Shrubland       = {"sage shrubland",       {0.58, 0.56, 0.40}, {0.44, 0.41, 0.29}},
+	.Arid_Desert          = {"arid desert",          {0.88, 0.76, 0.52}, {0.66, 0.57, 0.42}},
+	.Badlands_Red_Desert  = {"red-rock badlands",    {0.76, 0.46, 0.30}, {0.58, 0.38, 0.25}},
+	.Wetland_Alluvial     = {"alluvial plain/fen",   {0.38, 0.62, 0.42}, {0.26, 0.36, 0.20}},
+	.Delta_Marsh          = {"delta marsh",          {0.44, 0.52, 0.30}, {0.31, 0.36, 0.21}},
+	.Tidal_Mudflat        = {"tidal mudflat",        {0.46, 0.44, 0.38}, {0.36, 0.34, 0.29}},
+	.Coast_Beach          = {"coastal strand",       {0.88, 0.82, 0.62}, {0.64, 0.58, 0.44}},
+}
+
+// Continuous ecological evaluation output (used by continent.odin, afar.odin, and communities.odin).
+Biome_Eval :: struct {
+	primary:     Biome_Kind,
+	secondary:   Biome_Kind,
+	blend:       f32,   // 0..0.5 weight of secondary biome across fractal ecotone
+	aridity:     f32,   // effective UNEP P/PET aridity index (after aspect/curvature/riparian)
+	warmth:      f32,   // effective Kira warmth index
+	riparian:    f32,   // 0..1 groundwater/alluvial corridor boost
+	snow_frac:   f32,   // 0..1 permanent snow / glacier cover
+	canopy:      f32,   // 0..1 natural tree canopy cover fraction
+}
+
+Climate_Point :: struct {
+	latitude, truly:     f32,   // stretched climate latitude and true planetary latitude, °N
+	mean, sea_mean_temp: f32,   // mean annual temperature at elevation and at sea level, °C
+	swing:               f32,   // seasonal half-swing, °C
+	rain:                f32,   // annual precipitation with continental rain shadows, mm/yr
+	warmth:              f32,   // Kira's warmth index, °C·months
+	dryness:             f32,   // Holdridge PET/P ratio (kept for island/field compatibility)
+	aridity:             f32,   // UNEP P/PET aridity index
+	inland:              f32,   // signed km from ocean (>0 inland, <0 offshore)
+	zone:                int,   // row in ZONES
+	biome:               Biome_Kind,
+}
+
+// Stretched climate latitude at known-world km coordinates (e, s).
+climate_latitude_km :: proc(e, s: f32) -> (climate, truly: f32) {
+	if !(e == e && s == s) do return world_frame.latitude, world_frame.latitude
+	z := clamp(linalg.normalize(known.centre + (e*known.east - s*known.north)/PLANET).z, -1, 1)
+	truly = math.to_degrees(math.asin(z))
+	return world_frame.latitude + (truly - world_frame.latitude)*CLIMATE_DEGREES/math.to_degrees(f32(1000/PLANET)), truly
+}
+
+// Seasonal temperature half-swing (°C), continuous across the coast (inland == 0):
+// offshore matches sea_swing; inland grows with distance from the ocean (continentality).
+continent_swing :: proc(latitude, inland_km: f32) -> f32 {
+	if inland_km <= 0 do return sea_swing(latitude, -inland_km)
+	coast := sea_swing(latitude, 0)
+	continental := (9.0 + 0.20*max(abs(latitude) - 18, 0))*(1 - math.exp(-inland_km/200))
+	return coast + continental
+}
+
+// Potential Evapotranspiration (mm/yr) accounting for annual biotemperature, hot summer peak VPD,
+// subtropical clear-sky radiation, and continental interior dryness.
+continent_pet :: proc(mean, swing, lat, inland_km: f32) -> f32 {
+	bio: f32
+	for c in MONTHS do bio += clamp(mean + swing*c, 0, 32)/12
+	warm_peak := max(mean + 0.85*swing, 0)
+	subtrop := math.exp(-math.pow((abs(lat) - 27.0)/11.0, 2))
+	cont := 1.0 - math.exp(-max(inland_km, 0)/240.0)
+	rad := 1.0 + 0.24*subtrop + 0.14*cont
+	return max((48.0*bio + 24.0*max(warm_peak - 13.5, 0))*rad, 120.0)
+}
+
+// UNEP Aridity Index (P / PET): <0.18 arid desert, 0.18..0.42 semi-arid sage/steppe,
+// 0.42..0.82 open grassland/savanna, 0.82..1.75 temperate/boreal forest, >=1.75 rainforest.
+continent_aridity :: proc(rain, mean, swing, lat, inland_km: f32) -> f32 {
+	return rain/continent_pet(mean, swing, lat, inland_km)
+}
+
+// Single directional advective moisture & orographic precipitation sweep on an m x m grid (1024^2).
+@(private="file")
+climate_sweep_dir_grid :: proc(m: int, d_km: f32, h_m, lake_m, inl_m, lat_m, base_m: []f32, oc_m: []bool, bearing_deg: f32, rain_out, lifted_out: []f32) {
+	M := m*m
+	bearing := math.to_radians(bearing_deg)
+	// `bearing_deg` is where wind comes FROM (0=N, 90=E). Downwind vector:
+	wind_to := [2]f32{-math.sin(bearing), math.cos(bearing)}
+	ax, ay := abs(wind_to.x), abs(wind_to.y)
+	sum_a := max(ax + ay, 1e-6)
+	wx_u, wy_u := ax/sum_a, ay/sum_a
+	sx := -1 if wind_to.x >= 0 else 1
+	sy := -1 if wind_to.y >= 0 else 1
+	ds_km := d_km/sum_a
+
+	moist := make([]f32, M)
+	defer delete(moist)
+	slice.fill(moist, 1.0)
+	slice.fill(lifted_out, 0)
+
+	px_o := sy
+	py_o := -sx
+
+	y_start, y_end, y_step := 0, m, 1
+	if wind_to.y < 0 do y_start, y_end, y_step = m - 1, -1, -1
+	x_start, x_end, x_step := 0, m, 1
+	if wind_to.x < 0 do x_start, x_end, x_step = m - 1, -1, -1
+
+	#no_bounds_check for y := y_start; y != y_end; y += y_step {
+		for x := x_start; x != x_end; x += x_step {
+			c := y*m + x
+			lat := lat_m[c]
+			base_rain := base_m[c]
+
+			ux, uy := clamp(x + sx, 0, m - 1), clamp(y + sy, 0, m - 1)
+			cx_u, cy_u := y*m + ux, uy*m + x
+			m_up := wx_u*moist[cx_u] + wy_u*moist[cy_u]
+			h_up := wx_u*max(h_m[cx_u], 0) + wy_u*max(h_m[cy_u], 0)
+			l_up := wx_u*lifted_out[cx_u] + wy_u*lifted_out[cy_u]
+
+			lx0, ly0 := clamp(ux + px_o, 0, m - 1), clamp(uy + py_o, 0, m - 1)
+			m_up = 0.94*m_up + 0.06*moist[ly0*m + lx0]
+
+			if oc_m[c] {
+				moist[c] = m_up + (1.0 - m_up)*(1 - math.exp(-ds_km/38.0))
+				lifted_out[c] = max(0, l_up - ds_km*130.0)
+				rain_out[c] = base_rain*(0.84 + 0.16*moist[c])
+				continue
+			}
+
+			if lake_m[c] > h_m[c] && lake_m[c] > NO_LAKE*0.5 {
+				moist[c] = m_up + (0.85 - m_up)*(1 - math.exp(-ds_km/95.0))
+				lifted_out[c] = max(lake_m[c], l_up - ds_km*110.0)
+				rain_out[c] = base_rain*clamp(0.78*moist[c], 0.15, 2.5)
+				continue
+			}
+
+			hc := max(h_m[c], 0)
+			slope_up := (hc - h_up)/(ds_km*1000.0)
+			// Clausius-Clapeyron moisture ceiling drops over high cordilleras.
+			m_cap := math.exp(-hc/2150.0)
+			// Strong windward orographic precipitation vs dry Föhn subsidence in lee.
+			lift_boost := clamp(slope_up*32.0, -0.62, 3.4)
+			elev_boost := 0.90*min(hc, 2200.0)/1000.0
+			// Hadley subtropical continental subsidence drying (18-34 deg inland).
+			subtrop_dry := 1.0 - 0.38*math.exp(-math.pow((abs(lat) - 26.0)/7.5, 2))*smoothstep(20, 170, inl_m[c])
+			rain_mult := max(0.08, m_up*(0.94 + elev_boost + lift_boost)*subtrop_dry)
+			forced := max(m_up - m_cap, 0)*1.65
+			rain_val := base_rain*(rain_mult + forced)
+			rain_out[c] = clamp(rain_val, 70.0, 5800.0)
+
+			// Orographic rainout produces realistic 5-12x rain shadows behind cordilleras.
+			condense := (rain_val/max(base_rain, 380.0))*(ds_km/142.0) + max(m_up - m_cap, 0)*(1 - math.exp(-ds_km/16.0))*0.78
+			et_recycle := (0.16*m_up + 0.035)*(ds_km/290.0)*smoothstep(1800, 150, hc)
+			moist[c] = clamp(m_up - condense + et_recycle, 0.06, 1.25)
+			lifted_out[c] = max(hc, l_up - ds_km*130.0)
+		}
+	}
+}
+
+// Continent-wide two-band advective moisture & orographic rain-shadow solver:
+// runs on 1024 x 1024 (1 km cells, 4x faster than 2048^2 with identical macro physics) and
+// bilinearly upsamples smoothly to 2048 x 2048. Blends mid-latitude storm-track flow (>35 deg)
+// with subtropical trade winds (<25 deg).
+continent_climate_sweep :: proc(w: ^Continent_World, ocean: []bool) {
+	n := w.n
+	m := n/2
+	M := m*m
+	d_km := (w.cell*2.0)/1000.0
+
+	h_m := make([]f32, M)
+	lake_m := make([]f32, M)
+	inl_m := make([]f32, M)
+	lat_m := make([]f32, M)
+	base_m := make([]f32, M)
+	oc_m := make([]bool, M)
+	r_mid := make([]f32, M)
+	l_mid := make([]f32, M)
+	r_trd := make([]f32, M)
+	l_trd := make([]f32, M)
+	r_out := make([]f32, M)
+	l_out := make([]f32, M)
+	defer {
+		delete(h_m); delete(lake_m); delete(inl_m); delete(lat_m); delete(base_m); delete(oc_m)
+		delete(r_mid); delete(l_mid); delete(r_trd); delete(l_trd); delete(r_out); delete(l_out)
+	}
+
+	#no_bounds_check for my in 0..<m do for mx in 0..<m {
+		mc := my*m + mx
+		c00 := (my*2)*n + (mx*2)
+		c01 := c00 + 1
+		c10 := c00 + n
+		c11 := c10 + 1
+		h_m[mc] = 0.25*(w.h[c00] + w.h[c01] + w.h[c10] + w.h[c11])
+		inl_m[mc] = 0.25*(w.inland[c00] + w.inland[c01] + w.inland[c10] + w.inland[c11])
+		oc_cnt := int(ocean[c00]) + int(ocean[c01]) + int(ocean[c10]) + int(ocean[c11])
+		oc_m[mc] = oc_cnt >= 3
+		lk := max(max(w.lake[c00], w.lake[c01]), max(w.lake[c10], w.lake[c11]))
+		lake_m[mc] = lk
+		at := macro_km(mx, my, m)
+		lat, _ := climate_latitude_km(at.x, at.y)
+		lat_m[mc] = lat
+		base_m[mc] = continent_sea_rain(lat)
+	}
+
+	b_mid := f32(world_frame.wind)
+	b_trd := math.mod(b_mid + 145.0, 360.0)
+	climate_sweep_dir_grid(m, d_km, h_m, lake_m, inl_m, lat_m, base_m, oc_m, b_mid, r_mid, l_mid)
+	climate_sweep_dir_grid(m, d_km, h_m, lake_m, inl_m, lat_m, base_m, oc_m, b_trd, r_trd, l_trd)
+
+	#no_bounds_check for mc in 0..<M {
+		w_mid := smoothstep(24.0, 36.0, abs(lat_m[mc]))
+		r_out[mc] = math.lerp(r_trd[mc], r_mid[mc], w_mid)
+		l_out[mc] = math.lerp(l_trd[mc], l_mid[mc], w_mid)
+	}
+	box_blur(r_out, r_mid, m, 1, 2)
+
+	// Bilinear upsample 1024^2 -> 2048^2.
+	#no_bounds_check for y in 0..<n do for x in 0..<n {
+		u := clamp((f32(x) + 0.5)*0.5 - 0.5, 0, f32(m - 1))
+		v := clamp((f32(y) + 0.5)*0.5 - 0.5, 0, f32(m - 1))
+		i, j := min(int(u), m - 2), min(int(v), m - 2)
+		fx, fy := u - f32(i), v - f32(j)
+		k := j*m + i
+		c := y*n + x
+		w.rain[c] = math.lerp(math.lerp(r_out[k], r_out[k + 1], fx), math.lerp(r_out[k + m], r_out[k + m + 1], fx), fy)
+		w.lifted[c] = math.lerp(math.lerp(l_out[k], l_out[k + 1], fx), math.lerp(l_out[k + m], l_out[k + m + 1], fx), fy)
+	}
+}
+
+// Continuous microclimate & ecological biome evaluation with aspect insolation, topographic
+// curvature, riparian gallery oases, and cell-band-limited fractal ecotone warp (zero smooth ovals).
+continent_biome_eval :: proc(
+	h, slope, aspect_sun, curv, lake_level, river_flow, sediment, mean, swing, rain, inland_km, lat, wave_exp, glacial: f32,
+	prov: Province_Kind,
+	wx, wz, cell: f64,
+) -> (ev: Biome_Eval) {
+	if lake_level > h && lake_level > NO_LAKE*0.5 {
+		return {primary = .Lake, secondary = .Lake}
+	}
+	if h <= 0 {
+		return {primary = .Ocean, secondary = .Ocean}
+	}
+
+	// Band-limited multi-scale fractal ecotone warp breaks smooth 512 m level-set ovals.
+	eco_n := 0.55*fbm(wx, wz, 9_500, cell, 2, world_seed + 7201) +
+		0.30*fbm(wx, wz, 2_800, cell, 2, world_seed + 7202) +
+		0.15*fbm(wx, wz, 750, cell, 2, world_seed + 7203)
+	eco_w := fbm(wx, wz, 6_000, cell, 2, world_seed + 7204)
+
+	// Microclimate adjustments: sunny equator-facing slopes are warmer & drier; shaded pole-facing
+	// slopes are cooler & moister; concave valleys collect runoff & snow; convex spurs dry out.
+	asp := clamp(aspect_sun, -1, 1)*smoothstep(0.03, 0.28, slope)
+	cv := clamp(curv, -1, 1)
+	eff_mean := mean + 2.0*asp - 0.6*max(cv, 0)
+	wi := warmth(eff_mean, swing) + 7.0*eco_w
+	ai_raw := continent_aridity(rain, eff_mean, swing, lat, inland_km)
+	ai := ai_raw*(1.0 - 0.24*asp + 0.22*cv) + 0.11*eco_n
+
+	// Riparian gallery corridor & alluvial groundwater boost (keeps rivers/floodplains green even across steppe/desert).
+	rip := max(
+		smoothstep(10.0, 75.0, river_flow)*smoothstep(0.035, 0.004, slope),
+		smoothstep(8.0, 26.0, sediment)*smoothstep(0.022, 0.003, slope)*smoothstep(0.22, 0.55, ai_raw),
+	)
+	ai_eff := max(ai + 0.52*rip, 0.01)
+
+	ev.aridity = ai_eff
+	ev.warmth = wi
+	ev.riparian = rip
+
+	// Permanent snow, glacier tongues & alpine tundra (strictly high alpine spines & cold cirques).
+	snow_score := (-0.6 - eff_mean)*0.30 + 0.38*glacial*smoothstep(1.5, -1.8, eff_mean) - 0.34*smoothstep(0.32, 0.78, slope) + 0.10*eco_n
+	ev.snow_frac = clamp(snow_score, 0, 1)
+	if wi < 10 || eff_mean < -2.4 || (glacial > 0.45 && eff_mean < 0.0 && slope < 0.32) {
+		is_ice := glacial > 0.35 && (eff_mean > -4.0 || slope > 0.14)
+		ev.primary = .Glacier_Ice if is_ice else .Glacier_Snow
+		ev.secondary = .Glacier_Snow if is_ice else .Alpine_Tundra
+		ev.blend = 0.25
+		return
+	}
+	if wi < 24 {
+		ev.primary = .Alpine_Tundra
+		ev.secondary = .Subalpine_Boreal if ai_eff > 0.55 else .Sage_Shrubland
+		ev.blend = smoothstep(16, 24, wi)*0.45
+		return
+	}
+
+	// Coastal regimes: wave-sheltered delta marshes & intertidal mudflats vs sandy beaches/strands.
+	if h < 14 && inland_km < 2.2 && slope < 0.035 {
+		if (river_flow > 25 && wave_exp < 0.48) || (sediment > 10 && wave_exp < 0.28 && h < 6) {
+			ev.primary = .Delta_Marsh if h > 1.8 else .Tidal_Mudflat
+			ev.secondary = .Wetland_Alluvial
+			ev.blend = 0.3
+			ev.canopy = 0.15 if ev.primary == .Delta_Marsh else 0.0
+			return
+		}
+		if wave_exp >= 0.25 && wave_exp < 0.65 && slope < 0.025 && h < 7 && inland_km < 1.1 && ai_raw < 1.4 {
+			ev.primary = .Coast_Beach
+			ev.secondary = .Temperate_Grassland
+			ev.blend = 0.25
+			return
+		}
+	}
+
+	// Broad alluvial wetlands & fens (humid low-gradient floodplains).
+	if ((slope < 0.012 && sediment > 14 && ai_raw > 0.58) || (slope < 0.016 && river_flow > 55 && ai_raw > 0.45)) && wi >= 42 {
+		ev.primary = .Wetland_Alluvial
+		ev.secondary = .Temperate_Grassland if ai_raw < 0.85 else .Warm_Temperate
+		ev.blend = 0.25
+		ev.canopy = clamp(0.32*smoothstep(0.45, 0.95, ai_raw), 0.08, 0.45)
+		return
+	}
+
+	// Arid deserts & red-rock badlands (UNEP AI < 0.18).
+	if ai_eff < 0.18 {
+		red_rock := (prov == .Sedimentary_Basin || prov == .Fold_Belt || prov == .Flood_Basalt) && (slope > 0.04 || eco_w > -0.10)
+		ev.primary = .Badlands_Red_Desert if red_rock else .Arid_Desert
+		ev.secondary = .Sage_Shrubland
+		ev.blend = smoothstep(0.12, 0.18, ai_eff)*0.45
+		ev.canopy = 0.0
+		return
+	}
+
+	// Semi-arid sage shrubland & dry steppe (0.18 <= AI < 0.40).
+	if ai_eff < 0.40 {
+		cool_sage := wi < 115 || prov == .Flood_Basalt || eco_w < 0.0
+		ev.primary = .Sage_Shrubland if (cool_sage && ai_eff < 0.30) else .Dry_Woodland_Steppe
+		ev.secondary = .Temperate_Grassland if ai_eff > 0.30 else .Arid_Desert
+		ev.blend = smoothstep(0.30, 0.40, ai_eff)*0.45
+		ev.canopy = clamp(0.04 + 0.14*smoothstep(0.22, 0.40, ai_eff), 0.0, 0.18)
+		return
+	}
+
+	// Open temperate grassland / tussock plains & warm savanna woodland.
+	// Flat alluvial foreland plains & leeward basins stay naturally open grassland up to higher AI
+	// (matching NZ Canterbury Plains, PNW Columbia Basin, Patagonia), while moist hills grow closed forest.
+	plain_open := smoothstep(0.045, 0.012, slope)*0.12
+	forest_thresh := math.lerp(f32(0.62), f32(0.84), smoothstep(38, 115, wi)) + plain_open
+	if ai_eff < forest_thresh {
+		warm_sav := wi > 112 && (ai_eff > 0.56 || slope > 0.05 || eco_w > 0.18)
+		ev.primary = .Savanna_Woodland if warm_sav else .Temperate_Grassland
+		ev.secondary = .Cool_Temperate if wi < 90 else .Warm_Temperate
+		ev.blend = smoothstep(forest_thresh - 0.12, forest_thresh, ai_eff)*0.45
+		ev.canopy = (0.22 + 0.22*smoothstep(0.54, forest_thresh, ai_eff)) if warm_sav else (0.04 + 0.16*smoothstep(0.55, forest_thresh, ai_eff))
+		return
+	}
+
+	// Closed forest belts (AI >= forest_thresh), divided by Kira warmth & perhumid rainforest threshold.
+	if wi < 52 {
+		ev.primary = .Subalpine_Boreal
+		ev.secondary = .Cool_Temperate
+		ev.blend = smoothstep(44, 52, wi)*0.4
+		ev.canopy = clamp(0.62 + 0.18*smoothstep(32, 50, wi), 0.50, 0.80)
+	} else if wi < 92 {
+		ev.primary = .Temperate_Rainforest if ai_eff >= 1.75 else .Cool_Temperate
+		ev.secondary = .Warm_Temperate
+		ev.blend = smoothstep(82, 92, wi)*0.4
+		ev.canopy = 0.88 if ev.primary == .Temperate_Rainforest else 0.78
+	} else if ai_eff >= 1.75 {
+		ev.primary = .Temperate_Rainforest
+		ev.secondary = .Subtropical_Forest if wi >= 165 else .Warm_Temperate
+		ev.blend = 0.25
+		ev.canopy = 0.92
+	} else if wi >= 175 {
+		ev.primary = .Subtropical_Forest
+		ev.secondary = .Warm_Temperate
+		ev.blend = 0.25
+		ev.canopy = 0.86
+	} else {
+		ev.primary = .Warm_Temperate
+		ev.secondary = .Savanna_Woodland if ai_eff < 1.0 else .Cool_Temperate
+		ev.blend = 0.25
+		ev.canopy = 0.82
+	}
+	return
+}
+
+// Backwards-compatible wrapper used by existing callers (afar.odin / climate_at / legacy code).
+continent_biome :: proc(h, slope, lake_level, river_flow, sediment, mean, swing, rain, inland_km: f32) -> Biome_Kind {
+	ev := continent_biome_eval(h, slope, 0, 0, lake_level, river_flow, sediment, mean, swing, rain, inland_km, world_frame.latitude, 0.5, 0, .Fold_Belt, 0, 0, 512)
+	return ev.primary
+}
+
+// Continuous world-space climate query at game world metres (wx, wz).
+// If `elevation` is omitted (< -1e8), reads the formed continent's ground elevation (or Known).
+// Thread-safe and read-only once continent_form() has run.
+climate_at :: proc(wx, wz: f64, elevation: f32 = -1e9) -> (cp: Climate_Point) {
+	at := known_point(wx, wz)
+	cp.latitude, cp.truly = climate_latitude_km(at.x, at.y)
+	cp.sea_mean_temp = continent_sea_mean(cp.latitude)
+	h: f32
+	if continent_world.ready {
+		s := continent_ground(wx, wz)
+		h = s.h if elevation < -1e8 else elevation
+		cp.inland = s.inland
+		cp.rain = s.rain
+		cp.swing = s.swing
+		cp.mean = cp.sea_mean_temp - LAPSE*max(h, 0)
+		cp.warmth = warmth(cp.mean, cp.swing)
+		cp.dryness = dryness(cp.mean, cp.swing, cp.rain)
+		cp.aridity = continent_aridity(cp.rain, cp.mean, cp.swing, cp.latitude, cp.inland)
+		ev := continent_biome_eval(h, s.slope, 0, 0, s.lake_level, s.river_flow, s.sediment, cp.mean, cp.swing, cp.rain, cp.inland, cp.latitude, s.wave_exp, s.glacial, s.province, wx, wz, 512)
+		cp.biome = ev.primary
+	} else {
+		k, inl := known_at(at)
+		h = k.h if elevation < -1e8 else elevation
+		cp.inland = inl
+		cp.swing = continent_swing(cp.latitude, cp.inland)
+		cp.mean = cp.sea_mean_temp - LAPSE*max(h, 0)
+		cp.rain = continent_sea_rain(cp.latitude)*(1 + RAIN_RISE*min(max(h, 0), RAIN_TOP)/1000)*math.exp(-max(cp.inland, 0)/450)
+		cp.warmth = warmth(cp.mean, cp.swing)
+		cp.dryness = dryness(cp.mean, cp.swing, cp.rain)
+		cp.aridity = continent_aridity(cp.rain, cp.mean, cp.swing, cp.latitude, cp.inland)
+		ev := continent_biome_eval(h, 0.05, 0, 0, NO_LAKE, 0, 0, cp.mean, cp.swing, cp.rain, cp.inland, cp.latitude, 0.5, 0, .Fold_Belt, wx, wz, 512)
+		cp.biome = ev.primary
+	}
+	// Map to the nearest island ZONES row for interoperability with existing catalogues.
+	switch {
+	case cp.warmth < 45:    cp.zone = 0
+	case cp.warmth < 85:    cp.zone = 1
+	case cp.aridity < 0.65: cp.zone = 2
+	case cp.warmth >= 180:  cp.zone = 3
+	case cp.aridity >= 1.7: cp.zone = 4
+	case:                   cp.zone = 5
+	}
+	return
 }

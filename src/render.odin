@@ -12,6 +12,7 @@ import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:time"
+import "core:sync"
 import sdl "vendor:sdl3"
 
 // Drawing. A frame is:
@@ -448,6 +449,10 @@ Gpu :: struct {
 	uncapped:       bool,  // with unseen: do not sleep to 120 Hz, run flat out for benchmarking
 	shown_at:       u64,   // the refresh the last unseen frame was shown at
 	drawing:        ^sdl.GPUFence,   // the unseen frame the GPU may still be drawing
+	continent_ribbon:       ^sdl.GPUBuffer,
+	continent_ribbon_count: u32,
+	continent_lifted:       ^sdl.GPUTexture,
+	continent_uploaded:     bool,
 }
 
 // What to draw.
@@ -491,8 +496,9 @@ Frame :: struct {
 	water_win:   [4]f32,
 	submerged:   [4]f32,
 	optics:      [WATER_OPTICS_COUNT]Water_Optics,
+	outcrop:     [4]f32,
 }
-#assert(size_of(Frame) == 912)
+#assert(size_of(Frame) == 928)
 
 // Mirrors `ShadowU` in shaders.metal.
 Shadow_U :: struct { vp: matrix[4, 4]f32, cut: [4]f32, eye_i: [4]i32, eye_f: [4]f32 }
@@ -1395,6 +1401,19 @@ gpu_init :: proc(g: ^Gpu, window: ^sdl.Window) {
 	}
 }
 
+upload_ribbon :: proc(g: ^Gpu, ribbon, rflow: [][4]f32) -> (^sdl.GPUBuffer, u32) {
+	if len(ribbon) == 0 do return nil, 0
+	interleaved := make([][2][4]f32, len(ribbon), context.temp_allocator)
+	for p, i in ribbon {
+		fl := rflow[i] if i < len(rflow) else [4]f32{0, 0, 1.5, 0}
+		interleaved[i] = {p, fl}
+	}
+	bytes := u32(len(interleaved)*size_of([2][4]f32))
+	buf := sdl.CreateGPUBuffer(g.dev, {usage = {.VERTEX}, size = bytes})
+	upload_buf(&g.uploads, buf, 0, raw_data(interleaved), bytes)
+	return buf, u32(len(ribbon))
+}
+
 // Each island's rivers (interleaved pos+flow), curved 3D waterfalls, and upgraded RGBA16F
 // heightfield/exposure/albedo map (`water_build_island_map`), uploaded once formed.
 islands_upload :: proc(g: ^Gpu, flood: f32) {
@@ -1412,17 +1431,7 @@ islands_upload :: proc(g: ^Gpu, flood: f32) {
 		} else if !f.has_max_lifted {
 			ribbon := river_surface(r, flood)
 			rflow  := river_surface_flow(r, flood)
-			if len(ribbon) > 0 {
-				interleaved := make([][2][4]f32, len(ribbon), context.temp_allocator)
-				for p, i in ribbon {
-					fl := rflow[i] if i < len(rflow) else [4]f32{0, 0, 1.5, 0}
-					interleaved[i] = {p, fl}
-				}
-				bytes := u32(len(interleaved)*size_of([2][4]f32))
-				f.ribbon = sdl.CreateGPUBuffer(g.dev, {usage = {.VERTEX}, size = bytes})
-				upload_buf(&g.uploads, f.ribbon, 0, raw_data(interleaved), bytes)
-				f.ribbon_count = u32(len(interleaved))
-			}
+			f.ribbon, f.ribbon_count = upload_ribbon(g, ribbon, rflow)
 		}
 		falls_src := r.falls_curved[:] if len(r.falls_curved) > 0 else r.falls[:]
 		if len(falls_src) > 0 {
@@ -1450,6 +1459,57 @@ islands_upload :: proc(g: ^Gpu, flood: f32) {
 		f.water_map = nil
 		if g.frame > 0 do break   // upload at most one late-formed island per frame during play
 	}
+	if !g.continent_uploaded && continent_world.ready {
+		g.continent_uploaded = true
+		ribbon := continent_ribbon_build()
+		defer delete(ribbon)
+		g.continent_ribbon, g.continent_ribbon_count = upload_ribbon(g, ribbon[:], nil)
+		lifted_n, lifted_data := continent_lifted_grid()
+		defer delete(lifted_data)
+		if lifted_n > 0 {
+			g.continent_lifted = sdl.CreateGPUTexture(g.dev, {type = .D2, format = .R16G16B16A16_FLOAT, usage = {.SAMPLER}, width = u32(lifted_n), height = u32(lifted_n), layer_count_or_depth = 1, num_levels = 1})
+			upload_tex(&g.uploads, g.continent_lifted, u32(lifted_n), u32(lifted_n), raw_data(lifted_data), u32(len(lifted_data)*size_of([4]f16)))
+		}
+	}
+	// Reap retired continental tiles (once readers == 0) and upload newly-Ready tile ribbons/falls
+	// strictly on the main render thread.
+	if continent_world.ready {
+		reaped := false
+		uploaded := 0
+		for i in 0..<TILE_POOL_SIZE {
+			slot := &tile_pool.slots[i]
+			st := sync.atomic_load_explicit(&slot.state, .Acquire)
+			if st == .Retiring && sync.atomic_load_explicit(&slot.readers, .Acquire) == 0 {
+				if slot.formed.ribbon != nil do sdl.ReleaseGPUBuffer(g.dev, slot.formed.ribbon)
+				if slot.formed.falls != nil do sdl.ReleaseGPUBuffer(g.dev, slot.formed.falls)
+				if slot.formed.lifted != nil do sdl.ReleaseGPUTexture(g.dev, slot.formed.lifted)
+				tile_free(&slot.formed)
+				sync.lock(&tile_pool.mu)
+				delete_key(&tile_pool.by_key, slot.key)
+				slot.gpu_ready = false
+				slot.gpu_free = false
+				sync.atomic_store_explicit(&slot.state, .Free, .Release)
+				sync.unlock(&tile_pool.mu)
+				reaped = true
+			} else if st == .Ready && !slot.gpu_ready && uploaded < 1 {
+				r := &slot.formed.rivers
+				ribbon := river_surface(r, flood)
+				slot.formed.ribbon, slot.formed.ribbon_count = upload_ribbon(g, ribbon, river_surface_flow(r, flood))
+				falls_src := r.falls_curved[:] if len(r.falls_curved) > 0 else r.falls[:]
+				if len(falls_src) > 0 {
+					bytes := u32(len(falls_src)*size_of(Water_Quad))
+					slot.formed.falls = sdl.CreateGPUBuffer(g.dev, {usage = {.VERTEX}, size = bytes})
+					upload_buf(&g.uploads, slot.formed.falls, 0, raw_data(falls_src), bytes)
+					slot.formed.falls_count = u32(len(falls_src))
+				}
+				sync.lock(&tile_pool.mu)
+				slot.gpu_ready = true
+				sync.unlock(&tile_pool.mu)
+				uploaded += 1
+			}
+		}
+		if reaped do sync.cond_signal(&tile_pool.wake)
+	}
 }
 
 resize :: proc(g: ^Gpu, w, h: u32) {
@@ -1473,11 +1533,12 @@ resize :: proc(g: ^Gpu, w, h: u32) {
 	g.cloud_valid = false
 }
 
-// The direction to the sun at an hour of solar time on a day of the year, at the region's latitude:
-// x east, y up, z south. The declination is Cooper's (1969). The land's sunlight reads it too.
-sun_dir :: proc(hour, day: f32) -> [3]f32 {
+// The direction to the sun at an hour of solar time on a day of the year, at a latitude (defaulting
+// to the bound region's latitude): x east, y up, z south. The declination is Cooper's (1969).
+sun_dir :: proc(hour, day: f32, latitude: f32 = -1e9) -> [3]f32 {
 	dec := math.to_radians(f32(23.44))*math.sin(2*math.PI*(day - 80)/365)
-	h, lat := (hour - 12)*math.PI/12, math.to_radians(f32(region.latitude))
+	deg := latitude if latitude > -1e8 else f32(region.latitude)
+	h, lat := (hour - 12)*math.PI/12, math.to_radians(deg)
 	return {-math.cos(dec)*math.sin(h), math.sin(dec)*math.sin(lat) + math.cos(dec)*math.cos(lat)*math.cos(h), math.cos(dec)*math.sin(lat)*math.cos(h) - math.sin(dec)*math.cos(lat)}
 }
 
@@ -2220,7 +2281,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 			copy(mapped[off_emit:off_emit + n], (cast([^]u8)raw_data(emitters))[:n])
 		}
 		if w.water.mask_stale {
-			for c, s in w.water.chunks do mapped[off_mask + u32(s)] = 255 if c != nil && !w.water.unbuilt[s] else 0
+			for c, s in w.water.chunks do mapped[off_mask + u32(s)] = w.water.detail[s] | (128 if c != nil && !w.water.unbuilt[s] else 0)
 		}
 		for u, i in tile_uploads {
 			if u.floor_dirty do copy(mapped[tile_offs[i].fl:tile_offs[i].fl + TILE_FL_BYTES], slice.to_bytes(u.floor_data^[:]))
@@ -2283,7 +2344,9 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	fwd := look_dir(v.yaw, v.pitch)
 	right := [3]f32{math.cos(v.yaw), 0, math.sin(v.yaw)}
 	up := linalg.cross(right, fwd)
-	sun := sun_dir(v.hour, v.day)
+	cam_at := known_point(v.focus.x, v.focus.z)
+	cam_lat, _ := climate_latitude_km(cam_at.x, cam_at.y)
+	sun := sun_dir(v.hour, v.day, cam_lat)
 
 	f: Frame
 	f.view_proj = {
@@ -2295,6 +2358,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	f.cascade_r = CASCADE_RADIUS
 	f.sun = {sun.x, sun.y, sun.z, v.seconds}
 	f.cam = {f32(math.mod(v.eye.x, 65536)), f32(v.eye.y), f32(math.mod(v.eye.z, 65536)), SEA_SURFACE}
+	f.outcrop = {f32(v.eye.x), f32(v.eye.z), f32(Mat.Mudstone), f32(Mat.Marble_Scree)}
 	f.cam_r = {right.x*tan_x, right.y*tan_x, right.z*tan_x, 0}
 	f.cam_u = {up.x*tan_y, up.y*tan_y, up.z*tan_y, 0}
 	f.cam_f = {fwd.x, fwd.y, fwd.z, 0}
@@ -2307,8 +2371,17 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 		near_max_lifted = g.island_max_lifted[fi]
 		break
 	}
-	f.cloud = {f32(math.mod(v.eye.x + math.sin(from)*drift, 65536)), f32(math.mod(v.eye.z - math.cos(from)*drift, 65536)), f32(v.eye.x - f64(near.region.origin.x) + near.region.size/2), f32(v.eye.z - f64(near.region.origin.y) + near.region.size/2)}
-	f.weather = {cover, base, SKY.deck, f32(near.region.size)}
+	lifted_tex := near.lifted
+	if g.continent_lifted != nil && (off_island(near, v.eye.x, v.eye.z) > 0 || v.eye.y >= 2500) {
+		corner := continent_corner_world()
+		f.cloud = {f32(math.mod(v.eye.x + math.sin(from)*drift, 65536)), f32(math.mod(v.eye.z - math.cos(from)*drift, 65536)), f32(v.eye.x - corner.x), f32(v.eye.z - corner.y)}
+		f.weather = {cover, base, SKY.deck, f32(CONTINENT_SIDE)}
+		lifted_tex = g.continent_lifted
+		near_max_lifted = 9000
+	} else {
+		f.cloud = {f32(math.mod(v.eye.x + math.sin(from)*drift, 65536)), f32(math.mod(v.eye.z - math.cos(from)*drift, 65536)), f32(v.eye.x - f64(near.region.origin.x) + near.region.size/2), f32(v.eye.z - f64(near.region.origin.y) + near.region.size/2)}
+		f.weather = {cover, base, SKY.deck, f32(near.region.size)}
+	}
 	daylight_colours(&f)
 	has_clouds := !v.above && (f.sky_misc.y < 1.0 || near_max_lifted > base - 30.0)
 	f.sky_misc.w = 1.0 if has_clouds else 0.0
@@ -2472,7 +2545,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 			mz := max(z*z, z1*z1)
 			lo := [3]f32{x, lo_y - (mx + mz)*inv_2earth, z}
 			hi := [3]f32{x1, hi_y, z1}
-			if need_shadow && e.level >= min_shadow_lvl && hi_y >= shadow_min_hi {
+			if need_shadow && e.level >= min_shadow_lvl && hi_y >= shadow_min_hi && (e.level < 9 || w.finest > 6) {
 				half := sz * 0.5
 				if abs(x + half - focus.x) <= shadow_reach + half && abs(z + half - focus.z) <= shadow_reach + half {
 					append(&shadow_items, Shadow_Item{idx = u32(idx), lo = lo, hi = hi, level = e.level, mask = e.child_mask})
@@ -3109,17 +3182,17 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	}
 
 	// Pre-bake 2D cloud_top(fine=0) and half-size cloud layer only when clouds can exist.
-	lifted := sdl.GPUTextureSamplerBinding{near.lifted, g.linear}
+	lifted := sdl.GPUTextureSamplerBinding{lifted_tex, g.linear}
 	seen := sdl.GPUTextureSamplerBinding{g.clouds, g.linear}
 	cmap := sdl.GPUTextureSamplerBinding{g.cloud_map, g.linear}
 	if has_clouds {
-		need_cmap := !g.cmap_valid || shot != "" || near.lifted != g.cmap_lifted || g.cmap_weather != {cover, base} ||
+		need_cmap := !g.cmap_valid || shot != "" || lifted_tex != g.cmap_lifted || g.cmap_weather != {cover, base} ||
 		             abs(v.eye.x - g.cmap_eye.x) > 2048 || abs(v.eye.z - g.cmap_eye.y) > 2048 || abs(drift - g.cmap_drift) > 4.0
 		if need_cmap {
 			g.cmap_eye = {v.eye.x, v.eye.z}
 			g.cmap_drift = drift
 			g.cmap_weather = {cover, base}
-			g.cmap_lifted = near.lifted
+			g.cmap_lifted = lifted_tex
 			g.cmap_valid = true
 			f.cloud_map = {0, 0, 0.5 / CLOUD_MAP_R, refl_max_h}
 			sdl.PushGPUFragmentUniformData(cmd, 0, &f, size_of(f))
@@ -3138,7 +3211,7 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 			cloud = f.cloud, weather = f.weather,
 			sky_zenith = f.sky_zenith, sky_horizon = f.sky_horizon, sky_misc = f.sky_misc,
 			sun = f.sun.xyz, sunlight = f.sunlight.xyz, skylight = f.skylight.xyz,
-			w = g.w, h = g.h, lifted = near.lifted,
+			w = g.w, h = g.h, lifted = lifted_tex,
 		}
 		if !g.cloud_valid || g.cloud_key != ckey {
 			sdl.PushGPUFragmentUniformData(cmd, 0, &f, size_of(f))
@@ -3305,6 +3378,38 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 		sdl.BindGPUVertexBuffers(pass, 0, &binding, 1)
 		sdl.DrawGPUPrimitives(pass, island.ribbon_count, 1, 0, 0)
 	}
+	for &slot in tile_pool.slots {
+		if sync.atomic_load_explicit(&slot.state, .Acquire) != .Ready || !slot.gpu_ready do continue
+		tf := &slot.formed
+		if tf.ribbon == nil && tf.falls == nil do continue
+		dx := f64(tf.region.origin.x) - v.eye.x
+		dz := f64(tf.region.origin.y) - v.eye.z
+		if max(abs(dx - f64(focus.x)), abs(dz - f64(focus.z))) > TILE_CORE/2 + (RADIUS + 2)*DETAIL_CHUNK do continue
+		from_eye := [4]f32{f32(dx), f32(-v.eye.y), f32(dz), -1}
+		if tf.ribbon == nil do continue
+		if !river_bound {
+			sdl.BindGPUGraphicsPipeline(pass, g.river)
+			sdl.BindGPUFragmentSamplers(pass, 0, &river_fs_bindings[0], 8)
+			river_bound = true
+		}
+		sdl.PushGPUVertexUniformData(cmd, 1, &from_eye, size_of(from_eye))
+		binding := sdl.GPUBufferBinding{buffer = tf.ribbon}
+		sdl.BindGPUVertexBuffers(pass, 0, &binding, 1)
+		sdl.DrawGPUPrimitives(pass, tf.ribbon_count, 1, 0, 0)
+	}
+	if g.continent_ribbon != nil {
+		if !river_bound {
+			sdl.BindGPUGraphicsPipeline(pass, g.river)
+			sdl.BindGPUFragmentSamplers(pass, 0, &river_fs_bindings[0], 8)
+			river_bound = true
+		}
+		centre := continent_centre_world()
+		from_eye := [4]f32{f32(centre.x - v.eye.x), f32(-v.eye.y), f32(centre.y - v.eye.z), 1}
+		sdl.PushGPUVertexUniformData(cmd, 1, &from_eye, size_of(from_eye))
+		binding := sdl.GPUBufferBinding{buffer = g.continent_ribbon}
+		sdl.BindGPUVertexBuffers(pass, 0, &binding, 1)
+		sdl.DrawGPUPrimitives(pass, g.continent_ribbon_count, 1, 0, 0)
+	}
 
 	// 3. g.water: Far ocean (depth_write = false, high nearshore ring density, 0 discard!)
 	if far_sea_visible {
@@ -3368,6 +3473,22 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 		sdl.BindGPUVertexBuffers(pass, 0, &binding, 1)
 		sdl.DrawGPUPrimitives(pass, 4, cnt, 0, 0)
 		g.water_drawn += int(cnt)
+	}
+	for &slot in tile_pool.slots {
+		if sync.atomic_load_explicit(&slot.state, .Acquire) != .Ready || !slot.gpu_ready do continue
+		tf := &slot.formed
+		if tf.ribbon == nil && tf.falls == nil do continue
+		dx := f64(tf.region.origin.x) - v.eye.x
+		dz := f64(tf.region.origin.y) - v.eye.z
+		if max(abs(dx - f64(focus.x)), abs(dz - f64(focus.z))) > TILE_CORE/2 + (RADIUS + 2)*DETAIL_CHUNK do continue
+		from_eye := [4]f32{f32(dx), f32(-v.eye.y), f32(dz), -1}
+		if tf.falls == nil do continue
+		bind_falls(g, pass, &falls_fs_bindings, &falls_bound)
+		sdl.PushGPUVertexUniformData(cmd, 1, &from_eye, size_of(from_eye))
+		binding := sdl.GPUBufferBinding{buffer = tf.falls}
+		sdl.BindGPUVertexBuffers(pass, 0, &binding, 1)
+		sdl.DrawGPUPrimitives(pass, 4, tf.falls_count, 0, 0)
+		g.water_drawn += int(tf.falls_count)
 	}
 	if g.sheets_count > 0 && g.sheets_buf != nil {
 		bind_falls(g, pass, &falls_fs_bindings, &falls_bound)

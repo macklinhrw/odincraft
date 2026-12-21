@@ -42,6 +42,9 @@ Mat :: enum u16 {
 	Mudstone_Gravel, Siltstone_Gravel, Sandstone_Gravel, Grit_Gravel, Limestone_Gravel, Basalt_Gravel, Scoria_Gravel, Rhyolite_Gravel, Tuff_Gravel, Reef_Gravel,
 	Red_Sandstone_Gravel, Chalk_Gravel, Coal_Gravel, Breccia_Gravel, Dolerite_Gravel, Granite_Gravel, Slate_Gravel, Schist_Gravel, Gneiss_Gravel, Quartzite_Gravel, Hornfels_Gravel, Marble_Gravel,
 	Birch_Leaves, Alder_Leaves, Peat,
+	// Continental true-color Earth surface covers, arid/alpine grounds and canopies (Realism R1B)
+	Dry_Grass, Steppe_Earth, Sage_Scrub, Red_Earth, Alkali_Flat, Tundra_Heath, Lichen_Rock, Glacier_Ice, Marsh_Reeds, Mudflat,
+	Conifer_Needles, Olive_Leaves, Deep_Canopy,
 }
 
 Material :: struct {
@@ -53,7 +56,7 @@ Material :: struct {
 
 MATERIALS := [Mat]Material{
 	.Air       = {{1.0, 0.0, 1.0}, 0, 0, .Air},
-	.Grass     = {{0.070, 0.135, 0.032}, 0, 0, .Air},
+	.Grass     = {{0.058, 0.098, 0.032}, 0, 0, .Air},
 	.Dirt      = {{0.130, 0.085, 0.048}, 0, 0, .Air},
 	.Stone     = {{0.165, 0.155, 0.140}, 0, 0, .Air},
 	.Sand      = {{0.330, 0.285, 0.180}, 0, 0, .Air},
@@ -62,13 +65,13 @@ MATERIALS := [Mat]Material{
 	.Leaves    = {{0.021, 0.074, 0.017}, 0, 0, .Air},   // tabu: dark and glossy
 	.Gravel    = {{0.105, 0.097, 0.085}, 0, 0, .Air},
 	.Shii_Bark       = {{0.087, 0.070, 0.055}, 0, 0, .Air},   // dark grey-brown, furrowed
-	.Shii_Leaves     = {{0.074, 0.139, 0.021}, 0, 0, .Air},  // olive with a yellow cast
+	.Shii_Leaves     = {{0.048, 0.088, 0.024}, 0, 0, .Air},   // muted olive-green evergreen broadleaf
 	.Grey_Bark       = {{0.184, 0.177, 0.151}, 0, 0, .Air},   // smooth and pale, on camellia and hisakaki
 	.Camellia_Leaves = {{0.010, 0.048, 0.013}, 0, 0, .Air},   // the darkest, with red flowers
 	.Hisakaki_Leaves = {{0.045, 0.087, 0.023}, 0, 0, .Air},   // small, dull
 	.Pine_Bark       = {{0.106, 0.087, 0.074}, 0, 0, .Air},   // black pine: dark plates
 	.Pine_Needles    = {{0.015, 0.058, 0.028}, 0, 0, .Air},
-	.Scrub_Leaves    = {{0.058, 0.128, 0.030}, 0, 0, .Air},  // tobira and its like: glossy mid green
+	.Scrub_Leaves    = {{0.050, 0.085, 0.034}, 0, 0, .Air},   // tobira and coastal scrub: muted earthy mid-green
 	.Wood_End        = {{0.300, 0.190, 0.105}, 0, 0, .Air},   // the wood inside: tabu's is reddish
 	.Shii_End        = {{0.330, 0.240, 0.140}, 0, 0, .Air},
 	.Grey_End        = {{0.400, 0.320, 0.210}, 0, 0, .Air},   // camellia's pale and fine
@@ -78,8 +81,8 @@ MATERIALS := [Mat]Material{
 	.Grey_Across     = {{0.184, 0.177, 0.151}, 0, 0, .Air},
 	.Pine_Across     = {{0.106, 0.087, 0.074}, 0, 0, .Air},
 	.Litter    = {{0.096, 0.058, 0.025}, 0, 0, .Air},      // fallen evergreen leaves
-	.Susuki    = {{0.096, 0.157, 0.038}, 0, 0, .Air},    // susuki grass and dwarf bamboo
-	.Dune      = {{0.128, 0.139, 0.062}, 0, 0, .Air},   // dune grass, straw
+	.Susuki    = {{0.122, 0.130, 0.048}, 0, 0, .Air},      // susuki grass and dwarf bamboo, warm olive-straw
+	.Dune      = {{0.185, 0.162, 0.086}, 0, 0, .Air},      // dune grass, warm coastal straw
 	.Black_Sand = {{0.060, 0.057, 0.054}, 0, 0, .Air},   // basalt and cinder sand, dark grey
 	.Shingle       = {{0.128, 0.120, 0.108}, 0, 0, .Air},   // sea-worn pebbles, paler than the rock they came from
 	.Black_Shingle = {{0.075, 0.072, 0.070}, 0, 0, .Air},
@@ -176,10 +179,23 @@ MATERIALS := [Mat]Material{
 	.Gneiss_Gravel         = {{0.176, 0.151, 0.140}, 0, 0, .Air},
 	.Quartzite_Gravel      = {{0.291, 0.286, 0.269}, 0, 0, .Air},
 	.Hornfels_Gravel       = {{0.067, 0.063, 0.060}, 0, 0, .Air},
-	.Birch_Leaves = {{0.090, 0.166, 0.031}, 0, 0, .Air},
-	.Alder_Leaves = {{0.038, 0.109, 0.035}, 0, 0, .Air},
+	.Birch_Leaves = {{0.068, 0.118, 0.030}, 0, 0, .Air},
+	.Alder_Leaves = {{0.036, 0.086, 0.032}, 0, 0, .Air},
 	.Peat         = {{0.042, 0.022, 0.012}, 0, 0, .Air},
 	.Marble_Gravel         = {{0.337, 0.333, 0.317}, 0, 0, .Air},
+	.Dry_Grass       = {{0.210, 0.168, 0.072}, 0, 0, .Air},   // warm golden-ochre steppe, savanna and Mediterranean dry grass
+	.Steppe_Earth    = {{0.235, 0.185, 0.105}, 0, 0, .Air},   // pale dusty semi-arid loess and steppe soil
+	.Sage_Scrub      = {{0.088, 0.096, 0.068}, 0, 0, .Air},   // silvery-olive sagebrush and dry chaparral
+	.Red_Earth       = {{0.225, 0.105, 0.056}, 0, 0, .Air},   // terracotta laterite and arid badlands soil
+	.Alkali_Flat     = {{0.460, 0.435, 0.375}, 0, 0, .Air},   // pale sun-baked endorheic salt and gypsum playa
+	.Tundra_Heath    = {{0.118, 0.092, 0.056}, 0, 0, .Air},   // rusty-brown alpine and arctic heather, sedge and moss
+	.Lichen_Rock     = {{0.155, 0.160, 0.132}, 0, 0, .Air},   // weathered alpine and shield lichen-crusted rock
+	.Glacier_Ice     = {{0.360, 0.500, 0.620}, 0, 0, .Air},   // blue-grey compacted glacier ice and névé
+	.Marsh_Reeds     = {{0.108, 0.102, 0.048}, 0, 0, .Air},   // bronze-olive delta and wetland reedbeds
+	.Mudflat         = {{0.072, 0.066, 0.056}, 0, 0, .Air},   // dark intertidal and estuarine silt mudflat
+	.Conifer_Needles = {{0.016, 0.036, 0.022}, 0, 0, .Air},   // dark boreal and subalpine spruce-fir slate-green
+	.Olive_Leaves    = {{0.052, 0.072, 0.030}, 0, 0, .Air},   // muted dusty olive Mediterranean, savanna and dry-oak canopy
+	.Deep_Canopy     = {{0.019, 0.052, 0.020}, 0, 0, .Air},   // rich dark MODIS-true rainforest and temperate canopy
 }
 
 // A rock's broken and gravel forms (its scree is its `loose` in MATERIALS), and the rock it becomes
@@ -212,9 +228,11 @@ Trait :: enum u8 {
 }
 @(rodata) TRAITS := #partial [Mat]bit_set[Trait]{
 	.Grass = {.Cover, .Grass}, .Litter = {.Cover, .Litter}, .Susuki = {.Cover, .Susuki}, .Dune = {.Cover, .Dune}, .Dirt = {.Cover},   // the dirt is the earth of a trail
-	.Sand = {.Sand}, .Silt = {.Silt},
+	.Dry_Grass = {.Cover, .Dune}, .Steppe_Earth = {.Cover}, .Sage_Scrub = {.Cover, .Dune}, .Red_Earth = {.Cover}, .Tundra_Heath = {.Cover}, .Marsh_Reeds = {.Cover, .Susuki},
+	.Sand = {.Sand}, .Silt = {.Silt}, .Alkali_Flat = {.Sand}, .Mudflat = {.Silt}, .Lichen_Rock = {.Rubble},
 	.Wood = {.Bark}, .Shii_Bark = {.Bark}, .Grey_Bark = {.Bark}, .Pine_Bark = {.Bark},
 	.Leaves = {.Leaf}, .Shii_Leaves = {.Leaf}, .Camellia_Leaves = {.Leaf}, .Hisakaki_Leaves = {.Leaf}, .Pine_Needles = {.Leaf}, .Scrub_Leaves = {.Leaf}, .Birch_Leaves = {.Leaf}, .Alder_Leaves = {.Leaf},
+	.Conifer_Needles = {.Leaf}, .Olive_Leaves = {.Leaf}, .Deep_Canopy = {.Leaf},
 	.Sandstone = {.Passes}, .Grit = {.Passes}, .Limestone = {.Passes}, .Basalt = {.Passes}, .Scoria = {.Passes}, .Tuff = {.Passes}, .Reef = {.Passes, .Sinks},
 	.Red_Sandstone = {.Passes}, .Chalk = {.Passes}, .Granite = {.Passes}, .Gneiss = {.Passes}, .Quartzite = {.Passes}, .Marble = {.Passes},   // through their pores, or the cracks of the hard ones
 	.Mudstone_Scree = {.Rubble}, .Siltstone_Scree = {.Rubble}, .Sandstone_Scree = {.Rubble}, .Grit_Scree = {.Rubble}, .Limestone_Scree = {.Rubble},
@@ -248,13 +266,17 @@ NO_WATER    :: -1e6
 
 // The ground under one chunk and its border.
 Columns :: struct {
+	mixed: bool, // the chunk can contain several owners or far continental ground
+	kind: [P*P]Tree_Kind,
+
 	still:  [P*P]bool,  // finite lake or pond water
 	former: [P*P]f32,   // old channel beneath silt
 	top:    [P*P]i32,   // elevation of the top face, metres
 	ground: [P*P]i32,   // elevation of the ground, which is lower than the top under a canopy
 	crown:  [P*P][2]i32, // the underside and top of a single tree's crown over the ground, where one hangs here
 	stem:   [P*P]u8,    // where a trunk stands in the cell: 1 + its x + 4 times its z in metres from the cell's corner, or 0
-	kind:   [P*P]Tree_Kind, // the species of that crown and trunk
+	leaf:   [P*P]Mat,   // the crown at its tree’s root, even when a branch crosses a tile
+	bark:   [P*P]Mat,   // the trunk can belong to a different, overtopped tree
 	water:  [P*P]f32,   // level of the river or sea standing here, or NO_WATER
 	mat:    [P*P]Mat,   // what the surface is made of
 	floor:  [P*P]Mat,   // what the ground is made of: the same, but under a canopy that is part of the column, whose surface is leaf
@@ -918,6 +940,7 @@ Ground :: struct {
 	water:    f32,   // level of the river or sea standing here, or NO_WATER
 	cover:    Mat,   // river gravel, the loose rock lying under a face, or the stones of a shore; Air for none
 	fallen:   f32,   // depth of the loose rock fallen from a face, under any gravel
+	rockfall: f32,   // fraction of the slope swept by debris below a glacial wall
 	laid:     f32,   // depth of the sand or stones the waves have laid on a shore
 }
 
@@ -1885,6 +1908,7 @@ Ground_Hints :: struct {
 }
 
 ground_core :: proc(x, z, cell: f64, hints: Ground_Hints, p_out: ^Point = nil) -> (g: Ground) {
+	if region.on_continent do return tile_ground(x, z, cell)
 	level := land_level(cell)
 	raw_slope := hints.raw_slope if hints.has_samples else land_at(land.slope, land.n, x, z)
 	steep := max(raw_slope, 0)
@@ -2086,12 +2110,14 @@ waters_edge :: proc(h, steep: f32, x, z, cell: f64, no_surf := false) -> (top, l
 // rounded, the tallest where two meet, so that they lie in heaps.
 stones :: proc(x, z: f64, chance, size: f32) -> (h: f32) {
 	if chance <= 0 do return
-	gx, gz := i32(math.floor(x/3)), i32(math.floor(z/3))
+	hx, hz := hash_pos(x, z)
+	hs := hash_seed()
+	gx, gz := i32(math.floor(hx/3)), i32(math.floor(hz/3))
 	for j in gz - 1..=gz + 1 do for i in gx - 1..=gx + 1 {
-		r := hash(i, j, seed + 730)
+		r := hash(i, j, hs + 730)
 		if f32(r & 0xFF)/255 >= chance do continue
 		rad := size*(1.3 + f32((r >> 8) & 0xFF)/255)   // none so small that it is one block, which reads as a box
-		dx, dz := f32(x) - (f32(i)*3 + 3*f32((r >> 16) & 0xFF)/255), f32(z) - (f32(j)*3 + 3*f32(r >> 24)/255)
+		dx, dz := f32(hx) - (f32(i)*3 + 3*f32((r >> 16) & 0xFF)/255), f32(hz) - (f32(j)*3 + 3*f32(r >> 24)/255)
 		if q := (dx*dx + dz*dz)/(rad*rad); q < 1 do h = max(h, rad*math.sqrt(1 - q))
 	}
 	return
@@ -2160,6 +2186,8 @@ SURFACES := [?]Surface{
 	{"shingle", "the waves round the stones the shore gives them and throw them up in a bank", .Shingle, {{.Beach, 0.3, ANY, 0}}},
 	{"washed rock", "the waves wash the rock bare to this height, and a little way under the sea, where sand cannot settle for them", .Air, {{.Surf, 0.1, ANY, 0}, {.Washed, 0, ANY, 0}, {.Height, -1.5, ANY, 0}}},
 	{"lake bed", "silt settles out of the still water of a lake or pond", .Silt, {{.Under_Water, 0, ANY, 0}}},
+	{"alpine face", "snow sheds from the steepest faces above the tree line", .Air, {{.Continental, 0.5, ANY, 0}, {.Steepness, 0.78, ANY, 0}, {.Temperature, -ANY, 0, 0}}},
+	{"permanent snow", "snow covers the cold slope throughout the year", .Snow, {{.Continental, 0.5, ANY, 0}, {.Temperature, -ANY, -2, 0}, {.Steepness, -ANY, 0.78, 0}, {.Glacial, -ANY, 0.34, 0}}},
 	{"loose rock", "rock fallen from the face above lies at its angle of rest", .Air, {{.Fallen, 0, ANY, 0}}},
 	{"bare rock", "soil cannot hold on ground this steep, so the beds show", .Air, {{.Too_Steep, 0, ANY, 0}}},
 	{"sea floor", "sand settles under the sea where the waves do not stir it", .Sand, {{.Height, -ANY, 0.5, 0}}},
@@ -2177,6 +2205,7 @@ shore_of :: #force_inline proc "contextless" (m, bed: Mat) -> Mat {
 
 // Exact fast evaluator for SURFACES (same order and strict window bounds as SURFACES).
 surface_row_fast :: proc(p: ^Point, no_fans, no_trails, no_lake, no_scar: bool) -> int {
+	if region.on_continent do return tile_surface_row(p)
 	if p.cover == .Gravel do return 0
 	// Rows 1-3 all require Fan > 0 and Height in (-3, 4].
 	if !no_fans && p.h > -3 && p.h <= 4 {
@@ -2206,19 +2235,19 @@ surface_row_fast :: proc(p: ^Point, no_fans, no_trails, no_lake, no_scar: bool) 
 	if !no_lake && in_slide(p.x, p.z) {
 		if l := lake_near(p.x, p.z); l != nil && l.level > p.h do return 8
 	}
-	// Row 9: loose rock.
-	if p.fallen > 0 do return 9
-	// Row 10: bare rock.
-	if p.steep > SOIL_HIGH do return 10
-	if p.steep > SOIL_LOW && p.steep - soil_limit(p.x, p.z, p.cell, point_vary(p)) > 0 do return 10
-	// Row 11: sea floor.
-	if p.h <= 0.5 do return 11
-	// Row 12: bare scar.
+	// Row 11: loose rock.
+	if p.fallen > 0 do return 11
+	// Row 12: bare rock.
+	if p.steep > SOIL_HIGH do return 12
+	if p.steep > SOIL_LOW && p.steep - soil_limit(p.x, p.z, p.cell, point_vary(p)) > 0 do return 12
+	// Row 13: sea floor.
+	if p.h <= 0.5 do return 13
+	// Row 14: bare scar.
 	if !no_scar && in_slide(p.x, p.z) && region.features[landslide.feature].age <= 1e4 {
-		if s := grid_at(land.slid, p); s < -0.5 && grid_le(land.soil, p, 0.15) do return 12
+		if s := grid_at(land.slid, p); s < -0.5 && grid_le(land.soil, p, 0.15) do return 14
 	}
-	// Row 13: trail.
-	if !no_trails && p.cell <= 2 && trail_near(p.x, p.z) - 0.5*f32(p.cell - 1) <= 0.75 do return 13
+	// Row 15: trail.
+	if !no_trails && p.cell <= 2 && trail_near(p.x, p.z) - 0.5*f32(p.cell - 1) <= 0.75 do return 15
 	return len(SURFACES) - 1
 }
 
@@ -2252,6 +2281,7 @@ surface_at_core :: proc(x, z, cell: f64, hints: Ground_Hints, uniform_com: i16, 
 }
 
 surface_at :: proc(x, z, cell: f64, at: ^Point = nil) -> (g: Ground, m: Mat, plants: Maybe(Community_Kind)) {
+	if region.on_continent do return tile_surface_at(x, z, cell, at)
 	return surface_at_core(x, z, cell, {}, -1, nil, at)
 }
 
@@ -2264,10 +2294,13 @@ open_sea :: proc(key: Key) -> bool {
 	s := f64(i32(1) << u32(key.level))
 	if s <= COARSE do return false
 	lo := [2]f64{f64(key.x), f64(key.z)}*CHUNK*s
+	hi := lo + CHUNK*s
 	for &f in formed {
 		o, h := [2]f64{f64(f.island.origin.x), f64(f.island.origin.y)}, f.island.size/2
-		if lo.x < o.x + h && lo.x + CHUNK*s > o.x - h && lo.y < o.y + h && lo.y + CHUNK*s > o.y - h do return false
+		if lo.x < o.x + h && hi.x > o.x - h && lo.y < o.y + h && hi.y > o.y - h do return false
 	}
+	pad := max(s, f64(CONTINENT_CELL))
+	if continent_has_land(lo.x - pad, lo.y - pad, hi.x + pad, hi.y + pad, margin = 20) do return false
 	return true
 }
 
@@ -2416,10 +2449,9 @@ grid_sample_chunk :: proc(v: []f32, n: int, cx, cz: i32, cell, ox, oz: f64, out:
 // crowns hung over the ground on their trunks while cells are small enough to show them, then
 // a canopy that is part of the columns. Each column is the island's whose region holds it, or
 // the open sea's, whose floor lies level with every region's rim.
-gen_columns :: proc(level, cx, cz: i32, c: ^Columns, flood: f32 = 0) {
+gen_columns :: proc(level, cx, cz: i32, c: ^Columns, flood: f32 = 0, held_box: ^Region_Box = nil) {
 	s := i32(1) << u32(level)
 	cell := f64(s)
-	if level == 0 do c.forest = new([P*P]Forest_Floor, context.temp_allocator)
 
 	wx_min := (f64(cx*CHUNK - 1) + 0.5)*cell
 	wz_min := (f64(cz*CHUNK - 1) + 0.5)*cell
@@ -2427,6 +2459,12 @@ gen_columns :: proc(level, cx, cz: i32, c: ^Columns, flood: f32 = 0) {
 	wz_max := (f64(cz*CHUNK + P - 2) + 0.5)*cell
 	whole, any_island := chunk_island(wx_min, wz_min, wx_max, wz_max)
 
+	c.mixed = continent_world.ready && whole == nil
+	if c.mixed {
+		tile_gen_columns(level, cx, cz, c, flood, held_box)
+		return
+	}
+	if level == 0 do c.forest = new([P*P]Forest_Floor, context.temp_allocator)
 	// Wholly open sea: fill directly in O(P*P) without per-column bind_at or surface_at.
 	if !any_island {
 		for k in 0..<P*P {
@@ -3207,8 +3245,9 @@ block_below :: #force_inline proc(surface: Mat, depth: i32, bed: Mat, soil: ^Soi
 		return soil.top if depth == 1 else soil.foot if depth == deep - 1 && deep > 2 else soil.sub
 	}
 	#partial switch surface {
-	case .Sand, .Silt, .Black_Sand, .Shingle, .Black_Shingle: return surface if depth < 4 else bed
+	case .Sand, .Silt, .Black_Sand, .Shingle, .Black_Shingle, .Mudflat, .Alkali_Flat: return surface if depth < 4 else bed
 	case .Snow:  return .Snow if depth < 2 else bed
+	case .Glacier_Ice: return .Glacier_Ice if depth < 6 else bed
 	}
 	if is(surface, PEBBLES) do return surface if depth < 2 else bed
 	if is(surface, RUBBLE) do return surface if depth < 5 else bed   // loose rock lies on the bed
@@ -3219,7 +3258,8 @@ block_below :: #force_inline proc(surface: Mat, depth: i32, bed: Mat, soil: ^Soi
 // `hi` widen the vertical range, for edits that reach outside the generated ground. They are
 // the island's under the chunk's middle, which stays bound for meshing; a column of the open sea
 // is sand to the bottom.
-gen_volume :: proc(cx, cz: i32, c: ^Columns, lo, hi: i32) -> (blocks: []Mat, y_base, h: i32) {
+gen_volume :: proc(cx, cz: i32, c: ^Columns, lo, hi: i32, held_box: ^Region_Box = nil) -> (blocks: []Mat, y_base, h: i32) {
+	if c.mixed do return tile_gen_volume(cx, cz, c, lo, hi, held_box)
 	wx_min, wz_min := f64(cx*CHUNK - 1) + 0.5, f64(cz*CHUNK - 1) + 0.5
 	wx_max, wz_max := f64(cx*CHUNK + P - 2) + 0.5, f64(cz*CHUNK + P - 2) + 0.5
 	whole, _ := chunk_island(wx_min, wz_min, wx_max, wz_max)
@@ -3648,5 +3688,502 @@ gen_volume :: proc(cx, cz: i32, c: ^Columns, lo, hi: i32) -> (blocks: []Mat, y_b
 		rain_ptr = &chunk_rain
 	}
 	forest_floor(blocks, c, {x0, y_base, z0}, has_leaves, rain_ptr, &leaf_roof if has_leaves && !leaf_dirty else nil, has_lake)
+	return
+}
+
+// World-space sampling across continental tile boundaries.
+joint_depth :: proc(x, z, cell: f64, strike: [2]f32, gap: f32) -> f32 {
+	open := band(14, cell)
+	if open <= 0 || gap <= 0 do return 0
+	a := abs(strike_field(x, z, strike, 24, world_seed + 6610))
+	b := abs(strike_field(x, z, {-strike.y, strike.x}, 15, world_seed + 6614))
+	return open*min(5 + gap, 8)*max(smoothstep(0.34, 0.06, a), 0.70*smoothstep(0.25, 0.03, b))
+}
+
+talus_depth :: proc(wx, wz, cell: f64, cover, grade: f32) -> f32 {
+	held := cover*smoothstep(0.26, 0.59, grade)*smoothstep(1.14, 0.76, grade)
+	if held <= 0 do return 0
+	patch := fbm(wx, wz, 104, cell, 3, world_seed + 6640) + 0.55*fbm(wx, wz, 21, cell, 2, world_seed + 6641)
+	return 3*max(0, held - clamp(0.63 + 0.62*patch, 0.08, 0.95))
+}
+
+tile_ledges :: proc(h, steep: f32, u: Under, x, z, cell: f64) -> (l: Ledge) {
+	l.h, l.rise = h, 1
+	if h < u.roof do return   // a dike, plug or pluton stands whole, with no beds to step
+	beds, flr, bed_idx := rock_stack_for(u)
+	y := stack_position(h, u)
+	n := int(bed_idx[clamp(int(y), 0, STACK_LEN - 1)])
+	if n == 0 || n + 2 >= len(beds) do return
+	bed, floor := beds[n], flr[n]
+	below := beds[n - 1].kind if (region.on_continent || n != rocks.cover_from) else rock_in(h - (y - floor) - 0.5, u, 0)   // a cover's first bed lies on whatever bed the worn surface cut
+	fade := band(2*f64(bed.thick/max(steep, 0.1)), cell)
+	// Thick continental beds can extend across whole valleys. Only
+	// part of a bed weathers back into a ledge at a single contact.
+	if region.on_continent do fade *= min(0.72, 9/max(bed.thick, 1))
+	// A tread on this bed's top: under a weaker bed, or on a thick hard bed standing at the
+	// steepest slope it holds, which breaks as a face whatever lies above it.
+	massive := smoothstep(0.4, 0.6, MATERIALS[bed.kind].strength)*smoothstep(25, 40, bed.thick)*smoothstep(0.85, 1, steep/rocks.law[bed.kind].limit)
+	// A bed is not equally strong all along: it stands as a face only in stretches, most of the
+	// way along the strongest rocks and about a third of the way along the least of the strong, and
+	// between them the hillside runs smooth through it under scrub. So a hill wears crags and
+	// bluffs, not a wall round it at every strong bed.
+	hx, hz := hash_pos(x, z)
+	hs := hash_seed()
+	stands :: proc(beds: []Bed, n: int, hx, hz, cell: f64, hs: u32) -> f32 {
+		return smoothstep(0, 0.15, fbm(hx, hz, 320, cell, 2, hs + 420 + u32(n)) - 0.25 + 2*(MATERIALS[beds[n].kind].strength - 0.6))
+	}
+	top := fade*max(ledge(bed.kind, beds[n + 1].kind, steep), massive)*stands(beds, n, hx, hz, cell, hs)
+	foot := fade*ledge(below, bed.kind, steep)*stands(beds, n - 1, hx, hz, cell, hs)   // a tread at its foot, on the bed below's top
+	if top + foot > 1 do top, foot = top/(top + foot), foot/(top + foot)   // so the ground never folds back over itself
+	q := clamp((y - floor)/bed.thick, 0, 1)
+	p := 1 - q
+	SHARP :: 8   // how abruptly a riser turns into its tread
+	g := q + top*(1 - math.pow(p, SHARP) - q) + foot*(math.pow(q, SHARP) - q)
+	l.rise = 1 + top*(SHARP*math.pow(p, SHARP - 1) - 1) + foot*(SHARP*math.pow(q, SHARP - 1) - 1)
+	l.h = h + bed.thick*(g - q)
+	// Under the riser of the bed above: rock fallen from it, lying from the contact down at its
+	// angle of rest, or where the hillside is steeper than that, no steeper than the hillside,
+	// so it always comes to ground within this bed.
+	above := beds[n + 1].kind
+	if face := fade*max(ledge(above, beds[n + 2].kind, steep), smoothstep(0.9, 1.1, steep/max(rocks.law[above].limit, SOIL_HOLDS)))*stands(beds, n + 1, hx, hz, cell, hs); face > 0 {
+		l.face = above
+		fall := max(REPOSE/max(steep, 0.01), 1)   // its fall per metre of the smooth hillside's
+		if lift := face*(h + bed.thick*p*(1 - fall) - l.h); lift > 0 {
+			l.h, l.lift, l.rise = l.h + lift, lift, fall
+		}
+	}
+	return
+}
+
+tile_shaped :: proc(x, z, cell: f64, back: f32 = 0) -> (l: Ledge, steep: f32, under: Under) {
+	level := clamp(int(math.log2(cell)) - 4, 0, len(land.z) - 1)   // the land's grid as coarse as the cell, or its finest
+	steep = max(land_at(land.slope, land.n, x, z), 0)
+	under = rock_base(x, z, cell)
+	l = tile_ledges(land_at(land.z[level], land.n >> uint(level), x, z) - back*steep, steep, under, x, z, cell)
+	return
+}
+
+tile_ground :: proc(x, z, cell: f64) -> (g: Ground) {
+	l, steep, under := tile_shaped(x, z, cell)
+	g.under = under
+	near := band(8, cell)   // cracks are gone by 4 m cells
+	hx, hz := hash_pos(x, z)
+	hs := hash_seed()
+	// A face that breaks along its cracks: each block between two cracks stands up to a metre
+	// forward of the face or back from it, so the face breaks into prisms. One set of cracks
+	// runs along the strike of the beds and the other across it, each bed with its own.
+	beds, _, bed_idx := rock_stack_for(under)
+	n := int(bed_idx[stack_index(l.h - 0.5, under)]) if l.h - 0.5 >= under.roof else -1
+	kind := beds[n].kind if (n >= 0 && n < len(beds)) else under.body
+	gap := MATERIALS[kind].crack
+	back := f32(0)
+	if near > 0 && l.lift == 0 && gap >= 1 {
+		if bare := near*smoothstep(1, 1.5, steep*l.rise/rocks.law[kind].limit); bare > 0 {
+			strike := rock_strike(x, z)
+			u, v := (hx*strike.x + hz*strike.y)/f64(gap), (hz*strike.x - hx*strike.y)/f64(2.5*gap)
+			across := i32(math.floor(v + f64(hash01(i32(n), 1, hs + 401))))
+			along := i32(math.floor(u + f64(hash01(across, i32(n), hs + 402))))
+			back = 2*bare*(hash01(along, across, hs + 403 + u32(n)) - 0.5)
+		}
+	}
+	if region.on_continent && steep > 0.62 && l.h > 5 && gap > 0 {
+		dir := rock_strike(x, z)
+		depth := joint_depth(hx, hz, cell, {f32(dir.x), f32(dir.y)}, gap)
+		// Measure retreat horizontally, then read the beds and their
+		// scree again. Limit vertical relief on near-vertical faces.
+		back += min(depth, 16/steep)*smoothstep(0.62, 1.35, steep)*smoothstep(5, 24, l.h)
+	}
+	if back != 0 do l, _, _ = tile_shaped(x, z, cell, back)
+	if l.lift > 0 do g.cover, g.fallen = MATERIALS[l.face].loose, l.lift
+	// Small rises and hollows the simulation is too coarse to hold: more on slopes, none at
+	// the shore, and none on a ledged face or loose rock, whose shapes have their own causes.
+	h := l.h + fbm(hx, hz, 70, cell, 3, hs + 80)*(0.5 + 2.2*min(steep, 1))*smoothstep(0, 3, l.h)*min(l.rise, 1)*(1 - smoothstep(0, 1, l.lift))
+	// Let the formed lake floor and its sill survive the small rises and
+	// hollows above. A notch in the sill would drain the lake. Only the
+	// stream leaving it cuts the outlet, below.
+	lake := lake_near(x, z)
+	if lake != nil && cell <= LAND_CELL {
+		bed := land_at(land.z[0], land.n, x, z)
+		h = math.lerp(bed, h, smoothstep(0, 2, bed - lake.level))
+	}
+	// Blocks of the cap lie where the slide left them, as large as a room or a house: one in
+	// about six of the 7 m squares of its debris, more where it lies thick.
+	if t := slid_at(x, z); t > 2 && cell <= 2 {
+		gx, gz := i32(math.floor(x/7)), i32(math.floor(z/7))
+		if r := hash(gx, gz, seed + 710); f32(r & 0xFF)/255 < min(t/60, 0.3) {
+			size := 2 + f64((r >> 8)%4)
+			bx, bz := f64(gx)*7 + size/2 + f64((r >> 12)%u32(8 - size)), f64(gz)*7 + size/2 + f64((r >> 16)%u32(8 - size))
+			// Its corners are worn and its top is humped, longer one way than the other: a box reads as built.
+				u, v := (x - bx)/(size/2), (z - bz)/(size/2)*(1.5 if (r >> 28) & 1 == 0 else 0.7)
+				if q := f32(u*u*u*u + v*v*v*v); q < 1 do h, g.cover, g.fallen = h + f32(1 + (r >> 20)%u32(size))*math.sqrt(1 - q) + 0.5, landslide.rock, 1
+		}
+	}
+	h, g.laid = tile_waters_edge(h, x, z, cell)
+	gravel: bool
+	g.h, gravel, g.water = tile_river_cut(h, x, z, cell, &g)
+	if g.water == NO_WATER && cell <= 2 do if bed, level, ok := tile_marsh_pool(x, z); ok && bed < g.h do g.h, g.water = bed, level
+	if lake != nil && h < lake.level {
+		// Where a stream crosses the lake, keep the lower bed.
+		g.former, g.rise = 0, 0
+		g.h, gravel = min(g.h, h), false
+		g.water, g.still = lake.level, true
+	}
+	g.steep = steep*l.rise
+	if len(land.talus) > 0 && g.fallen == 0 && g.water == NO_WATER && !gravel && g.laid == 0 {
+		g.rockfall = land_at(land.talus, land.n, x, z)
+		if g.rockfall > 0 {
+			g.fallen = talus_depth(hx, hz, cell, g.rockfall, g.steep)
+			if g.fallen > 0 do g.cover = MATERIALS[rock_in(g.h - 0.5, under, rock_level(cell))].loose
+		}
+	}
+	if g.laid > 0 do g.cover = MATERIALS[rock_in(g.h - g.laid - 0.5, under, rock_level(cell))].loose
+	if gravel do g.cover = .Gravel
+	// At the mouth of a short steep stream, the blocks its floods rolled there, as large as its rock
+	// breaks and the thickest nearest the mouth, with cobbles of its rock between them.
+	if f, near := fan_at(x, z); f != nil && f.measured[1].value > BLOCKS_GRADE && g.h > -3 && g.h < 4 && land_at(land.inland, land.n, x, z) < 40 {
+		rock := mouth_rock(f^)
+		g.cover = FORMS[rock].gravel if FORMS[rock].gravel != .Air else .Gravel
+		if cell <= 2 do if b := tile_stones(x, z, 0.55*near*smoothstep(BLOCKS_GRADE, 3*BLOCKS_GRADE, f.measured[1].value), clamp(0.4*MATERIALS[rock].crack, 0.8, 1.8)); b > 0 {
+			g.h, g.laid, g.cover = g.h + b, g.laid + b, MATERIALS[rock].loose if MATERIALS[rock].loose != .Air else rock
+		}
+	}
+	if t, rubble := stack_at(x, z, cell, g.h, under); t > g.h {   // a stack is bare rock to its top
+		if rubble do g.laid, g.cover = g.laid + t - g.h, MATERIALS[rock_in(g.h - 0.5, under, rock_level(cell))].loose
+		else do g.steep = 3
+		g.h, g.water = t, NO_WATER
+	}
+	if g.h < SEA_SURFACE do g.water = max(g.water, SEA_SURFACE)
+	return
+}
+
+tile_waters_edge :: proc(h: f32, x, z, cell: f64) -> (top, laid: f32) {
+	top = h
+	if h > 6 || h < SHORE_BASE do return
+	surf := land_at(land.surf, land.n, x, z)
+	if surf < 0.01 do return
+	slope := max(land_at(land.slope, land.n, x, z), 0.02)
+	hx, hz := hash_pos(x, z)
+	hs := hash_seed()
+	// A bench at the sea's level under steep ground, where the waves cut the foot of a cliff back,
+	// with gullies and pools along the strike of the beds, where they found a weakness. A gentle
+	// shore has none: the land runs down into the sea, and the rock the forming cut lies under it.
+	if open := smoothstep(0.1, 0.2, surf)*smoothstep(0.45, 0.8, slope); open > 0 {
+		along := rock_strike(x, z)
+		u, v := hx*along.x + hz*along.y, hz*along.x - hx*along.y
+		flat := 0.2 + 0.9*fbm(u/2, v, 10, cell, 3, hs + 740) - (1.3 if fbm(u/4, v, 5, cell, 2, hs + 741) < -0.2 else 0)
+		top += open*smoothstep(-4.5, -2.5, h)*max(flat - h, 0)
+	}
+	sand := smoothstep(-0.05, 0.05, sand_kept(x, z))
+	berm := 1.2 + 6*surf*(1 - sand) + 0.3*fbm(hx, hz, 60, cell, 2, hs + 742)
+	face := math.lerp(f32(0.22), 0.06, sand)
+	out := max(berm - top, 0)/slope - 30*sand*clamp(sand_kept(x, z), 0, 0.5)   // metres seaward of the berm's edge
+	TOE :: -2.5   // the face reaches down to here, and the bank ends in a steep front under the water
+	s := berm - face*max(out, 0)
+	if s < TOE do s = TOE - 0.6*(TOE - s)/face
+	if s > top do laid = (s - top)*(1 - smoothstep(0.8, 1.5, slope))*(1 - smoothstep(0.2, 0.3, surf))
+	top += laid
+	if cell <= 2 {
+		// Boulders lie in heaps along the foot of what stands over the platform, larger under a cliff.
+		chance := smoothstep(0.15, 0.3, surf)*smoothstep(0.6, 1.2, top)*(1 - smoothstep(3, 6, top))*smoothstep(-0.3, 0.1, fbm(hx, hz, 40, cell, 2, hs + 743))
+		if b := tile_stones(x, z, 0.45*chance, 1 + 0.6*smoothstep(0.4, 1.5, slope)); b > 0 do top, laid = top + b, laid + b
+	}
+	return
+}
+
+tile_stones :: proc(x, z: f64, chance, size: f32) -> (h: f32) {
+	if chance <= 0 do return
+	hx, hz := hash_pos(x, z)
+	hs := hash_seed()
+	gx, gz := i32(math.floor(hx/3)), i32(math.floor(hz/3))
+	for j in gz - 1..=gz + 1 do for i in gx - 1..=gx + 1 {
+		r := hash(i, j, hs + 730)
+		if f32(r & 0xFF)/255 >= chance do continue
+		rad := size*(1.3 + f32((r >> 8) & 0xFF)/255)   // none so small that it is one block, which reads as a box
+		dx, dz := f32(hx) - (f32(i)*3 + 3*f32((r >> 16) & 0xFF)/255), f32(hz) - (f32(j)*3 + 3*f32(r >> 24)/255)
+		if q := (dx*dx + dz*dz)/(rad*rad); q < 1 do h = max(h, rad*math.sqrt(1 - q))
+	}
+	return
+}
+
+tile_marsh_pool :: proc(x, z: f64) -> (bed, level: f32, ok: bool) {
+	if len(land.community) == 0 || !pool_site(x, z) do return
+	hx, hz := hash_pos(x, z)
+	ox, oz := hx - x, hz - z
+	hs := hash_seed()
+	pool_chance := f32(POOLS)
+	if region.on_continent do pool_chance *= smoothstep(-0.1, 0.55, fbm(hx, hz, 120, 1, 2, hs + 762))
+	if pool_chance <= 0.02 do return
+	gx, gz := i32(math.floor(hx/12)), i32(math.floor(hz/12))
+	for j in gz - 1..=gz + 1 do for i in gx - 1..=gx + 1 {
+		r := hash(i, j, hs + 760)
+		if f32(r & 0xFF)/255 >= pool_chance do continue
+		cx, cz := f64(i)*12 + 12*f64((r >> 8) & 0xFF)/255 - ox, f64(j)*12 + 12*f64((r >> 16) & 0xFF)/255 - oz
+		if !pool_site(cx, cz) do continue
+		above := land_at(land.table, land.n, cx, cz)
+		if above < 0 || above > 1.2 do continue
+		rad := 3 + 5*f32(r >> 24)/255
+		q := f32((x - cx)*(x - cx) + (z - cz)*(z - cz))/(rad*rad)*(1 + 0.4*fbm(hx, hz, 6, 1, 2, hs + 761))
+		if q >= 1 do continue
+		w := land_at(land.z[0], land.n, cx, cz) - above
+		if !ok || w > level do bed, level, ok = w - 0.25 - 0.6*(1 - q), w, true
+	}
+	return
+}
+
+tile_surface_at :: proc(x, z, cell: f64, at: ^Point = nil) -> (g: Ground, m: Mat, plants: Maybe(Community_Kind)) {
+	p := point_at(x, z, cell)
+	defer if at != nil do at^ = p
+	row := tile_surface_row(&p)
+	m = SURFACES[row].brings
+	if row == len(SURFACES) - 1 {
+		k, _ := community_at(x, z, cell)
+		m, plants = COMMUNITIES[k].cover, k
+	}
+	if m == .Air do m = p.cover if p.cover != .Air else block_rock(p.h - 0.5, p.under, rock_level(cell))
+	if m == .Sand || m == .Shingle {
+		// Waves mix a narrow dike's grains into those of the beds it
+		// cuts. Its outline shows in bare rock but not through the sand.
+		source := p.under
+		if source.narrow do source.roof = NO_ROOF
+		m = shore_of(m, rock_in(p.h - p.laid - 0.5, source, rock_level(cell)))
+	}
+	if m == .Gravel && len(land.pebble) > 0 do if k := land.pebble[land_cell(x, z)]; k != .Air do m = FORMS[k].gravel   // of the rock upstream
+	return p.g, m, plants
+}
+
+tile_surface_row :: proc(p: ^Point) -> int {
+	for r, i in SURFACES do if host(r.host, p) > 0 do return i
+	return len(SURFACES) - 1
+}
+
+tile_gen_columns :: proc(level, cx, cz: i32, c: ^Columns, flood: f32 = 0, held_box: ^Region_Box = nil) {
+	s := i32(1) << u32(level)
+	cell := f64(s)
+	local_box: Region_Box
+	box := held_box
+	if box == nil {
+		lo_x, lo_z := f64(cx*CHUNK - 1)*cell - TREE_REACH, f64(cz*CHUNK - 1)*cell - TREE_REACH
+		hi_x, hi_z := f64(cx*CHUNK - 1 + P)*cell + TREE_REACH, f64(cz*CHUNK - 1 + P)*cell + TREE_REACH
+		local_box = regions_acquire_box(lo_x, lo_z, hi_x, hi_z, level < FAR_LEVEL)
+		box = &local_box
+	}
+	defer if held_box == nil do regions_release_box(&local_box)
+
+	if level == 0 do c.forest = new([P*P]Forest_Floor, context.temp_allocator)
+	heights: [P*P]f32
+	for j in 0..<i32(P) {
+		for i in 0..<i32(P) {
+			ix, iz := cx*CHUNK + i - 1, cz*CHUNK + j - 1   // cell coordinates at this level, in the world
+			k := j*P + i
+			wx, wz := (f64(ix) + 0.5)*cell, (f64(iz) + 0.5)*cell
+			f := regions_lookup(box, wx, wz)
+			if f == nil {
+				if continent_world.ready {
+					heights[k] = far_column(wx, wz, cell, level, c, k)
+				} else {
+					heights[k], c.water[k], c.mat[k], c.floor[k], c.top[k], c.ground[k] = SEA_BED, SEA_SURFACE, .Sand, .Sand, SEA_BED, SEA_BED
+					c.under[k] = {body = .Sand, roof = 1e9}
+				}
+				continue
+			}
+			if f != here do bind(f)
+			x, z := wx - f64(region.origin.x), wz - f64(region.origin.y)
+			p: Point
+			g, m, plants := surface_at(x, z, cell, &p)
+			heights[k], c.water[k], c.under[k], c.mat[k], c.floor[k] = g.h, g.water, g.under, m, m
+			if s == 1 {
+				c.former[k], c.still[k] = g.former, g.still
+				// Only a normally wet river column supplies high water. The
+				// local solver moves it onto banks and into old channels.
+				if flood > 0 && g.water > 0 && g.water > math.round(g.h) do c.water[k] += flood*g.rise
+				c.forest[k].height = g.h
+				if com, ok := plants.?; ok do c.forest[k].community = 1 + u8(com)
+			}
+			c.top[k] = i32(math.round(heights[k]))
+			if heights[k] < SEA_SURFACE do c.top[k] = min(c.top[k], SEA_LEVEL - 1)   // what the land says is under the sea is drawn under it: a shoal is a shallow, not a raft of sand
+			c.ground[k] = c.top[k]
+			if s <= 8 {
+				c.hollow[k] = hollow_at(x, z, cell, &c.stage[k])
+			}
+			// The canopy: a cell is the leaf of a tree its community would grow, raised to about
+			// the height of that tree's crown.
+			if com, ok := plants.?; ok && s >= 8 {
+				hx, hz := hash_pos(x, z)
+				r := hash(i32(math.floor(hx/cell)), i32(math.floor(hz/cell)), hash_seed() + 160 + u32(level))
+				at := dithered(x, z, r)
+				if land.community[at] != 255 do com = Community_Kind(land.community[at])
+				spacing, tall, old := stand(land.age[at])
+				gap, _, ago := gap_at(x, z, old, land.age[at])
+				if gap do tall *= 1 - math.exp(-ago/STANDS.grows)
+				if (!gap || ago > 26) && f32(r & 0xFFFF)/65536 < cover(com, at, spacing) {
+					kind := pick_species(com, at, f32((r >> 16) & 0xFF)/256)
+					sp := SPECIES[kind]
+					c.top[k] += i32(f32(sp.height[0] + i32((r >> 24) % u32(sp.height[1] - sp.height[0] + 1)))*tall) - 1
+					c.mat[k] = species_leaf(kind, i32(math.floor(x)), i32(math.floor(z)))
+				}
+			}
+		}
+	}
+	// The slope of the ground before it was cut into blocks. Light uses it so that a
+	// hillside shades as a hillside and not only as a staircase. Near island tree crowns keep zero
+	// for leafy texture; continental terrain (and coarse island slopes >= 64 m) keeps ground slope shading.
+	for j in 1..<P - 1 {
+		for i in 1..<P - 1 {
+			k := j*P + i
+			if s < 64 && c.under[k].roof < 1e8 && c.top[k] > c.ground[k] do continue
+			gx := (heights[k + 1] - heights[k - 1])/f32(2*s)
+			gz := (heights[k + P] - heights[k - P])/f32(2*s)
+			// On the first two coarser rock levels a ledge can span
+			// just one column. Include diagonal neighbours (Sobel)
+			// so its lighting follows the ledge across the steps.
+			if s >= 2 && s <= 4 && MATERIALS[c.mat[k]].strength > 0 {
+				a := heights[k + P + 1] - heights[k - P - 1]
+				b := heights[k + P - 1] - heights[k - P + 1]
+				gx = 0.5*gx + (a - b)/f32(8*s)
+				gz = 0.5*gz + (a + b)/f32(8*s)
+			}
+			inv := 127/math.sqrt(gx*gx + gz*gz + 1)
+			c.slope[k] = {u8(128 - gx*inv), u8(128 - gz*inv)}
+		}
+	}
+	if (level == 1 || level == 2) && box.count > 0 {   // trees from ALL overlapping regions/tiles, deduplicated by core ownership
+		trees := make([dynamic]Tree, context.temp_allocator)
+		for hi in 0..<box.count {
+			f := box.holds[hi].formed
+			bound(f)
+			clear(&trees)
+			x0, z0 := (cx*CHUNK - 1)*s - region.origin.x, (cz*CHUNK - 1)*s - region.origin.y
+			tile_trees_in(x0 - TREE_REACH, z0 - TREE_REACH, x0 + P*s + TREE_REACH, z0 + P*s + TREE_REACH, &trees)
+			for t in trees {
+				if region.on_continent {
+					twx, twz := f64(t.x + region.origin.x) + 0.5, f64(t.z + region.origin.y) + 0.5
+					if twx < region.core_lo.x || twx >= region.core_hi.x || twz < region.core_lo.y || twz >= region.core_hi.y do continue
+				}
+				if t.form > (.Between if level == 1 else .Canopy) do continue   // past half a kilometre only the canopy trees: the ones between them are smaller than a cell there
+				mid := crown_at(t)
+				leaf := species_leaf(t.kind, t.x, t.z)
+				for j in max((t.z - TREE_REACH - z0)/s, 0)..=min((t.z + TREE_REACH - z0)/s, P - 1) {
+					for i in max((t.x - TREE_REACH - x0)/s, 0)..=min((t.x + TREE_REACH - x0)/s, P - 1) {
+						dx := f32(x0 + i*s) + f32(s)/2 - mid.x
+						dz := f32(z0 + j*s) + f32(s)/2 - mid.y
+						k := j*P + i
+						lo, hi := envelope(t, math.sqrt(dx*dx + dz*dz))
+						under, over := max(t.base + i32(math.round(lo)), c.ground[k]), t.base + i32(math.round(hi))
+						if over <= under do continue
+						if over > c.crown[k][1] || c.crown[k][1] <= c.crown[k][0] do c.leaf[k] = leaf
+						if c.crown[k][1] > c.crown[k][0] do under, over = min(under, c.crown[k][0]), max(over, c.crown[k][1])
+						c.crown[k] = {under, over}
+					}
+				}
+				// The trunk's own cell always carries crown, so a small tree is never lost between cells.
+				if i, j := (t.x - x0)/s, (t.z - z0)/s; t.x >= x0 && t.z >= z0 && i < P && j < P {
+					k := j*P + i
+					c.stem[k], c.bark[k] = u8(1 + (t.x - x0 - i*s) + 4*(t.z - z0 - j*s)), SPECIES[t.kind].bark
+					if lo, hi := envelope(t, 0); c.crown[k][1] <= c.crown[k][0] do c.crown[k], c.leaf[k] = {max(t.base + i32(math.round(lo)), c.ground[k]), t.base + i32(math.round(hi))}, leaf
+				}
+			}
+		}
+	}
+	c.lo, c.hi = max(i32), min(i32)
+	for k in 0..<P*P {
+		c.lo = min(c.lo, c.ground[k], c.hollow[k][0] if c.hollow[k][1] > c.hollow[k][0] else max(i32))
+		c.hi = max(c.hi, c.top[k], c.crown[k][1] if c.crown[k][1] > c.crown[k][0] else c.top[k])   // a column with no crown has {0, 0}, which over the sea is no top
+	}
+}
+
+tile_gen_volume :: proc(cx, cz: i32, c: ^Columns, lo, hi: i32, held_box: ^Region_Box = nil) -> (blocks: []Mat, y_base, h: i32) {
+	local_box: Region_Box
+	box := held_box
+	if box == nil {
+		lo_x, lo_z := f64(cx*CHUNK - 1 - TREE_REACH), f64(cz*CHUNK - 1 - TREE_REACH)
+		hi_x, hi_z := f64(cx*CHUNK - 1 + P + TREE_REACH), f64(cz*CHUNK - 1 + P + TREE_REACH)
+		local_box = regions_acquire_box(lo_x, lo_z, hi_x, hi_z, true)
+		box = &local_box
+	}
+	defer if held_box == nil do regions_release_box(&local_box)
+
+	Owned_Tree :: struct { t: Tree, owner: ^Formed }
+	all_trees := make([dynamic]Owned_Tree, context.temp_allocator)
+	tmp_trees := make([dynamic]Tree, context.temp_allocator)
+	top := max(hi, c.hi)
+	for bi in 0..<box.count {
+		f := box.holds[bi].formed
+		bound(f)
+		clear(&tmp_trees)
+		tx0, tz0 := cx*CHUNK - 1 - region.origin.x, cz*CHUNK - 1 - region.origin.y
+		tile_trees_in(tx0 - TREE_REACH, tz0 - TREE_REACH, tx0 + P + TREE_REACH, tz0 + P + TREE_REACH, &tmp_trees, true)
+		for t in tmp_trees {
+			if region.on_continent {
+				twx, twz := f64(t.x + region.origin.x) + 0.5, f64(t.z + region.origin.y) + 0.5
+				if twx < region.core_lo.x || twx >= region.core_hi.x || twz < region.core_lo.y || twz >= region.core_hi.y do continue
+			}
+			append(&all_trees, Owned_Tree{t, f})
+			top = max(top, t.base + t.height + 1)
+		}
+	}
+
+	y_base = min(lo, c.lo) - 4   // room below for the rim faces and corner light
+	h = top - y_base + 1
+	blocks = make([]Mat, P*P*int(h))
+	wx0, wz0 := cx*CHUNK - 1, cz*CHUNK - 1
+	for k in 0..<P*P {
+		t := c.top[k]
+		wx, wz := wx0 + i32(k%P), wz0 + i32(k/P)
+		f := regions_lookup(box, f64(wx) + 0.5, f64(wz) + 0.5)
+		if f == nil {
+			if continent_world.ready && t > SEA_BED {
+				rock := c.under[k].body if c.under[k].body != .Air else Mat.Stone
+				surf := c.mat[k]
+				sub := Mat.Dirt if is(surf, COVERS) else surf
+				for y in y_base..<t {
+					d := t - 1 - y
+					blocks[k + int(y - y_base)*P*P] = surf if d == 0 else sub if d < 3 else rock
+				}
+			} else {
+				for y in y_base..<t do blocks[k + int(y - y_base)*P*P] = .Sand
+			}
+			continue
+		}
+		if f != here do bind(f)
+		x, z := wx - region.origin.x, wz - region.origin.y
+		hx, hz := hash_block(x, z)
+		hs := hash_seed()
+		soil, deep := &SOILS[0], i32(0)
+		if is(c.mat[k], COVERS) {
+			p := Point{x = f64(x) + 0.5, z = f64(z) + 0.5, cell = 1}
+			p.former = c.former[k]
+			row, depth := soil_at(&p)
+			soil, deep = &SOILS[row], 1 + i32(math.ceil(depth))
+		}
+		debris := slid_at(f64(x) + 0.5, f64(z) + 0.5)   // a slide's broken rock lies over the beds
+		for y in y_base..<t {
+			stone := hash01(hx + y*131, hz, hs + 190) < soil.stones
+			bed := (landslide.rock if c.mat[k] == landslide.rock && t - y <= 6 else MATERIALS[landslide.rock].loose) if f32(t - y) <= debris else block_rock(f32(y) + 0.5, c.under[k], 0)   // a block of the cap is whole
+			b := block_below(c.mat[k], t - 1 - y, bed, soil, deep, stone)
+			// A beach has its colour already. Only soil can bring new sand.
+			blocks[k + int(y - y_base)*P*P] = shore_of(b, bed) if deep > 0 else b
+		}
+		if span := c.hollow[k]; span[1] > span[0] {
+			for y in span[0]..<min(span[1], t) do blocks[k + int(y - y_base)*P*P] = .Air
+			// Fragments collect on the floor of a collapsed roof.
+			if span[1] >= t && span[0] > y_base && opened_hollow(x, z) {
+				m := rock_in(f32(span[0]) - 0.5, c.under[k], 0)
+				if loose := MATERIALS[m].loose; loose != .Air do blocks[k + int(span[0] - 1 - y_base)*P*P] = loose
+			}
+		}
+	}
+	for tr in all_trees {
+		if tr.owner != here do bind(tr.owner)
+		tx0, tz0 := wx0 - region.origin.x, wz0 - region.origin.y
+		if tr.t.form == .Fallen || tr.t.form == .Stump do fallen_blocks(blocks, tr.t, {tx0, y_base, tz0}, c)
+		else do grow(blocks, tr.t, {tx0, y_base, tz0}, c)
+	}
+	cf := regions_lookup(box, f64(cx*CHUNK + CHUNK/2), f64(cz*CHUNK + CHUNK/2))
+	if cf != nil {
+		if cf != here do bind(cf)
+		forest_floor(blocks, c, {wx0 - region.origin.x, y_base, wz0 - region.origin.y})
+	} else if home != nil && here != home {
+		bind(home)
+	}
 	return
 }

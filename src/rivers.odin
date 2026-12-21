@@ -114,31 +114,28 @@ Rivers :: struct {
 // A channel's width grows as the root of its flow and its depth as the flow to the power 0.4
 // (Leopold and Maddock). Before local variation, a brook is at least a block wide,
 // a stream carrying 63 L/s is 3.5 m wide and one carrying 410 L/s is 9 m wide.
+// On continental tiles, width is uncapped past 28 m so major continental rivers grow naturally
+// into wide alluvial river belts (>= 32 m wide).
+BELT_HALF :: 16.0   // half-width (m) above which continental rivers form grid-carved river belts (>= 32 m wide)
 river_half :: proc(flow: f32) -> f32 {
+	if region != nil && region.on_continent {
+		if flow <= 4 do return 0.5*clamp(14*math.sqrt(max(flow, 0)), 1, 28)
+		return 0.5*min(28 + 5.8*(math.sqrt(flow) - 2), 1200)
+	}
 	return 0.5*clamp(14*math.sqrt(flow), 1, 28)
 }
 
 river_depth :: proc(half: f32) -> f32 {
+	if region != nil && region.on_continent && half >= BELT_HALF {
+		return clamp(2.1*math.pow(2*half/14, 0.55), 2.5, 14)
+	}
 	return 2.1*math.pow(2*half/14, 0.8)
 }
 
-// The water runs in a bed of bare stones that the floods keep clear of trees, wider than the water
-// on most days: a mountain river's width follows its flood, about 2.5 times the root of the mean
-// yearly highest flow on 34 Japanese mountain rivers (Sakurai, Miyawaki and Hakoishi, PWRI, 2012),
-// and a small stream's floods are larger for its land than a large one's. Half the bed's width:
-// 6.4 m across at 1 km², growing as the land drained to the power 0.35 (bedrock and alluvial
-// channels grow as 0.3 to 0.5, Montgomery and Gran 2001; those 34 rivers as 0.28): 1.6 m where a
-// stream starts, 3 m at 0.12 km², 13 m at 7 km² and 31 m at 90 km², as the beds of Yakushima's
-// rivers measure on the Geospatial Information Authority's photographs (10 to 16 m at 7.6 km², 15
-// to 30 at 20, 30 to 55 at 38 and 30 to 45 at 65 to 83), and at least as wide as the water after reach_build. That is
-// under Yakushima's rain, 7,200 mm a year on its land (the rain of climate.odin on GSI's model of its
-// relief, from its own stations). A flood follows the year's largest storm, whose day of rain grows as
-// the year's rain to the power 0.81 on 19 island stations (JMA, 1991-2020; Yakushima's 277 mm, Hachijō-
-// jima's 195), and the bed as the flood's root: so a bed would narrow as the island's mean rain
-// (land.rained) against Yakushima's to the power 0.4. That is not applied: on the default island it
-// took the bed from 6.4 m to 4.4 at 1 km² and the ferns hid the stream, and the owner, who asked for
-// streams that show, has not yet judged it (open-decisions.md, 2026-11-16).
 river_bed :: proc(area: f32) -> f32 {
+	if region != nil && region.on_continent {
+		return 0.5*min(6.4*math.pow(max(area, 0)/1e6, 0.35), 800)
+	}
 	return 0.5*min(6.4*math.pow(area/1e6, 0.35), 56)
 }
 
@@ -327,7 +324,7 @@ rivers_trace :: proc() {
 	defer sparse_free(feeders)
 	for c in g.order {
 		r := g.next[c]
-		if g.area[c] >= HEAD_AREA && land.flow[c] > 0 && land.lake[c] == 0 && (r == -1 || (r >= 0 && (stream[r] || land.lake[r] > 0))) {
+		if g.area[c] >= HEAD_AREA && land.flow[c] > 0 && land.lake[c] == 0 && (r == -1 || r == ONWARD || (r >= 0 && (stream[r] || land.lake[r] > 0))) {
 			stream[c] = true
 			if r >= 0 do feeders[r] += 1
 		}
@@ -356,7 +353,8 @@ rivers_trace :: proc() {
 	cost := sparse_make(f32, n*n)
 	out := sparse_make(i32, n*n)
 	sea_routes_into(g, cost, out)
-	floodplains(g, cost)
+	if region.on_continent do tile_floodplains(g, cost)
+	else do floodplains(g, cost)
 	defer { sparse_free(cost); sparse_free(out) }   // reach_build clears the temporary allocator
 	closed := 0
 	points: [dynamic]River_Point
@@ -365,7 +363,13 @@ rivers_trace :: proc() {
 		if !stream[c] || feeders[c] == 1 do continue   // a reach begins at a spring or below a confluence
 		clear(&points)
 		at, under := c, f32(1e6)   // the outlet stream of a lake keeps its water under the lake's
-		for o in OFFSETS do if k := int(c) + o.y*n + o.x; land.lake[k] > 0 && g.next[k] == c do under = region.features[land.lake[k] - 1].level + FREEBOARD - 0.2
+		cx, cz := int(c)%n, int(c)/n
+		for o in OFFSETS {
+			nx, nz := cx + o.x, cz + o.y
+			if nx >= 0 && nz >= 0 && nx < n && nz < n {
+				if k := nz*n + nx; land.lake[k] > 0 && g.next[k] == c do under = region.features[land.lake[k] - 1].level + FREEBOARD - 0.2
+			}
+		}
 		for {
 			append(&points, point(g, at))
 			r := g.next[at]
@@ -373,13 +377,33 @@ rivers_trace :: proc() {
 				append(&points, River_Point{point(g, r).p, min(g.fill[r], region.features[land.lake[r] - 1].level + FREEBOARD), g.area[r], land.flow[r], 0, 0, 0})
 				break
 			}
+			if r == ONWARD {
+				// Inland continental tile exit: continue smoothly half a cell past the rim at true bank level (never MOUTH_BANK!).
+				last_p := points[len(points) - 1]
+				dir := [2]f32{}
+				if len(points) >= 2 do dir = linalg.normalize0(last_p.p - points[len(points) - 2].p)
+				if dir == {} {
+					ax, az := int(at)%n, int(at)/n
+					if ax == 0 do dir.x = -1
+					else if ax == n - 1 do dir.x = 1
+					if az == 0 do dir.y = -1
+					else if az == n - 1 do dir.y = 1
+					dir = linalg.normalize0(dir)
+				}
+				out_bank := min(last_p.bank, max(tile_outward_h(g, int(at)%n, int(at)/n), last_p.bank - 0.5))
+				append(&points, River_Point{last_p.p + dir*(0.5*g.d), out_bank, last_p.area, last_p.flow, last_p.flood, last_p.deposit, last_p.gravel})
+				break
+			}
 			if r < 0 {
 				// The mouth. The first sea cell is often only ankle deep, so carry on down
 				// the sea bed past the last place a beach can build over it. The
 				// channel is cut through the shallows and the sea fills it.
+				ax, az := int(at)%n, int(at)/n
 				cell, best := -1, f32(ANY)
 				for o in OFFSETS {
-					j := int(at) + o.y*n + o.x
+					nx, nz := ax + o.x, az + o.y
+					if nx < 0 || nz < 0 || nx >= n || nz >= n do continue
+					j := nz*n + nx
 					if !g.sea[j] do continue
 					d := cost[j] if cost[j] > 0 else f32(ANY)
 					if cell < 0 || d < best || d == best && g.z[j] < g.z[cell] do cell, best = j, d
@@ -512,10 +536,18 @@ reach_build :: proc(traced: []River_Point, id: u32) {
 	directions(pts, flow)
 	for i in 1..=last do along[i] = along[i - 1] + linalg.length(pts[i].p - pts[i - 1].p)
 	// A wander from side to side, a couple of channel widths at most and fading to nothing
-	// at both ends so reaches still meet.
+	// at both ends so reaches still meet. On continental tiles, noise is keyed by global world
+	// coordinates so adjacent tiles trace the exact same channel centerline across shared borders.
 	for i in 1..<last {
 		half := river_half(pts[i].flow)
-		swing, _, _ := noise(f64(along[i]/(22*half)), f64(id%977), seed + 200)
+		if region.on_continent && half >= BELT_HALF do continue   // wide river belts follow their 16 m carved grid channel directly
+		swing: f32
+		if region.on_continent {
+			wx, wz := f64(pts[i].p.x) + f64(region.origin.x), f64(pts[i].p.y) + f64(region.origin.y)
+			swing, _, _ = noise(wx/(22*f64(half)), wz/(22*f64(half)), world_seed + 200)
+		} else {
+			swing, _, _ = noise(f64(along[i]/(22*half)), f64(id%977), seed + 200)
+		}
 		taper := clamp(min(along[i], along[last] - along[i])/(6*half), 0, 1)
 		pts[i].p += [2]f32{-flow[i].y, flow[i].x}*min(2.4*half, 6)*(swing*2 - 1)*taper
 	}
@@ -531,9 +563,16 @@ reach_build :: proc(traced: []River_Point, id: u32) {
 	half, stones := make([]f32, len(pts), context.temp_allocator), make([]f32, len(pts), context.temp_allocator)
 	bend := make([]f32, len(pts), context.temp_allocator)
 	for i in 0..=last {
-		swell, _, _ := noise(f64(along[i]/45), f64(id%977) + 31, seed + 201)
+		swell, spread: f32
+		if region.on_continent {
+			wx, wz := f64(pts[i].p.x) + f64(region.origin.x), f64(pts[i].p.y) + f64(region.origin.y)
+			swell, _, _ = noise(wx/45, wz/45, world_seed + 201)
+			spread, _, _ = noise(wx/90, wz/90, world_seed + 202)
+		} else {
+			swell, _, _ = noise(f64(along[i]/45), f64(id%977) + 31, seed + 201)
+			spread, _, _ = noise(f64(along[i]/90), f64(id%977) + 57, seed + 202)   // the bed widens and narrows over a few of its widths
+		}
 		half[i] = river_half(pts[i].flow)*(0.8 + 0.45*swell)
-		spread, _, _ := noise(f64(along[i]/90), f64(id%977) + 57, seed + 202)   // the bed widens and narrows over a few of its widths
 		stones[i] = max(river_bed(pts[i].area)*(0.85 + 0.4*spread), half[i])
 	}
 	for i in 1..<last {
@@ -595,7 +634,14 @@ reach_build :: proc(traced: []River_Point, id: u32) {
 		return {p.x - left.x*wide[0], water, p.y - left.y*wide[0], -1}, {p.x + left.x*wide[1], water, p.y + left.y*wide[1], 1}
 	}
 	wide := make([][2]f32, len(pts), context.temp_allocator)
-	for i in 0..=last do wide[i] = half[i]*(1.3 + 0.45*[2]f32{max(-bend[i], 0), max(bend[i], 0)}) + 0.3   // the bar is on the side the channel turns toward
+	for i in 0..=last {
+		if region.on_continent && half[i] >= BELT_HALF {
+			w := half[i]*1.15 + 2
+			wide[i] = {w, w}
+		} else {
+			wide[i] = half[i]*(1.3 + 0.45*[2]f32{max(-bend[i], 0), max(bend[i], 0)}) + 0.3   // the bar is on the side the channel turns toward
+		}
+	}
 	rise := make([]f32, len(pts), context.temp_allocator)
 	for p, i in pts {
 		if i > 0 && gorge[i - 1] || i < last && gorge[i] do continue
@@ -611,9 +657,11 @@ reach_build :: proc(traced: []River_Point, id: u32) {
 		if drop_step do churn = max(churn, 0.85)
 		return {flow[i].x*sp, flow[i].y*sp, d, churn}
 	}
-	at_sea := false
+	// Both tiles trace the halo. Only the owner of the upstream point
+	// emits each section. Restart the strip when it re-enters the core.
+	in_strip := false
 	for i in 0..=last {
-		if i > 0 && !at_sea {
+		if i > 0 && in_strip {
 			before, water := from[i - 1] - FREEBOARD, to[i - 1] - FREEBOARD
 			fl := section_flow(pts, flow, half, slope, i, last, false)
 			if water > MEETS {
@@ -623,25 +671,31 @@ reach_build :: proc(traced: []River_Point, id: u32) {
 				t := clamp((before - MEETS)/max(before - water, 0.001), 0, 1)
 				rl, ll := across(math.lerp(pts[i - 1].p, pts[i].p, t), flow[i], math.lerp(wide[i - 1], wide[i], t), MEETS)
 				river_pair(rivers, 0, false, rl, ll, {fl.x*0.35, fl.y*0.35, fl.z, 0}, {fl.x*0.35, fl.y*0.35, fl.z, 0})
-				at_sea = true
+				in_strip = false
 			}
 		}
-		if i < last && !at_sea && (i == 0 || from[i] < to[i - 1] - 0.01) {
+		if i == last do break
+		p := pts[i].p
+		owned := !region.on_continent || (p.x >= -TILE_CORE/2 && p.x < TILE_CORE/2 && p.y >= -TILE_CORE/2 && p.y < TILE_CORE/2)
+		if !owned || (region.on_continent && from[i] - FREEBOARD <= MEETS) {
+			in_strip = false
+		} else if i == 0 || (region.on_continent && !in_strip) || (in_strip && from[i] < to[i - 1] - 0.01) {
 			water := from[i] - FREEBOARD
-			bridge := i == 0 || to[i - 1] - from[i] > FALL_MIN
+			bridge := !in_strip || to[i - 1] - from[i] > FALL_MIN
 			step_drop := i > 0 && to[i - 1] - from[i] > 0.01
 			fl := section_flow(pts, flow, half, slope, i, last, step_drop)
 			rl, ll := across(pts[i].p, flow[i], wide[i], max(water, MEETS))
 			river_pair(rivers, rise[i], bridge, rl, ll, fl, fl)
-			at_sea = water <= MEETS
+			in_strip = water > MEETS
 		}
-		if i == last do break
 
 		a, b := pts[i], pts[i + 1]
-		if i%4 == 2 && slope[i] <= FALL_STEEP && !gorge[i] {   // a bank to start on, but not by a fall or a cascade
+		if owned && i%4 == 2 && slope[i] <= FALL_STEEP && !gorge[i] {   // a bank to start on, but not by a fall or a cascade
 			for side in ([2]f32{-1, 1}) {
-				bank := a.p + [2]f32{-flow[i].y, flow[i].x}*(side*(half[i]*1.3 + 3))
-				append(&rivers.spots, Spot{{bank.x, from[i], bank.y}, math.atan2(flow[i].x, -flow[i].y), a.p, a.flow})
+				off := half[i]*1.04 + 2 if region.on_continent else half[i]*1.3 + 3
+				bank := a.p + [2]f32{-flow[i].y, flow[i].x}*(side*off)
+				turn := side*math.to_radians(f32(42)) if region.on_continent else 0
+				append(&rivers.spots, Spot{{bank.x, from[i], bank.y}, math.atan2(flow[i].x, -flow[i].y) - turn, a.p, a.flow})
 			}
 		}
 		drop := to[i] - from[i + 1] if i + 1 < last else 0
@@ -674,10 +728,13 @@ fall_rock :: proc(f: Feature) -> Mat {
 // the lip at the speed the water crosses it, falls freely to the pool, and churns it white.
 falls_make :: proc(pts: []River_Point, along, slope, half, from, to: []f32, flow: [][2]f32, gorge: []bool) {
 	last := len(pts) - 1
-	bed :: proc(q: River_Point, level: f32) -> (strong: bool, n: u16) {
+	bed :: proc(q: River_Point, level: f32) -> (strong: bool, n: u16, u: Under) {
 		y := level - 1
-		n = rocks.bed[stack_index(y, rock_base(f64(q.p.x), f64(q.p.y), 1))]
-		return MATERIALS[rocks.beds[n].kind].strength >= 0.5, n
+		u = rock_base(f64(q.p.x), f64(q.p.y), 1)
+		beds, _, bed_idx := rock_stack_for(u)
+		n = bed_idx[stack_index(y, u)]
+		if int(n) >= len(beds) do return false, n, u
+		return MATERIALS[beds[n].kind].strength >= 0.5, n, u
 	}
 	for k := 1; k < last - 1; {
 		if slope[k] <= FALL_STEEP {
@@ -688,24 +745,27 @@ falls_make :: proc(pts: []River_Point, along, slope, half, from, to: []f32, flow
 		for end < last - 1 && slope[end] > FALL_STEEP do end += 1
 		lips := make([dynamic]int, context.temp_allocator)   // the first stretch of the run in each strong bed
 		for m in k..<end {
-			strong, n := bed(pts[m], from[m])
-			_, above := bed(pts[m - 1], from[m - 1])
+			strong, n, _ := bed(pts[m], from[m])
+			_, above, _ := bed(pts[m - 1], from[m - 1])
 			if strong && (m == k || n != above) do append(&lips, m)
 		}
 		for m, j in lips {
 			if pts[m].area < FALL_AREA do continue
 			next := lips[j + 1] if j + 1 < len(lips) else end
 			cliff := from[next] < 0.5 && len(land.grid.face_land) > 0 && land.grid.face_land[land_idx(land_cell(f64(pts[m].p.x), f64(pts[m].p.y)))] > 1.3   // it falls from the lowest strong bed over a cliff the waves undercut
-			_, n := bed(pts[m], from[m])
-			if _, below := bed(pts[next], from[next]); below == n && !cliff do continue   // it runs down the bed, as on a lava flow's back, and never falls past it
+			_, n, u := bed(pts[m], from[m])
+			if _, below, _ := bed(pts[next], from[next]); below == n && !cliff do continue   // it runs down the bed, as on a lava flow's back, and never falls past it
 			// It wears back only the weak rock under its own bed, so it falls no further than the top
 			// of the next strong bed beneath its lip; below that the stream steps down as before.
+			beds, fl, _ := rock_stack_for(u)
 			under := int(n) - 1
-			for under > 0 && MATERIALS[rocks.beds[under].kind].strength < 0.5 do under -= 1
-			if floor := rocks.floor[under + 1] + bed_base(under + 1, rock_base(f64(pts[m].p.x), f64(pts[m].p.y), 1)) + STACK_LO; !cliff {
-				for s in m + 1..<next do if from[s] <= floor {
-					next = s
-					break
+			for under > 0 && MATERIALS[beds[under].kind].strength < 0.5 do under -= 1
+			if under + 1 < len(fl) {
+				if floor := fl[under + 1] + bed_base(under + 1, u) + STACK_LO; !cliff {
+					for s in m + 1..<next do if from[s] <= floor {
+						next = s
+						break
+					}
 				}
 			}
 			for s in m + 1..<next {
@@ -715,9 +775,14 @@ falls_make :: proc(pts: []River_Point, along, slope, half, from, to: []f32, flow
 		}
 		k = end
 	}
+	CORE_HALF :: f32(TILE_CORE/2)
 	for i in 0..<last - 1 {
 		h := to[i] - from[i + 1]
 		if h <= FALL_MIN do continue
+		if region.on_continent {
+			lp := pts[i + 1].p
+			if lp.x < -CORE_HALF || lp.x >= CORE_HALF || lp.y < -CORE_HALF || lp.y >= CORE_HALF do continue
+		}
 		top, foot := to[i] - FREEBOARD, max(from[i + 1] - FREEBOARD, SEA_SURFACE)
 		gorge := i + 1
 		for gorge < last && pts[gorge].bank > from[i + 1] + 2 do gorge += 1
@@ -1253,8 +1318,8 @@ mouths_make :: proc() {
 		m := int(mouth[c])
 		if run[c] <= MOUTH_RUN && g.area[c] >= g.area[m]/2 && run[c] >= far[m] do far[m], top[m] = run[c], g.z[c]
 	}
-	sparse_free(land.mouth)
 	if len(land.mouth) != n*n {
+		sparse_free(land.mouth)
 		land.mouth = sparse_make(u16, n*n)
 	}
 	near := make([]f32, n*n, context.temp_allocator)
@@ -1265,6 +1330,17 @@ mouths_make :: proc() {
 	#no_bounds_check for ci in g.order do if g.next[ci] == -1 && g.area[ci] >= HEAD_AREA && rivers.stream[ci] {
 		c := int(ci)
 		cx, cy := fast_divmod(c, dm)
+		if region.on_continent {
+			sea_nb := false
+			for o in OFFSETS {
+				x, z := cx + o.x, cy + o.y
+				if x >= 0 && z >= 0 && x < n && z < n && g.sea[z*n + x] {
+					sea_nb = true
+					break
+				}
+			}
+			if !sea_nb do continue
+		}
 		grade := max(top[c], 0)/(far[c] + g.d/2)   // the fall to the sea, from the middle of its last cell
 		reach := FAN[0] + FAN[1]*math.sqrt(g.area[c]/1e6)
 		at := [2]f64{(f64(cx) + 0.5)*d64 - half, (f64(cy) + 0.5)*d64 - half}
@@ -1311,4 +1387,66 @@ fan_at :: proc(x, z: f64) -> (f: ^Feature, near: f32) {
 	if k == 0 do return nil, 0
 	f = &region.features[k - 1]
 	return f, max(1 - f32(math.hypot(x - f.at.x, z - f.at.y))/f.reach, 0)
+}
+
+tile_river_cut :: proc(h: f32, x, z, cell: f64, site: ^Ground) -> (cut: f32, gravel: bool, water: f32) {
+	// Wide continental river belts (>= 32 m wide) are carved directly into the 16 m grid;
+	// read their continuous water surface and seasonal flood rise directly from land.belt.
+	if region.on_continent && len(land.belt) > 0 && cell <= COARSE {
+		if stage, rise, on_belt := belt_at(x, z); on_belt {
+			if h < stage {
+				site.rise = rise
+				return h, true, stage
+			}
+			if h < stage + 0.65 do return h, true, NO_WATER
+		}
+	}
+	r, ok := river_near(f32(x), f32(z))
+	if !ok || cell > COARSE || (region.on_continent && r.half >= BELT_HALF) do return h, false, NO_WATER
+	d := r.d
+	if cell > 1 {
+		d = max(d - 0.71*f32(cell), 0)
+	} else {
+		hx, hz := hash_pos(x, z)
+		d = max(d + 0.22*r.half*fbm(hx, hz, 9, 1, 2, hash_seed() + 210), 0)   // a ragged water's edge
+	}
+	bar, undercut := max(r.inside, 0), max(-r.inside, 0)
+	edge := r.half*(1.2 + 0.6*bar)   // where the bank top is reached
+	stones := edge if r.gorge else max(r.bed*(1 + 0.3*bar), edge)   // the bed of stones, at the bank top's level, out to here; a gorge's walls rise from the water
+	top := stones + (0.3 if r.gorge else 1.5)   // the bank top is level this far, which keeps the water's edge in its banks
+	floor := top + (max(1.5, 0.3*(h - r.bank)) if r.gorge else r.half*2 + 5)   // and a gorge's walls rise from it, leaning back a little
+	if r.former > 0 && !r.gorge && d > stones && abs(h - r.bank) < 2 && h > 1 {
+		site.former = r.former*smoothstep(stones, top + 0.5, d)
+		surface := math.lerp(math.ceil(r.bank - FREEBOARD + 0.3), h, smoothstep(top, floor, d))
+		return surface - 1.1*site.former, false, NO_WATER
+	}
+	if d >= floor do return h, false, NO_WATER
+	level := r.bank - FREEBOARD
+	bed := level - (0.15 if r.lip else river_depth(r.half) + r.pool)
+	// Once the channel is under the sea it can scour a way through a
+	// shoal, but it cannot raise gravel banks across a deeper bay.
+	if level <= SEA_SURFACE {
+		if h <= bed do return h, false, NO_WATER
+		core := max(0.6*r.half, 0.71)
+		across := r.d if h < SEA_SURFACE else d
+		return math.lerp(bed, h, smoothstep(core, core + r.half, across)), false, NO_WATER
+	}
+	// The bank top is a whole block that stands at least 30 cm clear of the water. Ground
+	// is cut into whole blocks, and a bank that rounded down would let the river out.
+	crest := math.ceil(level + 0.3)
+	// A square crossed by the centre line can be half its diagonal
+	// away. Leave at least that one thread below the water after block
+	// rounding, and a wet core across the lip of a fall.
+	thread := r.d <= 0.71*f32(cell) || r.fall && d <= 0.8*r.half
+	if thread do d = min(d, 0.5*r.half)
+	if d < edge {
+		site.rise = r.rise
+		steep := bed + (crest - bed)*smoothstep(r.half*(0.55 + 0.3*undercut), r.half*1.2, d)
+		ramp := bed + (crest - bed)*d/edge
+		cut = math.lerp(steep, ramp, bar)
+		if thread && math.round(cut) >= level - 0.05 do cut = math.floor(level - 0.05) + 0.49
+		return cut, !r.fall && (bar > 0.35 || math.round(cut) < level - 0.05), level   // gravel on a bar, or where the block's top is under water; a fall's lip is rock
+	}
+	if d < stones do return crest, true, NO_WATER
+	return math.lerp(crest, h, smoothstep(top, floor, d)), false, NO_WATER
 }

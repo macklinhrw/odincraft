@@ -551,6 +551,7 @@ Water :: struct {
 	stale:      [WATER_SLOTS]bool,
 	refresh:    [WATER_SLOTS]bool,
 	unbuilt:    [WATER_SLOTS]bool,
+	detail:     [WATER_SLOTS]u8,
 	behind:     f64,
 	mask:       ^sdl.GPUTexture,
 	mask_stale: bool,
@@ -4309,4 +4310,11 @@ water_build_packed_geometry :: proc(wt: ^Water, bank: ^Water_Bank, use_pool: boo
 			}
 		}
 	}
+}
+
+water_detail :: proc(wt: ^Water, key: Key, present: bool) {
+	i := water_slot(key.x, key.z)
+	if wt.detail[i] == u8(present) do return
+	wt.detail[i] = u8(present)
+	wt.mask_stale = true
 }

@@ -41,6 +41,7 @@ struct Frame {
     float4 water_win;   // xy: eye.xz - ripple_origin.xz (for 128 m 512^2 compute grid), zw: unit swell_dir.xz
     float4 submerged;   // x: camera underwater depth (>0 underwater), y: cam water_type (0..5), z: wind_speed, w: rain_wet (0..1)
     WaterOptics optics[6];
+    float4 outcrop; // absolute eye xz and inclusive range of rock and scree materials
 };
 
 struct Draw { float4 origin; };   // xyz: chunk origin, w: cell size in metres
@@ -170,10 +171,20 @@ static float3 sky_ambient(float3 N, constant Frame &f) {
 // separates the nearer spurs, adding little to a long sightline over water.
 constant float CLEAR = 10000.0;
 static float haze_d(float3 rel, float dist, constant Frame &f) {
-    float t = 0.0011 * rel.y;
-    float through = abs(t) < 0.05 ? (1.0 - t * (0.5 - t * (0.16666667 - t * 0.04166667))) : (1.0 - exp(-t)) / t;
-    float local_air = 1.0 + 1.15 / (1.0 + dist / 2400.0);
-    return 1.0 - exp(f.sky_misc.x * log(1.0 + dist / CLEAR) * through * local_air);
+    float falloff = 0.0011;
+    float y0 = max(f.cam.y - f.cam.w, 0.0);
+    float y1 = max(f.cam.y + rel.y - f.cam.w, 0.0);
+    float a = falloff * y0;
+    float b = falloff * y1;
+    float dy = b - a;
+    float density = abs(dy) < 1e-3 ? exp(-0.5 * (a + b)) : (exp(-a) - exp(-b)) / dy;
+    // On a high flight most of the sight line lies above that sea mist.
+    // Integrate the thinner air too, with an 8 km scale height.
+    float high = (y1 - y0) / 8000.0;
+    float air = abs(high) < 1e-3 ? exp(-(y0 + y1) / 16000.0) : (exp(-y0 / 8000.0) - exp(-y1 / 8000.0)) / high;
+    float depth = 0.00006 * density * CLEAR * log(1.0 + dist / CLEAR);
+    if (f.focus.w < 0.5) depth += 0.000008 * air * dist;
+    return 1.0 - exp(-depth) * (1.0 - smoothstep(460000.0, 1080000.0, dist));
 }
 
 static float haze(float3 rel, constant Frame &f) {
@@ -189,27 +200,21 @@ static float cloud_top_uv(float2 luv, float2 q, constant Frame &f, texture2d<flo
     if (luv.x >= 0.0 && luv.x <= 1.0 && luv.y >= 0.0 && luv.y <= 1.0) {
         rise = lifted.sample(smp, luv).r - f.weather.y;
     }
-    float more = fine > 0.0 ? 0.125 * fine : 0.0;   // the most the fine octaves can add
-    bool deck_only = rise <= -30.0;
-    if (deck_only) {
-        if (need >= f.weather.z || 0.875 + more <= level) return 0.0;
-        if (need > 0.0 && f.weather.z * smoothstep(0.0, 0.35, 0.875 + more - level) <= need) return 0.0;
-    } else if (need > 0.0) {
-        float cap_hi = saturate((rise + 30.0) / 60.0) * (rise + 150.0) * (1.375 + more);
-        if (need >= max(f.weather.z, cap_hi)) return 0.0;
-    }
+    level -= 0.14 * smoothstep(-30.0, 270.0, rise) * smoothstep(0.0, 0.55, f.weather.x);
+    float more = 0.125 * fine;
+    if (need >= f.weather.z || 0.875 + more <= level) return 0.0;
     float n = 0.5 * vnoise(q);
-    if (deck_only && (n + 0.375 + more <= level || (need > 0.0 && f.weather.z * smoothstep(0.0, 0.35, n + 0.375 + more - level) <= need))) return 0.0;
+    if ((n + 0.375 + more <= level || (need > 0.0 && f.weather.z * smoothstep(0.0, 0.35, n + 0.375 + more - level) <= need))) return 0.0;
     n += 0.25 * vnoise(q * 2.03 + 7.1);
-    if (deck_only && (n + 0.125 + more <= level || (need > 0.0 && f.weather.z * smoothstep(0.0, 0.35, n + 0.125 + more - level) <= need))) return 0.0;
+    if ((n + 0.125 + more <= level || (need > 0.0 && f.weather.z * smoothstep(0.0, 0.35, n + 0.125 + more - level) <= need))) return 0.0;
     if (fine > 0.0) {
         n += fine * (0.15 * vnoise(q * 4.1 + 3.7) - 0.125) + 0.125;
-        if (deck_only && (n + 0.1 * fine <= level || (need > 0.0 && f.weather.z * smoothstep(0.0, 0.35, n + 0.1 * fine - level) <= need))) return 0.0;
+        if ((n + 0.1 * fine <= level || (need > 0.0 && f.weather.z * smoothstep(0.0, 0.35, n + 0.1 * fine - level) <= need))) return 0.0;
         n += fine * (0.1 * vnoise(q * 8.3 + 1.3));
     } else {
         n += 0.125;
     }
-    return max(f.weather.z * smoothstep(0.0, 0.35, n - level), saturate((rise + 30.0) / 60.0) * (rise + 150.0) * (0.5 + n));
+    return f.weather.z * smoothstep(0.0, 0.35, n - level);
 }
 
 static float cloud_top(float2 rel, constant Frame &f, texture2d<float> lifted, sampler smp, float fine, float need) {
@@ -228,8 +233,10 @@ static float cloud_top_2d(float2 p, constant Frame &f, texture2d<float> cmap, sa
 // crosses the deck.
 static float cloud_shade(float3 rel, constant Frame &f, texture2d<float> cmap, sampler smp) {
     if (f.focus.w > 0.5 || f.sky_misc.w < 0.5) return 1.0;
+    float above_base = max(f.cam.y + rel.y - f.weather.y, 0.0);
+    if (above_base >= f.weather.z) return 1.0;
     float up = max(f.weather.y + 100.0 - f.cam.y - rel.y, 0.0) / max(f.sun.y, 0.05);
-    return 1.0 - 0.85 * smoothstep(0.0, 60.0, cloud_top_2d(rel.xz + f.sun.xz * up, f, cmap, smp));
+    return 1.0 - 0.85 * smoothstep(0.0, 60.0, cloud_top_2d(rel.xz + f.sun.xz * up, f, cmap, smp) - above_base);
 }
 
 // Where a ray from the camera enters and leaves the layer the clouds can fill, 0 and 0 if it never does.
@@ -250,7 +257,7 @@ static float2 cloud_span(float3 rd, constant Frame &f) {
         }
         t1 = b < 0.0 && dlo >= 0.0 ? 2.0 * lo / (b - sqrt(dlo)) : hi >= 0.0 ? 2.0 * hi / (b + sqrt(dhi)) : (sqrt(dhi) - b) / (2.0 * a);   // out through the base, or the top
     }
-    return t0 > 60000.0 ? float2(0.0) : float2(t0, min(t1, t0 + 20000.0));
+    return t0 > 150000.0 ? float2(0.0) : float2(t0, min(t1, t0 + 25000.0));
 }
 
 // The cloud along a ray from the camera out to `far`, using precomputed `span` and linear UV stepping.
@@ -496,6 +503,13 @@ struct Corner { float3 pos; float ao; };
 
 // One quad per instance; the four strip vertices are its corners. Bit 3 of the info word
 // turns the diagonal so occlusion interpolates the same way on every face.
+// At cell >= 8.0, horizontal coordinates and extents are stored in cell units (mesh.odin)
+// so 16-bit Quad fields never overflow up to 2,048 m cells.
+static float3 quad_scale(int cell) {
+    float h = cell >= 8 ? float(cell) : 1.0;
+    return float3(h, 1.0, h);
+}
+
 static Corner quad_corner(QuadIn q, uint vid) {
     uint info = q.b.z;
     uint face = info & 7u;
@@ -537,7 +551,7 @@ static Cut cut_corner(QuadIn q, float y, float base, float cell, float4 cut) {
 struct TerrainV {
     float4 position [[position]];
     float4 rel_ao [[centroid_perspective]];          // xyz: rel, w: mix(0.5, 1.0, ao)
-    uint2  flat_u [[flat]]; // x: info | mat<<8 | mark<<24 | lighting<<27, y: packed_slope | growth<<16 | cell_u<<21
+    uint2  flat_u [[flat]]; // x: info | mat<<8 | mark<<24 | lighting<<27, y: packed_slope | (cell or tagged growth)<<16
     float  clip [[clip_distance]];
 };
 
@@ -561,19 +575,19 @@ vertex TerrainV vs_terrain(uint vid [[vertex_id]],
     float3 org = float3(co.xyz - f.eye_i.xyz) - f.eye_f.xyz;
     uint cell_u = uint(co.w);
     Corner c = quad_corner(q, corner);
-    float3 rel = org + c.pos;
+    float3 rel = org + c.pos * quad_scale(co.w);
     Cut k = cut_corner(q, rel.y, org.y, float(cell_u), f.cut);
     rel.y = k.y;
     uint mark = k.mark;
     uint mat = uint(mark == 2u ? q.m.y : q.m.x);
     uint lighting = cell_u == 1u ? (uint(q.b.z) >> 8u) & 31u : 0u;
-    uint growth = cell_u == 1u ? (uint(q.m.y) & 31u) : 0u;
+    uint growth = cell_u == 1u ? (uint(q.m.y) & 63u) : 0u;
     uint slope_bits = mark == 1u ? 0u : uint(q.b.w);
     TerrainV o;
     o.position = drawn(rel, f);
     o.rel_ao = float4(rel, mix(0.5, 1.0, c.ao));
     o.flat_u = uint2((uint(q.b.z) & 255u) | (mat << 8u) | (mark << 24u) | (lighting << 27u),
-                     slope_bits | (growth << 16u) | (cell_u << 21u));
+                     slope_bits | ((cell_u == 1u ? 32768u | growth : cell_u) << 16u));
     o.clip = k.clip;
     return o;
 }
@@ -596,16 +610,16 @@ vertex TerrainV_NoCut vs_terrain_nocut(uint vid [[vertex_id]],
     if ((info & 8u) != 0u) { c = corner == 0u ? 1u : corner == 1u ? 3u : corner == 2u ? 0u : 2u; }
     int4 co = origins[qi >> 6u];
     float3 org = float3(co.xyz - f.eye_i.xyz) - f.eye_f.xyz;
-    float3 rel = org + face_pos(p0, info & 7u, float(c & 1u) * a_w, float(c >> 1u) * b_x);
+    float3 rel = org + face_pos(p0, info & 7u, float(c & 1u) * a_w, float(c >> 1u) * b_x) * quad_scale(co.w);
     uint cell_u = uint(co.w);
     uint lighting = cell_u == 1u ? (info >> 8u) & 31u : 0u;
-    uint growth = cell_u == 1u ? ((w4 >> 16u) & 31u) : 0u;
+    uint growth = cell_u == 1u ? ((w4 >> 16u) & 63u) : 0u;
     float ao = float((ao_bits >> (4u * c)) & 15u) * (1.0 / 15.0);
     TerrainV_NoCut o;
     o.position = drawn(rel, f);
     o.rel_ao = float4(rel, mix(0.5, 1.0, ao));
     o.flat_u = uint2((info & 255u) | (mat << 8u) | (lighting << 27u),
-                     slope_bits | (growth << 16u) | (cell_u << 21u));
+                     slope_bits | ((cell_u == 1u ? 32768u | growth : cell_u) << 16u));
     return o;
 }
 
@@ -643,7 +657,7 @@ vertex LeafDepthV vs_leaf_depth(uint vid [[vertex_id]],
     float3 org = float3(co.xyz - f.eye_i.xyz) - f.eye_f.xyz;
     uint info = uint(q.b.z);
     uint face = info & 7u;
-    float3 rel = org + quad_pos_flip(float3(q.a.xyz), float(q.a.w), float(q.b.x), info, corner);
+    float3 rel = org + quad_pos_flip(float3(q.a.xyz), float(q.a.w), float(q.b.x), info, corner) * quad_scale(co.w);
     Cut k = cut_corner(q, rel.y, org.y, float(co.w), f.cut);
     uint mat = uint(k.mark == 2u ? q.m.y : q.m.x);
     LeafDepthV o;
@@ -714,7 +728,7 @@ vertex ShadowV vs_shadow(uint vid [[vertex_id]],
     q.m = ushort2(0u, 0u);
     int4 co = origins[qi >> 6u];
     float3 org = float3(co.xyz - s.eye_i.xyz) - s.eye_f.xyz;
-    float3 rel = org + quad_pos_flip(float3(q.a.xyz), float(q.a.w), float(q.b.x), uint(q.b.z), corner);
+    float3 rel = org + quad_pos_flip(float3(q.a.xyz), float(q.a.w), float(q.b.x), uint(q.b.z), corner) * quad_scale(co.w);
     Cut k = cut_corner(q, rel.y, org.y, float(co.w), s.cut);
     ShadowV o;
     o.position = s.vp * float4(rel.x, k.y, rel.z, 1.0);
@@ -733,7 +747,7 @@ vertex ShadowV_NoCut vs_shadow_nocut(uint vid [[vertex_id]],
     float b_x = float(w2 & 0xFFFFu);
     int4 co = origins[qi >> 6u];
     float3 org = float3(co.xyz - s.eye_i.xyz) - s.eye_f.xyz;
-    float3 rel = org + quad_pos_flip(p0, a_w, b_x, w3 & 0xFFFFu, corner);
+    float3 rel = org + quad_pos_flip(p0, a_w, b_x, w3 & 0xFFFFu, corner) * quad_scale(co.w);
     ShadowV_NoCut o;
     o.position = s.vp * float4(rel, 1.0);
     return o;
@@ -869,10 +883,19 @@ fragment float4 fs_terrain(TerrainV_NoCut in [[stage_in]], constant Frame &f [[b
     // Ground this deep under the sea is black: the water takes all its light (below), so none of it is worked out.
     if (f.cam.w - world.y > DARK && f.submerged.x <= 0.0) return float4(apply_fog_d(float3(0.0), rel, dist, in.position.xy, f, cmap, smp, seen), 1.0);
 
-    uint cell_u = aux >> 21u;
+    bool is_near = (aux >> 31u) != 0u;
+    uint cell_u = is_near ? 1u : aux >> 16u;
+    uint growth = is_near ? (aux >> 16u) & 63u : 0u;
     float cell = float(cell_u);
     float inv_cell = 1.0 / cell;
-    bool is_near = cell_u == 1u;
+    bool outcrop = mat >= uint(f.outcrop.z) && mat <= uint(f.outcrop.w);
+    uint slope_bits = aux & 0xFFFFu;
+    float3 soft = N;
+    if (slope_bits != 0u) {
+        float2 g = (float2(slope_bits & 255u, slope_bits >> 8u) - 128.0) * (1.0 / 127.0);
+        float far_n = outcrop ? smoothstep(1.0, 2.3, cell) : smoothstep(2.0, 12.0, cell);
+        soft = normalize(N * (1.0 - far_n) + float3(g.x, sqrt(max(1.0 - dot(g, g), 0.0)), g.y));
+    }
     float3 albedo;
     if ((made & 1u) != 0u) {
         albedo = float3(0.062, 0.060, 0.058);
@@ -891,6 +914,10 @@ fragment float4 fs_terrain(TerrainV_NoCut in [[stage_in]], constant Frame &f [[b
                 float2 turned = fract(uv) - 0.5;
                 uint quarter = uint(hash21(floor(world.xz) + 3.0) * 4.0);
                 uv = turn_tile(turned, quarter) + 0.5;
+                if ((growth & 32u) != 0u) {
+                    float2 offset = float2(hash21(floor(inside.xz)),  hash21(floor(inside.xz) + 81.0));
+                    uv = fract(uv + floor(offset * 16.0) / 16.0);
+                }
                 dx = turn_tile(dx, quarter);
                 dy = turn_tile(dy, quarter);
             }
@@ -900,7 +927,57 @@ fragment float4 fs_terrain(TerrainV_NoCut in [[stage_in]], constant Frame &f [[b
         float bfade = saturate(1.0 - dist * (inv_cell * 0.005));
         bool is_decid = mat == uint(f.cut.z) || mat == uint(f.cut.w);
         float block = (bfade > 0.0 || is_decid) ? hash21(floor(inside.xz * inv_cell) + floor(inside.y * inv_cell) * 31.0) : 0.5;
-        albedo *= 1.0 + (patches - 0.5) * 0.24 + (block - 0.5) * 0.10 * bfade;
+        // Macro-scale geological & ecological mottling (280 m, 1,200 m, 5,200 m) fades in past walking
+        // distance so mid-to-orbital continental views show organic multi-km tonal structure rather than
+        // flat uniform swatches while 1 m blocks stay crisp up close.
+        float2 mp = inside.xz;
+        float m1 = vnoise(mp / 280.0 + float2(13.7, 29.1));
+        float m2 = vnoise(float2(mp.x * 0.8 - mp.y * 0.6, mp.x * 0.6 + mp.y * 0.8) / 1200.0 + float2(47.3, 19.4));
+        float m3 = vnoise(float2(mp.x * 0.6 + mp.y * 0.8, -mp.x * 0.8 + mp.y * 0.6) / 5200.0 + float2(81.2, 63.8));
+        float macro_v = m1 * 0.45 + m2 * 0.35 + m3 * 0.20;
+        float macro_w = smoothstep(80.0, 600.0, dist);
+        float micro_w = 1.0 - 0.45 * smoothstep(200.0, 2400.0, dist);
+        albedo *= 1.0 + (patches - 0.5) * 0.24 * micro_w
+                      + (macro_v - 0.5) * 0.22 * macro_w
+                      + (block - 0.5) * 0.10 * saturate(1.0 - dist / (cell * 200.0));
+        // Subtle warm/cool mineral-moisture mottling, steep-face crevice contrast and equatorward/poleward
+        // slope-aspect microclimate tinting (masked off bright snow and near 1 m vertical block sides).
+        float lum = dot(albedo, float3(0.30, 0.59, 0.11));
+        float non_snow = 1.0 - smoothstep(0.55, 0.78, lum);
+        float3 macro_tint = mix(float3(0.94, 0.98, 1.04), float3(1.07, 1.01, 0.92), m2 * 0.65 + m3 * 0.35);
+        albedo *= mix(float3(1.0), macro_tint, 0.55 * macro_w * non_snow);
+        float slope_mask = face == 2u ? 1.0 : smoothstep(2.0, 16.0, cell);
+        float steep_crev = smoothstep(0.06, 0.38, saturate(1.0 - soft.y)) * slope_mask * non_snow;
+        // The stone is visible up close. Farther away read the weathered
+        // surface across several beds. Upright dark joints meet the washes
+        // crossing the face. Use the same point on both sides of a step.
+        albedo = mix(albedo, float3(lum) * 0.84, 0.22 * steep_crev);
+        if (outcrop) {
+            float wall = smoothstep(0.14, 0.68, length(soft.xz));
+            float wash = smoothstep(24.0, 405.0, dist) * wall;
+            float2 p = rel.xz + f.outcrop.xy;
+            float2 u = float2(0.92 * p.x + 0.39 * p.y, 0.92 * p.y - 0.39 * p.x);
+            float via_x = smoothstep(0.16, 0.86, abs(soft.z));
+            float2 grain = p + float2(0.073, -0.037) * world.y;
+            float stone = vnoise((u + float2(0.085, -0.032) * world.y) / float2(228.0, 132.0));
+            float seam = vnoise((u + float2(-0.35, 0.46) * world.y) / 61.0);
+            float2 streaks = grain + 9.0 * seam;
+            float split = mix(vnoise(float2(streaks.y / 29.0, world.y / 210.0)),
+                              vnoise(float2(streaks.x / 29.0, world.y / 210.0)), via_x);
+            float detail = 1.0 - smoothstep(6.0, 25.0, cell);
+            float streak = vnoise((grain + float2(0.05, 0.18) * world.y) / float2(11.0, 16.0));
+            float crack = 1.0 - smoothstep(0.16, 0.45, 0.76 * split + 0.24 * streak);
+            float stain = smoothstep(0.19, 0.71, 0.55 * stone + 0.30 * split + 0.15 * seam);
+            float3 dust = mix(float3(0.052, 0.062, 0.080), float3(0.194, 0.170, 0.148), stain);
+            dust *= 0.65 + 0.43 * seam + 0.24 * patches;
+            float weather = 1.0 + detail * (0.36 * (streak - 0.5) - crack * (0.28 + 0.24 * seam));
+            dust *= weather;
+            albedo *= mix(1.0, weather * (0.65 + 0.63 * stain), wall * smoothstep(4.0, 35.0, dist));
+            albedo = mix(albedo, dust, 0.92 * wash);
+        }
+        float aspect_strength = smoothstep(0.04, 0.30, length(soft.xz)) * slope_mask * non_snow;
+        float3 aspect_tint = mix(float3(0.94, 0.99, 1.05), float3(1.06, 1.01, 0.93), saturate(soft.z * 0.5 + 0.5));
+        albedo *= mix(float3(1.0), aspect_tint, 0.65 * aspect_strength);
         // Deciduous crowns turn in patches. The clock changes colour, never occupancy.
         if (is_decid) {
             bool birch = mat == uint(f.cut.z);
@@ -910,8 +987,11 @@ fragment float4 fs_terrain(TerrainV_NoCut in [[stage_in]], constant Frame &f [[b
             float3 late = mix(float3(0.57, 0.42, 0.23), birch ? float3(1.62, 1.03, 0.15) : float3(0.94, 0.81, 0.26), gold);
             albedo = mix(albedo.g * late, albedo, green);
         }
-        uint growth = (aux >> 16u) & 31u;
-        if (growth != 0u) {
+        if ((growth & 32u) != 0u) {
+            float stain = vnoise(world.xz * 0.41 + world.y * 0.21);
+            albedo *= mix(float3(0.62, 0.68, 0.71), float3(1.18, 1.05, 0.89), stain);
+        }
+        if ((growth & 31u) != 0u) {
             if ((growth & 16u) != 0u) albedo *= float3(0.61, 0.58, 0.48);
             float moss = float(growth & 15u) * (1.0 / 15.0);
             float3 pixel = floor(world * 16.0) * (1.0 / 16.0);
@@ -927,12 +1007,6 @@ fragment float4 fs_terrain(TerrainV_NoCut in [[stage_in]], constant Frame &f [[b
         }
     }
 
-    uint slope_bits = aux & 0xFFFFu;
-    float3 soft = N;
-    if (slope_bits != 0u) {
-        float2 g = (float2(slope_bits & 255u, slope_bits >> 8u) - 128.0) * (1.0 / 127.0);
-        soft = normalize(N + float3(g.x, sqrt(max(1.0 - dot(g, g), 0.0)), g.y));
-    }
     float3 rd = rel / max(dist, 1e-4);
     float shelter = float((info >> 4u) & 15u) * (1.0 / 15.0);
     float sky = open_sky(1.0 - shelter, lighting >> 2u, rel, f);
@@ -1051,15 +1125,16 @@ fragment float4 fs_terrain(TerrainV_NoCut in [[stage_in]], constant Frame &f [[b
     float3 sun = f.sun.xyz;
     float ndl = saturate(dot(soft, sun));
     bool turned = dot(N, sun) <= 0.0;
-    float3 probe = turned ? rel + soft * (1.5 * cell) : rel;
+    float offset = turned ? 1.5 : (outcrop ? 0.75 * smoothstep(1.0, 2.0, cell) : 0.0);
+    float3 probe = rel + soft * (offset * cell);
     float shade = cloud_shade(rel, f, cmap, smp);
     bool through = (lighting & 1u) != 0u && turned && dist < LEAF_FAR;
     if (through) {
-        ndl = 0.26 * saturate(-dot(N, sun)) * (1.0 - smoothstep(32.0, LEAF_FAR, dist));
+        ndl = 0.42 * saturate(-dot(N, sun)) * (1.0 - smoothstep(32.0, LEAF_FAR, dist));
         probe = rel + sun * 1.35;
     }
     float lit = ndl > 0.0 ? shadow_at(probe, through ? sun : turned ? soft : N, f, shadow_map, shadow_smp, false, false) * shade : 0.0;
-    float ao = in.rel_ao.w;
+    float ao = mix(in.rel_ao.w, 1.0, 0.83 * (outcrop ? smoothstep(1.0, 2.5, cell) : smoothstep(2.0, 16.0, cell)));
     // The mesher measures the sky in the air beside this face. Under
     // rock the ground outside contributes less bounce than the stone
     // around us. Keep the direction of openings and the time of day.
@@ -1185,7 +1260,7 @@ fragment float4 fs_leaf(TerrainV_NoCut in [[stage_in]], constant Frame &f [[buff
     float shade = cloud_shade(rel, f, cmap, smp);
     bool through = (lighting & 1u) != 0u && turned && outside;
     if (through) {
-        ndl = 0.26 * saturate(-dot(N, sun)) * (1.0 - smoothstep(32.0, LEAF_FAR, dist));
+        ndl = 0.42 * saturate(-dot(N, sun)) * (1.0 - smoothstep(32.0, LEAF_FAR, dist));
         probe = rel + sun * 1.35;
     }
     float lit = ndl > 0.0 && outside ? shadow_at(probe, through ? sun : turned ? soft : N, f, shadow_map, shadow_smp, false, true) * shade : 0.0;
@@ -2146,6 +2221,7 @@ struct RiverIn {
 };
 
 struct RiverV {
+    float survey [[flat]];
     float4 position [[position]];
     float3 rel;
     half2  flow;
@@ -2155,6 +2231,7 @@ struct RiverV {
 
 vertex RiverV vs_river(RiverIn in [[stage_in]], constant Frame &f [[buffer(0)]], constant Draw &d [[buffer(1)]]) {
     RiverV o;
+    o.survey = d.origin.w;
     o.rel = in.p.xyz + d.origin.xyz;
     bool lake = in.p.w >= 2.0;
     o.flow = half2(in.fl.xy);
@@ -2175,6 +2252,13 @@ fragment float4 fs_river(RiverV in [[stage_in]], constant Frame &f [[buffer(0)]]
                          texture2d<float> water_floor [[texture(5)]], sampler wf_smp [[sampler(5)]],
                          texture2d<float> simulated [[texture(6)]], sampler sim_smp [[sampler(6)]],
                          texture2d<float> cmap [[texture(7)]]) {
+    // An arriving mesh, not just a resident simulation tile, takes over the river.
+    if (in.survey != 0.0) {
+        int2 detail = int2(floor((in.rel.xz + f.cam.xz) / 128.0));
+        int2 delta_tile = detail - int2(floor((f.cam.xz + f.focus.xz) / 128.0));
+        bool local = max(abs(delta_tile.x), abs(delta_tile.y)) < 16 && (uint(simulated.read(uint2(detail & 31)).r * 255.0 + 0.5) & 1u) != 0u;
+        if (local != (in.survey < 0.0)) discard_fragment();
+    }
     // A triangle can straddle loaded and unloaded chunks. Test ownership
     // per pixel. A transparent return would still write depth over the sea.
     float2 delta = abs(in.rel.xz - f.focus.xz);

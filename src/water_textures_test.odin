@@ -286,7 +286,9 @@ water_porosity_and_optics_luts :: proc(t: ^testing.T) {
 		testing.expect(t, row.wet_darken >= 0.35 && row.wet_darken <= 1.0)
 		testing.expect(t, row.wet_roughness >= 0.10 && row.wet_roughness <= 0.60)
 		testing.expect(t, row.wick_scale >= 0 && row.wick_scale <= 1)
-		if m != .Air && !is(m, LEAVES) && m != .Snow {
+		if m == .Glacier_Ice {
+			testing.expect_value(t, row, WATER_POROSITY[.Snow])
+		} else if m != .Air && !is(m, LEAVES) && m != .Snow {
 			testing.expect(t, row.porosity >= 0.40 && row.porosity <= 0.90)
 			testing.expect(t, row.wet_roughness >= 0.14 && row.wet_roughness <= 0.24)
 		}

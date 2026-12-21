@@ -51,13 +51,13 @@ build/odincraft --video=out/trees.mp4 --lossless --duration=6 --size=2000x1125 -
 
 ## Offline tools
 
-The two scripts below are optional for building and playing.
+The three scripts below are optional for building and playing.
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -r tools/requirements.txt   # Python 3.12
 ```
 
-`blocks.py` needs only Pillow; the other packages are for `plates_compare.py`. Run both from the repository root.
+`blocks.py` needs only Pillow; `continents_compare.py` needs NumPy, SciPy and Pillow; the remaining packages are for `plates_compare.py`. Run all three from the repository root.
 
 ## `blocks.py`: the texture atlases
 
@@ -84,3 +84,41 @@ One seed's history is chaotic, so a figure is judged over many seeds: run the tw
 prints the median and range over the seeds beside the real Earth, as a Markdown table, with the median of another set of runs as "ours before".
 
 The second argument of the first form is a folder outside the repository where the reference data is downloaded on the first run (about 270 MB; it needs a network connection): the plate model and ocean-floor age grids of Müller et al. 2019, through `plate-model-manager`, and the PALEOMAP PaleoDEMs of Scotese & Wright 2018, from EarthByte. All are CC BY 4.0. The output folder gets `measures.csv`, a sheet per frame comparing the two Earths and `measures.png`, the figures through time. Speeds are measured in a frame with no net rotation of the whole surface, ours by construction and the real Earth's by taking out the net rotation of Müller's mantle frame. It draws its labels with macOS's Arial, so, like the game, it runs only on macOS as written. See [`docs/interesting-world/notes/real-plates.md`](../docs/interesting-world/notes/real-plates.md) for what the measures mean.
+
+## `continents_compare.py`: the 1,049 km continents against the real Earth
+
+```sh
+for s in 7 1 2 3 4; do build/odincraft --seed=$s --continent-info; done
+python3 tools/continents_compare.py build/worlds /tmp/odincraft-earth-data out/continents-compare --seeds=7,1,2,3,4
+```
+
+Pass `--before=<prev_out_dir>` to print a before/after delta table and target-band pass count alongside a grey baseline curve on `curves.png`:
+
+```sh
+python3 tools/continents_compare.py build/worlds /tmp/odincraft-earth-data out/continents-after --seeds=7,1,2,3,4 --before=out/continents-before
+```
+
+The second argument (`<data_dir>`) is a cache folder strictly outside the repository. On its first run it downloads and resamples four real 1,048.576 km × 1,048.576 km Earth windows onto an exact 2048×2048 (512 m) spherical Lambert Azimuthal Equal-Area grid — **New Zealand (Southern Alps)**, **Pacific Northwest (Cascades + Columbia Basin)**, **Central Honshu (Japan Alps)**, and **Northern Patagonia (Andes + Steppe)** — from public AWS Mapzen Terrarium elevation tiles (`z=9`), NASA GIBS MODIS Combined L3 IGBP 2020 land cover (`z=8`), and Esri World Imagery true-color satellite tiles (`z=8`). If `gcc`, `clang`, or `cc` is on `PATH`, it compiles its embedded Barnes priority-flood + D8 hydrology engine once into `<data_dir>/libgeom.so` (automatically falling back to a pure Python/SciPy implementation otherwise).
+
+The tool reads `continent-<seed>-*.bin` directly from `<worlds_dir>`, supporting v1 (`0x434f4e31`) and future bumped `CONTINENT_MAGIC` caches with extra `f32` macro arrays (such as `wave_exp` and `glacial`), and parses `Biome_Kind` dynamically from `src/climate.odin`. The output directory receives `measures.csv`, `summary.md` (with 5-seed median target bands and optional `--before` deltas), `metrics.json`, and four side-by-side comparison PNGs: `relief-grid.png`, `satellite-vs-natural.png`, `crops-128km.png`, and `curves.png`.
+
+When the game binary uses the same worlds directory, the tool reads the cache named by the game for each rendered seed. Without that information it falls back to the newest cache for the seed. A run with `--before` reuses saved mountain crop coordinates by seed, so a shifting peak stays in the same frame. A baseline without coordinates starts a new set of windows.
+
+Crest spacing measures the distance between successive peaks of at least 200 m prominence on east–west and north–south profiles spaced 4.096 km apart. The profiles are smoothed over roughly one cell. A break at or below sea level excludes that interval. The three quartiles describe the scale and spread of relief along those profiles. A long ridge contributes to many profiles, so this measure cannot count independent mountain ranges. It is separate from the 25 target bands.
+
+## Alpine terrain at 64 m
+
+Compare the same four mainland windows each time with five real mountain regions. Use the standard Linux build for the seed 7 locations in this survey. The comparison uses NumPy, SciPy and Pillow and the same C hydrology helper as the continent comparison. Without a C compiler it omits the enclosed-area column.
+
+```sh
+python3 tools/alpine_compare.py build/odincraft /tmp/odincraft-earth-data out/alpine
+build/odincraft --relief-grid=out/alpine/north.f32 --over=153780,-718970 --seed=7
+build/odincraft --fly --near=0 --above=153780,80,-712850 --look=12,6 --hour=8.4 --weather=0.12 --shot=out/alpine/valley.png
+build/odincraft --fly --near=0 --pos=158500,3270,-720210 --look=100,-8 --hour=15.6 --weather=0.07 --shot=out/alpine/ridge.png
+```
+
+The survey writes 512 × 512 native float32 heights in metres, north row first. It samples the 64 m flight columns before integer rounding and vegetation. The other windows sample [Mapzen Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) in Terrarium format at zoom 12, smoothed at 0.85 source pixels and resampled on a local equal-area grid. See the [source data attribution](https://github.com/tilezen/joerd/blob/master/docs/attribution.md). Each image covers 32.768 km square under the same light. Individual windows illustrate mountain types and do not represent whole continents.
+
+In `metrics.csv`, steep ground exceeds 30° and flat upper ground is the fraction of the highest quarter below 10°. A crest is a profile peak of at least 400 m prominence after smoothing at one sample. The tool takes east-west and north-south profiles every 512 m, excluding peaks within 512 m of either end. It reports crossings per 100 km of profile and the median drop to the mean of the two points 512 m either side. Enclosed area measures the fraction more than 20 m below a spill path to the window boundary, including natural lake beds. It is a check on drainage in the sampled heights. It does not measure the water volume or the detailed stream simulation.
+
+In `valleys.csv`, each row measures one cross section in the northern game valley, Yosemite or Lauterbrunnen. The sections are 120 m apart along 2.4 km of each valley. The game lines run east–west at z = −713700 through −711300. Yosemite lines cross the Merced at 9° west of south, stepping east from 1.2 km west of the window centre. In Lauterbrunnen the valley axis runs 17° west of south through a point 350 m east of the window centre. Each section starts at the lowest point within 560 m of its centre. Width is the distance between the first samples higher than the bed by the given amount. A missing crossing within 2.88 km of the section centre gives `nan`. Samples are 16 m apart by bilinear interpolation of the same 64 m grid. The last ten columns give each wall’s angle in degrees from horizontal, measured between pairs of contours. These use linearly interpolated crossing distances within the last 16 m interval. The width columns retain the first whole sample above each contour. Read west and east for the game and Lauterbrunnen, north and south for Yosemite. The 800–1,200 m and 1,200–1,600 m bands check for a new steep face above the shoulder. Report the number of crossings when comparing these bands since many ridges never reach the higher contour. Treat individual measurements as approximate to at least a grid cell. The [valley notes](../docs/interesting-world/notes/mainland-relief.md#glacial-valleys-and-rock-faces) compare the medians.

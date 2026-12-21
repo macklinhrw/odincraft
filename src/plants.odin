@@ -28,7 +28,7 @@ Ground_Plant :: struct {
 	host:      []Window,
 }
 SOIL_COVERS :: bit_set[Trait]{.Grass, .Litter, .Susuki, .Dune}
-FORESTS :: bit_set[Community_Kind]{.Valley, .Slope, .Ridge, .Young}
+FORESTS :: bit_set[Community_Kind]{.Valley, .Slope, .Ridge, .Young, .Boreal}
 RUBBLE :: bit_set[Trait]{.Rubble}
 
 GROUND_PLANTS := [Plant_Kind]Ground_Plant{
@@ -36,7 +36,7 @@ GROUND_PLANTS := [Plant_Kind]Ground_Plant{
 		{{.Over_Water, -0.8, 0.4, 0.3}}},
 	.Sedge = {"sedges", "sedges and wild rice fill the wet ground above the reeds", false, {0.9, 1.1}, 0.6, 4, 0.1, SOIL_COVERS, {},
 		{{.Over_Water, 0.3, 1.4, 0.4}}},
-	.Susuki = {"susuki", "tall susuki grass stands where wind, salt or a slide keep the wood open", true, {0.65, 0.8}, 0.5, 9, 0, SOIL_COVERS, {.Windy, .Fresh, .Alder},
+	.Susuki = {"susuki", "tall susuki grass stands where wind, salt or a slide keep the wood open", true, {0.65, 0.8}, 0.5, 9, 0, SOIL_COVERS, {.Windy, .Fresh, .Alder, .Steppe, .Savanna, .Delta_Marsh},
 		{{.Canopy, -ANY, 0.5, 0.25}}},
 	.Bamboo = {"dwarf bamboo", "dwarf bamboo spreads in dense patches through windy grass and cool woods", false, {1, 1.3}, 0.45, 18, 0, SOIL_COVERS, {.Windy} + FORESTS, {}},
 	.Bracken = {"bracken", "bracken takes the light of open grass and of gaps in the wood", true, {0.6, 0.8}, 0.3, 12, 0, SOIL_COVERS, FORESTS + {.Windy, .Alder},
@@ -48,14 +48,14 @@ GROUND_PLANTS := [Plant_Kind]Ground_Plant{
 	.Ardisia = {"manryō", "manryō, a knee-high shrub that holds red berries through the winter, in deep shade", false, {0.7, 0.9}, 0.05, 6, 0, {.Litter, .Grass}, FORESTS,
 		{{.Warmth, 85, ANY, 6}, {.Canopy, 0.6, ANY, 0.3}}},
 	.Forest_Grass = {"forest grass", "mondo grass, sedges and grasses on the moist floor of valley woods", false, {0.6, 0.8}, 0.3, 6, 0, {.Grass}, {.Valley}, {}},
-	.Grass = {"grass", "short grasses and chigaya between the susuki", false, {0.7, 0.9}, 0.35, 5, 0, SOIL_COVERS, {.Windy, .Fresh, .Alder}, {}},
+	.Grass = {"grass", "short grasses and chigaya between the susuki", false, {0.7, 0.9}, 0.35, 5, 0, SOIL_COVERS, {.Windy, .Fresh, .Alder, .Savanna}, {}},
 	.Knotweed = {"itadori", "itadori, a knotweed, is first onto the rubble and raw ground a slide laid bare, with the susuki", false, {0.9, 1.2}, 0.25, 8, 0, SOIL_COVERS + RUBBLE, {},
 		{{.Disturbed, -ANY, 150, 150}}},
 	.Dead_Stems = {"dead stems", "last year's stems of itadori stand dead among the new shoots", false, {0.8, 1}, 0.08, 6, 0, SOIL_COVERS + RUBBLE, {}, {{.Disturbed, -ANY, 60, 60}}},
 	.Dune_Sedge = {"kōbōmugi", "kōbōmugi, a sedge whose runners bind the sand, grows nearest the sea, above the line the waves reach", false, {0.6, 0.8}, 0.4, 6, 0, {.Sand, .Dune}, {},
 		{{.Beach, -ANY, -0.3, 0.3}, {.Inland, -ANY, 60, 30}}},
-	.Vitex = {"hamagō", "hamagō, a low shrub that creeps over the dunes behind the sedge", false, {0.8, 1}, 0.15, 8, 0, {.Dune}, {.Coast}, {{.Inland, 20, ANY, 20}}},
-	.Flower = {"nigana", "nigana and other yellow daisies flower in open grass in spring", false, {0.8, 1}, 0.03, 4, 0, {.Susuki, .Dune, .Grass}, {.Windy, .Coast, .Fresh}, {}},
+	.Vitex = {"hamagō", "hamagō, a low shrub that creeps over the dunes behind the sedge", false, {0.8, 1}, 0.15, 8, 0, {.Dune}, {.Coast, .Sage}, {{.Inland, 20, ANY, 20}}},
+	.Flower = {"nigana", "nigana and other yellow daisies flower in open grass in spring", false, {0.8, 1}, 0.03, 4, 0, {.Susuki, .Dune, .Grass}, {.Windy, .Coast, .Fresh, .Steppe, .Savanna}, {}},
 }
 
 // Within the wood, as distinct from the same plants in open grass.
@@ -70,6 +70,7 @@ WOOD_FLOOR := #partial [Plant_Kind][]Window{
 // alder woods and to the fresher parts of a tidal flat.
 WET_FLOOR := #partial [Community_Kind][Plant_Kind][]Window{
 	.Marsh = #partial [Plant_Kind][]Window{.Reed = {{.Saturation, 0.7, ANY, 0.16}}, .Sedge = {{.Saturation, 0.46, ANY, 0.12}}},
+	.Delta_Marsh = #partial [Plant_Kind][]Window{.Reed = {{.Saturation, 0.45, ANY, 0.16}}, .Sedge = {{.Saturation, 0.35, ANY, 0.14}}},
 	.Swamp = #partial [Plant_Kind][]Window{.Reed = {{.Saturation, 0.65, ANY, 0.18}, {.Canopy, -ANY, 0.25, 0.25}}, .Sedge = {{.Saturation, 0.46, ANY, 0.18}, {.Canopy, -ANY, 0.5, 0.28}}},
 	.Fen   = #partial [Plant_Kind][]Window{.Reed = {{.Saturation, 0.93, ANY, 0.15}}, .Sedge = {{.Seep, 0.22, ANY, 0.08}}},
 	.Bog   = #partial [Plant_Kind][]Window{.Reed = {{.Seep, 0.22, ANY, 0.08}}, .Sedge = {{.Peat_Depth, 0.6, ANY, 0.35}}},
@@ -322,6 +323,9 @@ plant_at_floor :: #force_inline proc(
 // The plant standing on a column, if one does, and the chance each row had there. `m` is what
 // covers the ground and `com` the community growing on it.
 plant_at :: proc(p: ^Point, m: Mat, com: Maybe(Community_Kind), chances: ^[Plant_Kind]f32 = nil, nc: ^[Plant_Kind]^Plant_Fbm_Cache = nil, hints: Plant_Hints = {}) -> (kind: Plant_Kind, ok: bool) {
+	if region.on_continent {
+		return tile_plant_at(p, m, com, chances)
+	}
 	k, grows := com.?
 	in_forest := grows && k in FORESTS
 	cx, _ := fast_floor_i32(p.x)
@@ -445,7 +449,7 @@ over_water :: proc(p: ^Point) -> f32 {
 // height in centimetres and the row again for the water, the ground's light, and the ground's slope.
 plant_quad :: proc(x, y, z: i32, kind: Plant_Kind, wx, wz: i32, light: u16, slope: [2]u8) -> Quad {
 	row := GROUND_PLANTS[kind]
-	h := hash(wx, wz, seed + 830)
+	h := hash(wx, wz, hash_seed() + 830)
 	size := math.lerp(row.size[0], row.size[1], f32(h >> 16)/65535)
 	seasonal :: bit_set[Plant_Kind]{.Reed, .Sedge, .Susuki, .Bracken, .Grass, .Knotweed}
 	info := light | u16(kind in seasonal) << 8
@@ -509,4 +513,27 @@ plant_words :: proc(p: ^Point, m: Mat, com: Maybe(Community_Kind)) {
 	} else {
 		fmt.printfln("no ground plant grows on %v here", m)
 	}
+}
+
+tile_plant_at :: proc(p: ^Point, m: Mat, com: Maybe(Community_Kind), chances: ^[Plant_Kind]f32 = nil) -> (kind: Plant_Kind, ok: bool) {
+	k, grows := com.?
+	hx, hz := hash_pos(p.x, p.z)
+	hs := hash_seed()
+	cx, cz := i32(math.floor(hx)), i32(math.floor(hz))
+	for row, i in GROUND_PLANTS {
+		if !is(m, row.on) || card(row.within) > 0 && (!grows || k not_in row.within) do continue
+		u := hash01(cx, cz, hs + 800 + u32(i))
+		if u >= 1.6*row.share && chances == nil do continue   // it could not come up here, however well it is hosted
+		// Clumps: smooth noise on the scale of the row's clumps, so it stands thick in some
+		// patches and is missing from others, as plants spreading by runners and seed do.
+		clumps := 1.6*smoothstep(0.3, 0.7, 0.5 + fbm(hx, hz, f64(row.clump), 1, 2, hs + 820 + u32(i)))
+		site := row.host
+		if grows && len(WET_FLOOR[k][i]) != 0 do site = WET_FLOOR[k][i]
+		chance := min(row.share*clumps*host(site, p), 1)
+		if grows && k in FORESTS do chance *= host(WOOD_FLOOR[i], p)
+		if chances != nil do chances[i] = chance
+		if u < chance && chances == nil do return i, true
+		if u < chance && !ok do kind, ok = i, true
+	}
+	return
 }

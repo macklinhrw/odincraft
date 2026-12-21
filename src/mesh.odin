@@ -16,7 +16,7 @@ Quad :: struct {
 	mat:     Mat,   // what it is made of: its tiles in the atlas
 	using extra: struct #raw_union {
 		floor: Mat,   // far column only, the material beneath its canopy
-		growth: u16,  // block volume only, four bits of moss and one of decay
+		growth: u16,  // block volume only, four bits of moss, one of decay, one for pebbles
 	},
 	}
 
@@ -34,6 +34,7 @@ Quad :: struct {
 LEAF_FACE   :: 1 << 8
 WET_FACE    :: 2 << 8
 CROWN_SHIFT :: 10
+PEBBLE_FACE :: 1 << 5   // in growth, above the moss and decay fields
 #assert(size_of(Quad) == 20 && size_of(Mat) == 2)   // as the shader reads it (QuadIn, shaders.metal; make_pipeline, render.odin)
 
 // Faces in the order +X -X +Y -Y +Z -Z, with axes chosen so that U x V points outward.
@@ -113,8 +114,9 @@ solid :: #force_inline proc(blocks: []Mat, h, x, y, z: i32) -> bool {
 // a ray is taken to have come out. `at` is the block (0, 0, 0) relative to the region's middle.
 SKY_RAYS :: [13][3]f32{{0.99, 0.14, 0}, {0.70, 0.14, 0.70}, {0, 0.14, 0.99}, {-0.70, 0.14, 0.70}, {-0.99, 0.14, 0}, {-0.70, 0.14, -0.70}, {0, 0.14, -0.99}, {0.70, 0.14, -0.70},
 	{0.45, 0.77, 0.45}, {-0.45, 0.77, 0.45}, {-0.45, 0.77, -0.45}, {0.45, 0.77, -0.45}, {0, 1, 0}}
-sky_seen :: proc(blocks: []Mat, h: i32, cover: ^[P*P]i32, at: [3]i32, x, y, z: i32, n: [3]i32) -> f32 {
+sky_seen :: proc(blocks: []Mat, h: i32, cover: ^[P*P]i32, at: [3]i32, x, y, z: i32, n: [3]i32, box: ^Region_Box = nil) -> f32 {
 	seen, all: f32
+	ox, oz := region.origin.x, region.origin.y
 	for d in SKY_RAYS {
 		w := max(d.x*f32(n.x) + d.y*f32(n.y) + d.z*f32(n.z), 0) + 0.1
 		all += w
@@ -124,6 +126,14 @@ sky_seen :: proc(blocks: []Mat, h: i32, cover: ^[P*P]i32, at: [3]i32, x, y, z: i
 			if u >= -1 && t >= -1 && u <= CHUNK && t <= CHUNK {
 				if v > cover[(u + 1) + (t + 1)*P] { seen += w; break }
 				if solid(blocks, h, u, v, t) && !is(blocks[(u + 1) + (t + 1)*P + v*P*P], PLANT_BLOCKS) do break
+			} else if box != nil {
+				wx, wz := ox + at.x + u, oz + at.z + t
+				if f := regions_lookup(box, f64(wx) + 0.5, f64(wz) + 0.5); f != nil {
+					if rock, known := hollow_rock_in(f, wx, at.y + v, wz); rock do break
+					else if !known { seen += w; break }
+				} else {
+					seen += w; break
+				}
 			} else if rock, known := hollow_rock(at.x + u, at.y + v, at.z + t); rock do break
 			else if !known { seen += w; break }
 		}
@@ -452,7 +462,7 @@ ao_quad :: #force_inline proc(s_u0, s_u1, s_v0, s_v1, s_00, s_10, s_01, s_11: u1
 	return {c(s_u0, s_v0, s_00), c(s_u1, s_v0, s_10), c(s_u0, s_v1, s_01), c(s_u1, s_v1, s_11)}
 }
 
-mesh_volume :: proc(blocks: []Mat, h: i32, c: ^Columns, out, plants: ^[dynamic]Quad, at: [3]i32) -> (outer, inner: u32) #no_bounds_check {
+mesh_volume :: proc(blocks: []Mat, h: i32, c: ^Columns, out, plants: ^[dynamic]Quad, at: [3]i32, box: ^Region_Box = nil) -> (outer, inner: u32) #no_bounds_check {
 	if h <= 0 do return 0, 0
 	solids := make([dynamic]Quad, 0, 2048, context.temp_allocator)
 	leaves := make([dynamic]Quad, 0, 1024, context.temp_allocator)
@@ -650,13 +660,14 @@ mesh_volume :: proc(blocks: []Mat, h: i32, c: ^Columns, out, plants: ^[dynamic]Q
 					face_slope := slope
 					closed: u16
 					if nk == 0 && ny < cover[nidx] {
-						closed = u16(math.round(13*(1 - math.sqrt(sky_seen(blocks, h, &cover, at, nx, ny, nz, n)))))
+						closed = u16(math.round(13*(1 - math.sqrt(sky_seen(blocks, h, &cover, at, nx, ny, nz, n, box)))))
 						face_slope = {}
 					}
 					fm := grain(blocks, h, x, y, z, n, m) if has_grain else m
 					q := quad(x + max(n.x, 0), y + max(n.y, 0), z + max(n.z, 0), 1, 1, f, fm, corners, face_slope)
 					q.info |= closed << 4
 					q.growth = growth_val
+					if is(m, PEBBLES) do q.growth |= PEBBLE_FACE
 					if is_leaf {
 						q.info |= LEAF_FACE
 						append(&leaves, q)
@@ -702,11 +713,21 @@ wall :: proc(out: ^[dynamic]Quad, x, z, w, y, h: i32, face: int, m: Mat, slope: 
 	}
 }
 
+// A change from the eroded tile to the survey can expose a whole
+// mantle of rock. At coarser levels allow for steep, filtered ridges.
+column_skirt :: #force_inline proc(s: i32) -> i32 {
+	return 2*s if s < DETAIL_CHUNK/CHUNK else clamp(5*s, 192, 2048)
+}
+
 // Beyond the nearest ring the ground is drawn as columns: wide cells with heights still in
 // whole metres, so a far hillside keeps the same share of tops and risers as a near one
 // and takes the light the same way. Quads are grouped by quarter of the chunk, because a
 // quarter is hidden when the finer chunk covering it is ready.
 mesh_columns :: proc(c: ^Columns, s, y_base: i32, out: ^[dynamic]Quad, ranges: ^[4][2]u32) #no_bounds_check {
+	if c.mixed || s >= 8 {
+		tile_mesh_columns(c, s, y_base, out, ranges)
+		return
+	}
 	HALF :: CHUNK/2
 	inv_s := 1.0 / f32(s)
 	// Light at the corners of a top face at height t: higher neighbours shade the corner they
@@ -945,6 +966,134 @@ mesh_columns :: proc(c: ^Columns, s, y_base: i32, out: ^[dynamic]Quad, ranges: ^
 		if n_top > 0 do emit_horiz_2d(&tops, &has_top, s, 2, out)
 		if n_ctop > 0 do emit_horiz_2d(&ctops, &has_ctop, s, 2, out)
 		if n_cbot > 0 do emit_horiz_2d(&cbots, &has_cbot, s, 3, out)
+		ranges[q] = {start, u32(len(out)) - start}
+	}
+}
+
+tile_mesh_columns :: proc(c: ^Columns, s, y_base: i32, out: ^[dynamic]Quad, ranges: ^[4][2]u32) {
+	HALF :: CHUNK/2
+	top :: #force_inline proc(c: ^Columns, i, j: i32) -> i32 { return c.top[(j + 1)*P + i + 1] }
+	// Light at the corners of a top face at height t: higher neighbours shade the corner they
+	// stand at, in proportion to how far they rise, which matches the block rule at one metre.
+	corners :: proc(c: ^Columns, i, j, t, s: i32, crowns: bool) -> (out: [4]u16) {
+		at :: #force_inline proc(c: ^Columns, i, j: i32, crowns: bool) -> i32 { return c.crown[(j + 1)*P + i + 1][1] if crowns else c.top[(j + 1)*P + i + 1] }
+		for k in 0..<4 {
+			dz: i32 = 1 if k & 1 == 1 else -1
+			dx: i32 = 1 if k >= 2 else -1
+			rise := clamp(f32(at(c, i, j + dz, crowns) - t)/f32(s), 0, 1) +
+			        clamp(f32(at(c, i + dx, j, crowns) - t)/f32(s), 0, 1) +
+			        clamp(f32(at(c, i + dx, j + dz, crowns) - t)/f32(s), 0, 1)
+			out[k] = u16(15*(1 - rise/3) + 0.5)
+		}
+		return
+	}
+	level := rock_level(f64(s))   // which merging of the beds this cell size reads
+	// At s >= 8 (no hung trees), store horizontal coordinates & extents in cell units (0..32) so
+	// 16-bit Quad coordinates never overflow even at s = 2048 m (quad_corner multiplies xz by cell).
+	hs := i32(1) if s >= 8 else s
+	max_run := u16(max(4096/s, 1)) if s >= 8 else u16(4096)   // cap merged top length to <= 4,096 m (ADR 0006 sagitta <= 0.28 m)
+	skirt := column_skirt(s)
+
+	for q in 0..<4 {
+		x0, z0 := i32(q & 1)*HALF, i32(q >> 1)*HALF
+		start := u32(len(out))
+		for j in z0..<z0 + HALF {
+			last := -1   // the top before this one in the row
+			for i in x0..<x0 + HALF {
+				t := top(c, i, j)
+				m := c.mat[(j + 1)*P + i + 1]
+				slope := c.slope[(j + 1)*P + i + 1]
+				if s > COARSE && t < SEA_LEVEL do continue   // that far off nothing shows through the sea (fs_water), so open sea is no faces at all
+
+				// A top level with the one before it, of the same stuff, slope and full light, lengthens that
+				// one, which draws the same: open sea floor and flat ground cost a face a row, not one a cell.
+				ground := c.ground[(j + 1)*P + i + 1]
+				canopy := u16(min(t - ground, 63)) << CANOPY   // none on a column with no canopy
+				q := quad(i*hs, t - y_base, j*hs, hs, hs, 2, m, corners(c, i, j, t, s, false), slope)
+				q.info |= canopy
+				if canopy != 0 do q.floor = c.floor[(j + 1)*P + i + 1]
+				if l := last; l >= 0 && out[l].b < max_run && q.ao == 0xFFFF && out[l].ao == q.ao && out[l].y == q.y && out[l].info == q.info && out[l].mat == q.mat && out[l].slope == q.slope && out[l].floor == q.floor {
+					out[l].b += u16(hs)
+				} else {
+					last = len(out)
+					append(out, q)
+				}
+
+				// Risers down to each lower neighbour. On the edge of a quarter the riser runs
+				// below the ground, because what lies beyond may be drawn at another
+				// level: lower ground, or open air around a trunk where this level has a
+				// solid crown.
+				sides := [4][3]i32{{1, 0, 0}, {-1, 0, 1}, {0, 1, 4}, {0, -1, 5}}
+				for side in sides {
+					n := top(c, i + side.x, j + side.y)
+					bottom := n
+					edge := (side.x == 1 && i == x0 + HALF - 1) || (side.x == -1 && i == x0) ||
+					        (side.y == 1 && j == z0 + HALF - 1) || (side.y == -1 && j == z0)
+					if edge {
+						base := min(c.ground[(j + side.y + 1)*P + i + side.x + 1], ground)
+						bottom = base - min(2*s, 2048)
+						u := c.under[(j + 1)*P + i + 1]
+						if u.roof >= 1e8 {
+							bottom = base - skirt
+						} else if s == DETAIL_CHUNK/CHUNK && region != nil && region.on_continent {
+							// One buried face instead of sampling a bed per metre.
+							wall(out, i*hs, j*hs, hs, base - skirt - y_base, skirt - 2*s, int(side.z), rock_in(f32(bottom), u, level), slope)
+						}
+					}
+					// Under opaque far sea (s > COARSE), clamp submerged wall skirts cleanly beneath sea level.
+					if s > COARSE && n < SEA_LEVEL - 256 && bottom < SEA_LEVEL - 256 do bottom = SEA_LEVEL - 256
+					// A riser too steep to hold soil, or cut in bare rock, shows the beds at
+					// their heights, as the blocks of a face do near by. Under a canopy that is
+					// the riser of the ground it stands on: a face below a wood is rock, not leaves.
+					bare := ground - c.ground[(j + side.y + 1)*P + i + side.x + 1] > s + s/4 || MATERIALS[m].strength > 0
+					for at := bottom; at < t; {
+						wall_of, drop := m, t - at
+						if bare && at < ground {
+							u := c.under[(j + 1)*P + i + 1]
+							if u.roof >= 1e8 && u.body != .Air {
+								wall_of, drop = u.body, ground - at
+							} else if rocks != nil {
+								wall_of, drop = rock_in(f32(at) + 0.5, u, level), 1
+								for at + drop < ground && rock_in(f32(at + drop) + 0.5, u, level) == wall_of do drop += 1
+							} else {
+								wall_of, drop = m, ground - at
+							}
+						}
+						// A hollow's mouth on the face is drawn dark from afar (events.odin).
+						mouth := c.hollow[(j + 1)*P + i + 1]
+						if mouth[1] > mouth[0] && at < mouth[1] do drop = min(drop, mouth[0] - at if at < mouth[0] else mouth[1] - at)
+						wall(out, i*hs, j*hs, hs, at - y_base, drop, int(side.z), wall_of, slope)
+						if canopy != 0 && at + drop == t do out[len(out) - 1].info, out[len(out) - 1].floor = out[len(out) - 1].info | canopy, c.floor[(j + 1)*P + i + 1]   // the leaf of its side
+						if mouth[1] > mouth[0] && at >= mouth[0] && at < mouth[1] do out[len(out) - 1].info |= 11 << 4
+						at += drop
+					}
+				}
+
+				// A single tree's crown hangs over the ground as a box of leaves, open to the air
+				// beneath it, on a trunk a metre wide. Its sides show wherever the crown beside it
+				// does not cover them, and whole on the edge of a quarter, where what lies beyond
+				// may be drawn at another level.
+				k := (j + 1)*P + i + 1
+				under, over := c.crown[k][0], c.crown[k][1]
+				if over <= under do continue
+				leaf := c.leaf[k]
+				hung := len(out)
+				defer for &q in out[hung:] do q.info |= HUNG | (1 << CANOPY if q.mat == leaf else 0)
+				if c.stem[k] > 0 && under > t {
+					for face in ([4]int{0, 1, 4, 5}) do wall(out, i*s + i32(c.stem[k] - 1)%4, j*s + i32(c.stem[k] - 1)/4, 1, t - y_base, under - t, face, c.bark[k], {})
+				}
+				append(out, quad(i*s, over - y_base, j*s, s, s, 2, leaf, corners(c, i, j, over, s, true), {}))
+				if under > t do append(out, quad(i*s, under - y_base, j*s, s, s, 3, leaf, OPEN, {}))
+				for side in sides {
+					beside := c.crown[(j + side.y + 1)*P + i + side.x + 1]
+					edge := (side.x == 1 && i == x0 + HALF - 1) || (side.x == -1 && i == x0) ||
+					        (side.y == 1 && j == z0 + HALF - 1) || (side.y == -1 && j == z0)
+					if edge || beside[1] <= beside[0] do beside = {over, over}   // nothing beside it covers it
+					if low := min(beside[0], over); low > under do wall(out, i*s, j*s, s, under - y_base, low - under, int(side.z), leaf, {})
+					if high := max(beside[1], under); high < over do wall(out, i*s, j*s, s, high - y_base, over - high, int(side.z), leaf, {})
+				}
+			}
+		}
 		ranges[q] = {start, u32(len(out)) - start}
 	}
 }

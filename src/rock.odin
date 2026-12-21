@@ -1,8 +1,10 @@
 package main
 
+import "base:runtime"
 import "core:fmt"
 import "core:math"
 import "core:simd"
+import "core:sync"
 
 // The rock under the island: one function of a point, fixed in the finished world. The
 // land forming reads it shifted by the uplift still to come, so the beds the erosion cut
@@ -320,12 +322,13 @@ Body :: struct {
 	min_x, max_x, min_z, max_z: f64,   // conservative world-space AABB (infinite for faults)
 }
 
-// A land cell's cover and body (Grid.bodies, land.odin).
-Grid_Body :: struct { cover, roof: f32, body: Mat, weak: f32 }
+// A land cell's cover, body and geological province (Grid.bodies, land.odin).
+Grid_Body :: struct { cover, roof: f32, body: Mat, weak: f32, prov: Province_Kind }
 
 // Whether the island's rock has a cover or a body wide enough for the land's cells to hold, so its
 // grids keep them beside the stack's base: a dike is narrower than a cell and drops out.
 rocks_held :: proc() -> bool {
+	if region != nil && region.on_continent do return true
 	if rocks.cover != nil do return true
 	for b in rocks.bodies do if b.what == .Plug || b.what == .Pluton || b.what == .Dike && f64(b.size) >= LAND_CELL/2 do return true
 	return false
@@ -335,17 +338,18 @@ rocks_held :: proc() -> bool {
 grid_under :: #force_inline proc(g: ^Grid, c: int) -> Under {
 	if g.bodies == nil do return {base = g.base[c], cover = NO_COVER, roof = NO_ROOF}
 	b := g.bodies[c]
-	return {base = g.base[c], cover = b.cover, roof = b.roof, body = b.body}
+	return {base = g.base[c], cover = b.cover, roof = b.roof, body = b.body, prov = b.prov}
 }
 
 // What a column holds under it (rock_base), from which the rock at any height is a lookup (rock_in).
 Under :: struct {
-	base:  f32,    // height of the stack's base: its tilt and folds, the ground the vents built, the faults' throws
-	cover: f32,    // height of the surface the cover lies on; NO_COVER where there is none
-	roof:  f32,    // top of the body standing in place of the beds; NO_ROOF where there is none, ROOF_ALL for a dike or plug
-	body:  Mat,    // what that body is
-	crush: bool,   // in a fault's crushed core, where at the nearest level the rock is broken (FORMS)
-	narrow: bool,  // a dike too thin to stand in the land grid
+	base:   f32,           // height of the stack's base: its tilt and folds, the ground the vents built, the faults' throws
+	cover:  f32,           // height of the surface the cover lies on; NO_COVER where there is none
+	roof:   f32,           // top of the body standing in place of the beds; NO_ROOF where there is none, ROOF_ALL for a dike or plug
+	body:   Mat,           // what that body is
+	crush:  bool,          // in a fault's crushed core, where at the nearest level the rock is broken (FORMS)
+	narrow: bool,          // a dike too thin to stand in the land grid
+	prov:   Province_Kind, // continental geological province when region.on_continent
 }
 
 Rocks :: struct {
@@ -805,6 +809,10 @@ rock_base_cached :: #force_inline proc(x, z, cell: f64, fold_nc: ^[2]Noise_Cache
 }
 
 rock_base :: proc(x, z, cell: f64) -> (u: Under) {
+	if region != nil && region.on_continent {
+		_, u = world_rock_under(x + f64(region.origin.x), z + f64(region.origin.y), cell)
+		return
+	}
 	if tl_rock_nc.island != here || tl_rock_nc.seed != seed {
 		tl_rock_nc.island, tl_rock_nc.seed, tl_rock_nc.has_z, tl_rock_nc.has_cell = here, seed, false, false
 		tl_rock_nc.fold0_slot.ix = min(i32)
@@ -1049,6 +1057,7 @@ next_rock_run :: #force_inline proc(y, y_lim: i32, u: Under) -> (m: Mat, run_end
 // How much faster water cuts the ground at a point than its rock alone says: up to three times
 // along a fault. Under a younger cover, apply it only when incision reaches the older beds.
 rock_weak :: proc(x, z: f64) -> (w: f32) {
+	if region != nil && region.on_continent do return 1
 	w = 1
 	for b in rocks.bodies do if b.what == .Fault {
 		across, _, share := fault_at(b, x, z, LAND_CELL)
@@ -1070,6 +1079,11 @@ drape_at :: #force_inline proc(x, z: f64) -> f32 {
 // Which way the beds run level at a point, across the slope of the stack's base: along the
 // folds' ridges where they stand in ridges.
 rock_strike :: proc(x, z: f64) -> [2]f64 {
+	if region != nil && region.on_continent {
+		at := known_point(x + f64(region.origin.x), z + f64(region.origin.y))
+		s := continent_strike_km(at.x, at.y)
+		return {f64(s.x), f64(s.y)}
+	}
 	d := rocks.dip + [2]f64{f64(drape_at(x + 8, z) - drape_at(x - 8, z)), f64(drape_at(x, z + 8) - drape_at(x, z - 8))}/16
 	if rocks.ridge != {} do d = rocks.ridge
 	l := math.hypot(d.x, d.y)
@@ -1101,9 +1115,26 @@ bed_at :: #force_inline proc(y: f32, u: Under) -> int {
 // near a pluton's roof.
 rock_in :: #force_inline proc(y: f32, u: Under, level: int) -> Mat {
 	if y < u.roof do return u.body
-	m := rocks.table[level][stack_index(y, u)]
+	m: Mat
+	if region != nil && region.on_continent {
+		si := world_rocks.story_index[u.prov]
+		m = world_rocks.tables[si][level][clamp(int(y - u.base - STACK_LO), 0, STACK_LEN - 1)]
+	} else if rocks != nil {
+		m = rocks.table[level][stack_index(y, u)]
+	} else {
+		return u.body
+	}
 	if y < u.roof + AUREOLE do if b := FORMS[m].baked; b != .Air do m = b
 	return m
+}
+
+// Active bed table for a column's Under (world province stack on continental tiles, region stack on islands).
+rock_stack_for :: #force_inline proc(u: Under) -> (beds: []Bed, floor: []f32, bed_idx: ^[STACK_LEN]u16) {
+	if region != nil && region.on_continent {
+		si := world_rocks.story_index[u.prov]
+		return world_rocks.beds[si][:], world_rocks.floor[si][:], &world_rocks.bed[si]
+	}
+	return rocks.beds[:], rocks.floor[:], &rocks.bed
 }
 
 // Which table a cell size is drawn from. A far face is drawn in whole metres however wide its
@@ -1137,6 +1168,11 @@ pebbles_make :: proc(g: ^Grid) {
 	votes := make([]Vote, g.n*g.n, context.temp_allocator)
 	delete(land.pebble)
 	land.pebble = make([]Mat, g.n*g.n)
+	if region.on_continent {
+		for inf in g.inflows do if inf.pebble != .Air {
+			vote(&votes[inf.cell], inf.pebble, max(inf.area_m2/(g.d*g.d), 1))
+		}
+	}
 	#reverse for ci in g.order {
 		c := int(ci)
 		if own := rock_in(g.z[c] - 0.5, grid_under(g, c), ROCK_SIM); MATERIALS[own].strength >= 0.5 do vote(&votes[c], own, 1)
@@ -1203,4 +1239,279 @@ rock_words :: proc(x, z, h: f64, selected := false) {
 		if share > 0 && abs(across) < 300 do fmt.printf("; %.0f m from a fault %.1f km long, which lifts the beds %.0f m here on %s", abs(across), b.long/1000, b.size*share, "this side" if across > 0 else "its far side")
 	}
 	fmt.println(".")
+}
+
+// ---- World-space geological provinces (continents & mainland) -------------------------------
+
+// Geological provinces across the 1,000 km known world, derived from PLATE_SETTINGS and crust
+// history. Each maps to an existing rock story in STORIES and supplies continental-scale
+// erodibility, slope limits and bounded world-space strata so rock never seams across regions
+// and never clamps out of the bed stack across 1,000 km.
+Province_Kind :: enum u8 {
+	Ocean_Floor,
+	Coastal_Plain,
+	Sedimentary_Basin,
+	Limestone_Karst,
+	Fold_Belt,
+	Granite_Batholith,
+	Volcanic_Arc,
+	Flood_Basalt,
+	Craton_Shield,
+}
+
+Province_Info :: struct {
+	name:        string,
+	story_name:  string,    // row in STORIES providing its bed stack
+	erode_scale: f32,       // relative macro erodibility (<1 harder resistant rock, >1 softer)
+	slope_limit: f32,       // macro equilibrium slope limit (rise over run)
+	fold_amp:    f32,       // bounded local fold amplitude, metres
+	fold_wave:   f64,       // primary fold wavelength, metres
+	ridged:      bool,      // strike-parallel ridge-and-valley bands (fold-and-thrust belts / shields)
+	colour:      [3]f32,    // geological map colour (--continent --overlay=rock)
+}
+
+PROVINCES := [Province_Kind]Province_Info{
+	.Ocean_Floor       = {"oceanic crust",     "old arc lavas",          1.00, 0.50,  60,  8000, false, {0.16, 0.24, 0.36}},
+	.Coastal_Plain     = {"coastal plain",     "layered, gently tilted", 2.60, 0.22,  25, 16000, false, {0.82, 0.78, 0.52}},
+	.Sedimentary_Basin = {"sedimentary basin", "flat-bedded",            2.00, 0.45,  45, 14000, false, {0.72, 0.62, 0.38}},
+	.Limestone_Karst   = {"limestone karst",   "limestone platform",     0.85, 0.88,  45, 10000, false, {0.76, 0.80, 0.74}},
+	.Fold_Belt         = {"fold belt",         "folded belt",            0.62, 1.15, 420,  4500, true,  {0.58, 0.46, 0.36}},
+	.Granite_Batholith = {"granite batholith", "granite massif",         0.45, 1.25, 140,  9000, false, {0.80, 0.46, 0.46}},
+	.Volcanic_Arc      = {"volcanic arc",      "lava and ash",           0.65, 1.10, 160,  6000, false, {0.42, 0.28, 0.34}},
+	.Flood_Basalt      = {"flood basalt",      "lava plateau",           0.60, 1.05,  35, 14000, false, {0.34, 0.30, 0.36}},
+	.Craton_Shield     = {"cratonic shield",   "metamorphic shield",     0.68, 0.90, 420,  6000, true,  {0.54, 0.40, 0.58}},
+}
+
+World_Rocks :: struct {
+	mu:          sync.Mutex,
+	ready_tag:   u64,        // (1 << 32) | u64(seed) once built; atomic Acquire/Release for lock-free reads
+	seed:        u32,
+	tables:      [len(STORIES)][ROCK_LEVELS][STACK_LEN]Mat,
+	beds:        [len(STORIES)][dynamic]Bed,
+	bed:         [len(STORIES)][STACK_LEN]u16,
+	floor:       [len(STORIES)][dynamic]f32,
+	law:         [Mat]Rock_Law,
+	story_index: [Province_Kind]int,
+}
+world_rocks: World_Rocks
+
+world_rocks_tag :: #force_inline proc() -> u64 {
+	return (u64(1) << 32) | u64(world_seed)
+}
+
+// Precompute deterministic world-space rock stacks for every story in STORIES from world_seed.
+// Thread-safe and idempotent per world_seed (double-checked under mutex with Acquire/Release tag).
+world_rocks_init :: proc() {
+	tag := world_rocks_tag()
+	if sync.atomic_load_explicit(&world_rocks.ready_tag, .Acquire) == tag do return
+	sync.mutex_guard(&world_rocks.mu)
+	if sync.atomic_load_explicit(&world_rocks.ready_tag, .Acquire) == tag do return
+	// world_rocks is a process-lifetime cache shared across threads and tests; always allocate on the real heap.
+	context.allocator = runtime.heap_allocator()
+	w := &world_rocks
+	w.seed = world_seed
+	for m in Mat {
+		s := MATERIALS[m].strength
+		if s == 0 do continue
+		w.law[m] = {clamp(0.16/(s*s), 0.2, 5), math.tan(math.to_radians(35 + 25*math.pow(min((s - 0.2)/0.6, 1), 1.5))), (1 - s)*(1 - s)/0.5625, 1 - SOAKS if is(m, SINKS) else 1}
+	}
+	for p, pk in PROVINCES {
+		w.story_index[pk] = 0
+		for s, si in STORIES do if s.name == p.story_name {
+			w.story_index[pk] = si
+			break
+		}
+	}
+	beds: [dynamic]Bed
+	defer delete(beds)
+	for &story, si in STORIES {
+		clear(&beds)
+		key := world_seed + 4301 + u32(si)*97
+		soft: f32
+		at := f32(STACK_LO)
+		for i := i32(0); at < STACK_LO + STACK_LEN; i += 1 {
+			hard := hash01(i, 1, key + 1) < story.hard || soft > story.gap
+			total: [2]f32
+			for k in story.kinds do if at >= k.at[0] && at < k.at[1] do total[int(MATERIALS[k.kind].strength >= 0.5)] += k.weight
+			if total[int(hard)] == 0 do hard = !hard
+			pick := hash01(i, 2, key + 1)*total[int(hard)]
+			bed := Bed{thick = math.lerp(story.thick[0], story.thick[1], hash01(i + 10, 0, key))}
+			chosen: Story_Kind
+			for k in story.kinds {
+				if at < k.at[0] || at >= k.at[1] || (MATERIALS[k.kind].strength >= 0.5) != hard do continue
+				bed.kind, chosen = k.kind, k
+				pick -= k.weight
+				if pick < 0 do break
+			}
+			if chosen.thick[1] > 0 do bed.thick = math.lerp(chosen.thick[0], chosen.thick[1], hash01(i + 10, 1, key))
+			if hard do bed.thick = max(bed.thick, 20)
+			append(&beds, bed)
+			at += bed.thick
+			soft = 0 if hard else soft + bed.thick
+		}
+		clear(&w.beds[si])
+		clear(&w.floor[si])
+		for level in 0..<ROCK_LEVELS {
+			cell := f32(i32(1) << uint(level))
+			for len(beds) > 1 {
+				thin := -1
+				for b, i in beds do if b.thick < cell && (thin < 0 || b.thick < beds[thin].thick) do thin = i
+				if thin < 0 do break
+				into := thin + 1
+				if thin == len(beds) - 1 || (thin > 0 && beds[thin - 1].thick > beds[thin + 1].thick) do into = thin - 1
+				beds[into].thick += beds[thin].thick
+				ordered_remove(&beds, thin)
+			}
+			i, top := 0, f32(0)
+			for b, bn in beds {
+				if level == 0 {
+					append(&w.beds[si], b)
+					append(&w.floor[si], top)
+				}
+				top += b.thick
+				for ; i < STACK_LEN && f32(i) < top; i += 1 {
+					w.tables[si][level][i] = b.kind
+					if level == 0 do w.bed[si][i] = u16(bn)
+				}
+			}
+		}
+	}
+	sync.atomic_store_explicit(&w.ready_tag, tag, .Release)
+}
+
+// World-space geological province at known-world km coordinates (east, south of known.centre).
+// Domain-warps the 2 km plate setting boundaries slightly so geological contacts follow natural
+// curves rather than coarse plate-grid squares.
+continent_province_km :: proc(e, s: f32) -> Province_Kind {
+	wx, wz := f64(e)*1000, f64(s)*1000
+	we := e + 12.0*fbm(wx, wz, 62_000, 512, 3, world_seed + 4401)
+	ws := s + 12.0*fbm(wx, wz, 62_000, 512, 3, world_seed + 4402)
+	at := [2]f32{clamp(we, -WINDOW/2 + 1, WINDOW/2 - 1), clamp(ws, -WINDOW/2 + 1, WINDOW/2 - 1)}
+	k, _ := known_at(at)
+	if !k.cont && k.thick < 16 {
+		if _, on := vent_under(at); on do return .Volcanic_Arc
+		if k.front < 1e3 && abs(k.front) < 28 {
+			arc_n := fbm(wx, wz, 38_000, 512, 2, world_seed + 4407)
+			if abs(k.front) < 10 + 14*max(arc_n + 0.3, 0) && arc_n > -0.05 do return .Volcanic_Arc
+		}
+		if track_at(at) < 22 do return .Flood_Basalt
+		return .Ocean_Floor
+	}
+	// Active volcanic arc massifs: coalescing stratovolcano centres along the front (not a rigid uniform ribbon).
+	if v, on := vent_under(at); on && (v.arc || v.built > 600) do return .Volcanic_Arc if v.arc else .Flood_Basalt
+	if k.front < 1e3 && abs(k.front) < 30 {
+		arc_n := fbm(wx, wz, 38_000, 512, 2, world_seed + 4407)
+		arc_half := 6.0 + 20.0*clamp(arc_n + 0.35, 0, 1)
+		if abs(k.front) < arc_half && arc_n > -0.10 do return .Volcanic_Arc
+	}
+	// Hotspot tracks and continental rifts lay flood basalts / trap plateaus.
+	if track_at(at) < 20 || k.row == 7 do return .Flood_Basalt
+	// Unroofed granitic batholith cores in deep thickened arcs and collision belts.
+	if k.thick > 35 && ((k.front < 1e3 && abs(k.front) < 75) || k.row == 4 || k.rising > 0.45) {
+		if fbm(wx, wz, 55_000, 512, 2, world_seed + 4410) > 0.14 do return .Granite_Batholith
+	}
+	// Collision belts, thickened active orogens and continental forearc accretionary wedges.
+	if k.row == 4 || (k.thick > 36 && k.rising > 0.15) || (k.front < 1e3 && k.front < -15 && k.front > -120 && k.thick > 24) {
+		return .Fold_Belt
+	}
+	// Continental rifts: flood basalt flanks + sedimentary rift troughs.
+	if k.row == 5 {
+		return .Flood_Basalt if fbm(wx, wz, 55_000, 512, 2, world_seed + 4410) > 0.1 else .Sedimentary_Basin
+	}
+	// Ancient stable continental interior -> metamorphic craton shield vs interior basin.
+	if k.cont && k.age > 170 && k.thick > 31 && (k.row == 10 || k.front > 260) {
+		if fbm(wx, wz, 90_000, 512, 2, world_seed + 4415) > -0.15 do return .Craton_Shield
+	}
+	// Passive margins & low continental shelves -> coastal plains or carbonate karst platforms.
+	karst_n := fbm(wx, wz, 70_000, 512, 2, world_seed + 4420)
+	if k.row == 9 || k.h < 220 || k.thick < 30.5 {
+		if k.h > 40 && karst_n > 0.28 do return .Limestone_Karst
+		return .Coastal_Plain
+	}
+	if karst_n > 0.35 && k.rising < 0.25 do return .Limestone_Karst
+	return .Sedimentary_Basin
+}
+
+// World-space geological province at game world metres (wx, wz). Thread-safe, read-only.
+continent_province :: proc(wx, wz: f64) -> Province_Kind {
+	at := known_point(wx, wz)
+	return continent_province_km(at.x, at.y)
+}
+
+// Use the same folded datum for the rock a river cuts and the beds
+// exposed on its walls. Both take the point in continental kilometres.
+fold_base :: proc(at, strike: [2]f32, p: Province_Info) -> f32 {
+	x, z := f64(at.x)*1000, f64(at.y)*1000
+	return p.fold_amp*strike_field(x, z, strike, p.fold_wave, world_seed + 4431)
+}
+
+// Bounded world-space tectonic strata base & pluton roof at (wx, wz) in game metres.
+// Never uses unbounded linear dip, so strata remain in [STACK_LO, STACK_LO+STACK_LEN) across 1,000 km.
+world_rock_under :: proc(wx, wz, cell: f64) -> (prov: Province_Kind, u: Under) {
+	at := known_point(wx, wz)
+	prov = continent_province_km(at.x, at.y)
+	p := PROVINCES[prov]
+	strike := continent_strike_km(at.x, at.y)
+	// Bounded regional domes/basins + strike-aligned folds; stays within ~[-1000, +1000] m everywhere.
+	broad := 260*fbm(wx, wz, 28_000, cell, 3, world_seed + 4430)
+	folded := fold_base(at, strike, p)*band(p.fold_wave, cell) if p.ridged else p.fold_amp*fbm(wx, wz, p.fold_wave, cell, 2, world_seed + 4431)
+	u = {base = broad + folded, cover = NO_COVER, roof = NO_ROOF, prov = prov}
+	if prov == .Granite_Batholith {
+		dome := 0.5 + 0.5*fbm(wx, wz, 24_000, cell, 3, world_seed + 4435)
+		u.roof = 1400*dome + 1200   // batholith core rises high into the orogen
+		u.body = .Granite
+	}
+	return
+}
+
+// Thread-safe world-space rock material query at game world metres (wx, wz, y) and cell size.
+rock_at_world :: proc(wx, wz, y: f64, cell: f64 = 1) -> Mat {
+	if sync.atomic_load_explicit(&world_rocks.ready_tag, .Acquire) != world_rocks_tag() do world_rocks_init()
+	prov, u := world_rock_under(wx, wz, cell)
+	yf := f32(y)
+	if yf < u.roof do return u.body
+	si := world_rocks.story_index[prov]
+	lvl := rock_level(cell)
+	idx := clamp(int(yf - u.base - STACK_LO), 0, STACK_LEN - 1)
+	m := world_rocks.tables[si][lvl][idx]
+	if yf < u.roof + AUREOLE do if b := FORMS[m].baked; b != .Air do m = b
+	return m
+}
+
+// Fast rock erodibility and slope limit at known-world km (e, s) and elevation y, aligned to
+// local tectonic strike. Drives differential erosion across continental provinces:
+//   - Fold belts & shields: asymmetric cuesta/hogback hard/soft bands along strike
+//   - Sedimentary basins & flood basalts: horizontal hard-cap / soft-shale beds (mesas, traps & canyons)
+//   - Limestone karst: resistant plateau beds cut by soluble fracture corridors
+world_rock_erodibility :: proc(e, s, y: f32, strike: [2]f32, prov: Province_Kind) -> (erodes, limit: f32) {
+	p := PROVINCES[prov]
+	erodes, limit = p.erode_scale, p.slope_limit
+	wx, wz := f64(e)*1000, f64(s)*1000
+	if p.ridged {
+		upland := smoothstep(180, 520, y)
+		ph := (y - fold_base({e, s}, strike, p))/620
+		frac := ph - math.floor(ph)
+		hard_w := smoothstep(0.05, 0.28, frac)*(1 - smoothstep(0.42, 0.78, frac))*upland
+		erodes *= math.lerp(f32(1.75), f32(0.52), hard_w)
+		limit *= math.lerp(f32(0.70), f32(1.18), hard_w)
+	} else if prov == .Sedimentary_Basin || prov == .Flood_Basalt {
+		// Horizontal / gently domed stratigraphy: resistant sandstone or basalt trap caprock
+		// over softer shale carves flat-topped mesas & canyons on uplands (>350 m), while keeping
+		// low sedimentary basins easily erodible so broad flat <1° plains & floodplains form.
+		bed_thick := f32(180) if prov == .Flood_Basalt else f32(220)
+		dome := 110*fbm(wx, wz, 42_000, 512, 2, world_seed + 4442)
+		cap := 0.5 + 0.5*math.sin(2*math.PI*(y + dome)/bed_thick)
+		upland_cap := smoothstep(120, 380, y) if prov == .Flood_Basalt else smoothstep(320, 620, y)
+		cap_hard := smoothstep(0.55, 0.85, cap)*upland_cap
+		erodes *= math.lerp(f32(1.45), f32(0.52), cap_hard)
+		limit *= math.lerp(f32(0.65), f32(1.30), cap_hard)
+	} else if prov == .Limestone_Karst {
+		joint := abs(fbm(wx, wz, 14_000, 512, 2, world_seed + 4444))
+		erodes *= math.lerp(f32(1.55), f32(0.58), smoothstep(0.06, 0.25, joint))
+		limit *= math.lerp(f32(0.85), f32(1.22), smoothstep(0.06, 0.25, joint))
+	} else {
+		vary := fbm(wx, wz, 16_000, 512, 2, world_seed + 4445)
+		erodes *= math.exp(0.32*vary)
+	}
+	return
 }

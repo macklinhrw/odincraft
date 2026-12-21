@@ -2674,7 +2674,7 @@ grid_init_cell :: proc(g: ^Grid, c, x, y: int) #no_bounds_check {
 	g.base[c] = u.base
 	ec_base := u.base
 	if g.bodies != nil {
-		g.bodies[c] = {u.cover, u.roof, u.body, weak}
+		g.bodies[c] = {u.cover, u.roof, u.body, weak, u.prov}
 		if u.roof != NO_ROOF {
 			if g.roof_bits != nil do g.roof_bits[c >> 6] |= u64(1) << uint(c & 63)
 			ec_base = 1e30
@@ -2963,7 +2963,7 @@ refine :: proc(coarse: ^Grid) -> ^Grid {
 				gbase[c] = u.base
 				ec_base := u.base
 				if has_bodies {
-					gbodies[c] = {u.cover, u.roof, u.body, weak}
+					gbodies[c] = {u.cover, u.roof, u.body, weak, u.prov}
 					if u.roof != NO_ROOF {
 						intrinsics.atomic_or(&rbits[c >> 6], u64(1) << uint(c & 63))
 						ec_base = 1e30

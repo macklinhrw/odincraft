@@ -36,8 +36,8 @@ import "core:strings"
 ABOVE_FOV :: 30.0   // vertical, degrees: narrow, so that upright things stand upright across the picture
 HEADROOM  :: 3      // blocks the cut stands over the ground it follows: room for what stands on that ground
 SPAN_MIN  :: 24.0   // metres across the picture at the nearest
-SPAN_MAX  :: 24000.0
-TILT_MIN  :: 0.6    // radians: lower than this the picture's top reaches the horizon
+SPAN_MAX  :: 350000.0
+TILT_MIN  :: 0.30   // radians: allows oblique continental vistas while keeping above-ground framing
 
 Above :: struct {
 	at:      [3]f64,   // the point under the view's middle: on the ground, or on the cut where that is lower
@@ -269,10 +269,10 @@ pick :: proc(w: ^World, eye: [3]f64, dir: [3]f32, level: f64, bare: bool, reach:
 pick_far :: proc(eye: [3]f64, dir: [3]f32, level: f64) -> (p: Pick) {
 	if dir.y >= 0 do return
 	d := [3]f64{f64(dir.x), f64(dir.y), f64(dir.z)}
-	t := max((eye.y - min(level, 1500))/-d.y, 0)   // no ground stands higher than that
-	for ; t < 120000; t += max(1, 0.01*t) {
+	t := max((eye.y - min(level, 10000))/-d.y, 0)   // no ground stands higher than that
+	for ; t < 800000; t += max(1, 0.01*t) {
 		at := eye + d*t
-		top := min(f64(math.round(height_in_world(at.x, at.z, 1))), level)
+		top := min(f64(math.round(height_in_world(at.x, at.z, max(1.0, 0.01*t)))), level)
 		if at.y > top do continue
 		p.block = {i32(math.floor(at.x)), i32(top) - 1, i32(math.floor(at.z))}
 		p.before, p.ok = p.block + {0, 1, 0}, true
@@ -289,16 +289,26 @@ box_of :: proc(a, b: [3]i32) -> (lo, hi: [3]i32) {
 // What a block of the world is made of: the volume's where it is loaded, edits and all, and
 // otherwise the generator's ground, which knows no caves or trees.
 block_made :: proc(w: ^World, b: [3]i32) -> Mat {
-	f := island_at(f64(b.x) + 0.5, f64(b.z) + 0.5)
+	hold := region_acquire_at(f64(b.x) + 0.5, f64(b.z) + 0.5)
+	defer region_release(hold)
+	f := hold.formed
 	was := here
 	defer bind(was)
-	if f != nil && is_formed(f) do bind(f)
+	if f != nil do bind(f)
 	if c := w.chunks[Key{0, b.x >> CHUNK_SHIFT, b.z >> CHUNK_SHIFT}] or_else nil; c != nil && c.ready {
 		ly := b.y - c.y_base
 		k := int(b.x & (CHUNK - 1) + 1) + int(b.z & (CHUNK - 1) + 1)*P
 		return .Air if ly >= c.h else c.blocks[k + int(ly)*P*P] if ly >= 0 else under_rock(c, k, b.y, f == nil)
 	}
-	if f == nil || !is_formed(f) do return .Sand if b.y < SEA_BED else .Air
+	if f == nil {
+		if continent_world.ready {
+			wx, wz := f64(b.x) + 0.5, f64(b.z) + 0.5
+			top := i32(math.round(far_ground(wx, wz, 1)))
+			if b.y >= top do return .Air
+			return rock_at_world(wx, wz, f64(b.y) + 0.5, 1)
+		}
+		return .Sand if b.y < SEA_BED else .Air
+	}
 	x, z := f64(b.x) - f64(region.origin.x) + 0.5, f64(b.z) - f64(region.origin.y) + 0.5
 	g, m, _ := surface_at(x, z, 1)
 	top := i32(math.round(g.h))
@@ -333,8 +343,19 @@ why_words :: proc(w: ^World, b: [3]i32) -> string {
 // What a block is and why the ground it lies in is as it is: the block, then what `--why=` says of
 // its column.
 why_block :: proc(w: ^World, b: [3]i32) {
-	f := island_at(f64(b.x) + 0.5, f64(b.z) + 0.5)
-	if f == nil || !is_formed(f) {
+	hold := region_acquire_at(f64(b.x) + 0.5, f64(b.z) + 0.5)
+	defer region_release(hold)
+	f := hold.formed
+	if f == nil {
+		if continent_world.ready {
+			wx, wz := f64(b.x) + 0.5, f64(b.z) + 0.5
+			s := continent_ground(wx, wz)
+			if s.h > SEA_SURFACE {
+				fmt.printfln("the block at %d, %d, %d m over the sea, lies on the continent (%s, %s; %.0f m high, %.0f mm/yr rain, %.1f °C)",
+					b.x, b.z, b.y, BIOMES[s.biome].name, PROVINCES[s.province].name, s.h, s.rain, s.temp)
+				return
+			}
+		}
 		fmt.printfln("the block at %d, %d, %d m over the sea, lies in the open sea, off every island's ground", b.x, b.z, b.y)
 		return
 	}

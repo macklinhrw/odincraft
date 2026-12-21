@@ -85,7 +85,12 @@ land_is_live :: #force_inline proc(c: int) -> bool #no_bounds_check {
 	return len(land.live) > 0 && (land.live[c >> 6] & (u64(1) << uint(c & 63))) != 0
 }
 
+land_slots :: #force_inline proc(g: ^Grid) -> int {
+	return g.n*g.n if region.on_continent else len(g.order) + 1
+}
+
 land_idx_xy :: #force_inline proc(x, y: int) -> u32 #no_bounds_check {
+	if region.on_continent do return u32(y*land.n + x)
 	rx := x - land.cell_x0
 	ry := y - land.cell_y0
 	if uint(rx) >= uint(land.cell_w) || uint(ry) >= uint(land.cell_h) do return 0
@@ -439,18 +444,45 @@ KINDS := [?]Kind{
 	},
 }
 
+Lattice :: struct {
+	origin: [2]f64,   // world-space (wx, wz) of the grid's (0, 0) corner
+	step:   f64,      // metres per cell (64, 32, 16)
+	cell0:  [2]i32,   // global integer lattice index of cell (0, 0)
+}
+
 Region :: struct {
-	kind:     string,
-	size:     f64,      // metres along a side; the region's rim is always sea
-	origin:   [2]i32,   // where its middle lies in the world; everything in it is stored relative to that
-	latitude: f64,      // degrees north the island's climate follows (climate.odin), which the sun's path and the land's sunlight both read
-	climate:  Climate,  // its base climate, from that latitude and the sea round it
-	shape:    Shape(f64),
-	strike:   [2]f64,   // unit vector along the range, east and south
-	story:    ^Story,
-	history:  []Phase(f32),
-	vents:    [dynamic]Vent,   // in the order they open
-	features: [dynamic]Feature,   // what events made, in the order they were made (events.odin)
+	kind:         string,
+	size:         f64,      // metres along a side; the region's rim is always sea on an island
+	origin:       [2]i32,   // where its middle lies in the world; everything in it is stored relative to that
+	on_continent: bool,     // true for a 4,096 m walkable continental tile (continents.odin)
+	tile_key:     [2]i32,   // integer tile coordinates (tx, tz) when on_continent
+	core_lo:      [2]f64,   // world-space owned core bounds [core_lo, core_hi) when on_continent
+	core_hi:      [2]f64,
+	latitude:     f64,      // degrees north the island's climate follows (climate.odin), which the sun's path and the land's sunlight both read
+	climate:      Climate,  // its base climate, from that latitude and the sea round it
+	shape:        Shape(f64),
+	strike:       [2]f64,   // unit vector along the range, east and south
+	story:        ^Story,
+	history:      []Phase(f32),
+	vents:        [dynamic]Vent,   // in the order they open
+	features:     [dynamic]Feature,   // what events made, in the order they were made (events.odin)
+}
+
+// World-space coordinates and seed for procedural hashing on continental tiles; region-local on islands.
+hash_pos :: #force_inline proc(x, z: f64) -> (f64, f64) {
+	if region != nil && region.on_continent do return x + f64(region.origin.x), z + f64(region.origin.y)
+	return x, z
+}
+hash_block :: #force_inline proc(bx, bz: i32) -> (i32, i32) {
+	if region != nil && region.on_continent do return bx + region.origin.x, bz + region.origin.y
+	return bx, bz
+}
+hash_seed :: #force_inline proc() -> u32 {
+	return world_seed if (region != nil && region.on_continent) else seed
+}
+grid_world_cell :: #force_inline proc(g: ^Grid, c: int) -> (gx, gz: i32) {
+	if region != nil && region.on_continent do return g.at.cell0.x + i32(c%g.n), g.at.cell0.y + i32(c/g.n)
+	return i32(c%g.n), i32(c/g.n)
 }
 
 // A vent, drawn from its phase's ranges.
@@ -681,6 +713,12 @@ record_phases :: proc(kind: ^Kind, record: ^Record, plan: []Phase(f32), shape: ^
 }
 
 Grid :: struct {
+	// Continental grids have land on the rim. They keep a dense halo
+	// until the final crop, including the work arrays below.
+	at: Lattice,
+	holding: ^Tile_Holding,
+	inflows: []Tile_Inflow,
+	lake_floor, soft, cut, face: []f32,
 	n:      int,
 	d:      f32,            // cell size, metres
 	z:      []f32,          // ground elevation, over the sea as it stands now
@@ -750,6 +788,9 @@ Grid :: struct {
 
 // The finished land, read by the generator.
 Land :: struct {
+	at: Lattice,
+	has_lakes: bool,
+	belt, belt_rise, talus: []f32,
 	n:     int,        // cells along a side at 16 m
 	block: []u8,       // single cache-line-staggered anonymous mmap holding all n*n persistent Land grids
 	z:     [5][]f32,   // elevation at 16 to 256 m cells, each the mean of the one finer
@@ -947,7 +988,7 @@ grid_make :: proc(n: int, skip_init_z := false) -> ^Grid {
 				g.base[c] = u.base
 				ec_base := u.base
 				if has_bodies {
-					g.bodies[c] = {u.cover, u.roof, u.body, weak}
+					g.bodies[c] = {u.cover, u.roof, u.body, weak, u.prov}
 					if u.roof != NO_ROOF {
 						intrinsics.atomic_or(&rbits[c >> 6], u64(1) << uint(c & 63))
 						ec_base = 1e30
@@ -1032,6 +1073,12 @@ uplift_at_cached :: #force_inline proc(w_nc: ^[2]Noise_Cache, l_nc: ^[3]Noise_Ca
 }
 
 grid_free :: proc(g: ^Grid) {
+	if g.at.step > 0 {
+		delete(g.block); delete(g.open); delete(g.reached); delete(g.order); delete(g.heap.items)
+		delete(g.bodies); delete(g.inflows); delete(g.lake_floor)
+		free(g)
+		return
+	}
 	sparse_free(g.block); sparse_free(g.erode_block); sparse_free(g.gen_block); sparse_free(g.bodies)
 	sparse_free(g.dirty_stamp); sparse_free(g.max_col_z); sparse_free(g.shore_stamp); sparse_free(g.reached); sparse_free(g.bheap)
 	delete(g.face_land)
@@ -1577,6 +1624,8 @@ land_local :: proc(g: ^Grid, slid := true) {
 
 	// Distance to the sea, nearest first: each cell takes the sea cell nearest a neighbour
 	// already reached, which is near enough the true nearest that no contour shows the grid.
+	// On continental tiles, initialize from the Macro continent's true coastal distance (never 1e9)
+	// and let Dijkstra refine locally from actual 16 m sea cells.
 	from := make([]i32, n*n, context.temp_allocator)   // the sea cell nearest each cell
 	heap_clear(&g.heap)
 	{

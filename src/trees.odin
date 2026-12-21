@@ -68,32 +68,30 @@ dithered :: #force_inline proc(x, z: f64, r: u32) -> int {
 // for its reach, read a little way off by noise so the edges wander. A slide's ground is as old as
 // the slide.
 stand_draw :: proc(x, z: f64, c: int) -> f32 {
-	x, z := x + 30*f64(fbm(x, z, 80, LAND_CELL, 2, seed + 622)), z + 30*f64(fbm(x, z, 80, LAND_CELL, 2, seed + 623))
+	ox := f64(region.origin.x) if region.on_continent else 0
+	oz := f64(region.origin.y) if region.on_continent else 0
+	hs := hash_seed()
+	wx, wz := x + ox, z + oz
+	wx, wz = wx + 30*f64(fbm(wx, wz, 80, LAND_CELL, 2, hs + 622)), wz + 30*f64(fbm(wx, wz, 80, LAND_CELL, 2, hs + 623))
 	D := STANDS.across
-	best := f64(1e9)
-	bi, bj: i32
-	bmx, bmz: f64
-	found := false
-	cx0, _ := fast_floor_i32(x/D)
-	cz0, _ := fast_floor_i32(z/D)
-	for j in cz0 - 2..=cz0 + 2 do for i in cx0 - 2..=cx0 + 2 {
-		r := hash(i, j, seed + 620)
+	best, age := f64(1e9), f32(0)
+	half := region.size/2
+	for j in i32(math.floor(wz/D)) - 2..=i32(math.floor(wz/D)) + 2 do for i in i32(math.floor(wx/D)) - 2..=i32(math.floor(wx/D)) + 2 {
+		r := hash(i, j, hs + 620)
 		mx, mz := (f64(i) + f64(r & 0xFF)/256)*D, (f64(j) + f64((r >> 8) & 0xFF)/256)*D
-		w := 0.4 + 1.2*f64(r >> 24)/255
-		dx, dz := x - mx, z - mz
-		bw := best*w
-		if dx*dx + dz*dz > bw*bw*(1 + 1e-12) do continue
-		if d := math.hypot(dx, dz)/w; d < best {
-			best, bi, bj, bmx, bmz, found = d, i, j, mx, mz, true
+		if d := math.hypot(wx - mx, wz - mz)/(0.4 + 1.2*f64(r >> 24)/255); d < best {
+			lx, lz := mx - ox, mz - oz
+			wind: f32
+			if region.on_continent && (abs(lx) >= half || abs(lz) >= half) {
+				wind = land.exposed[c]
+			} else {
+				mc := land_cell(lx, lz)
+				wind = land.exposed[mc if !land.grid.sea[mc] else c]
+			}
+			best, age = d, -math.lerp(STANDS.interval[0], STANDS.interval[1], wind)*math.ln(max(hash01(i, j, hs + 621), 1e-4))
 		}
 	}
-	age := f32(0)
-	if found {
-		mc := land_cell(bmx, bmz)
-		wind := land.exposed[mc if !land.grid.sea[mc] else c]
-		age = -math.lerp(STANDS.interval[0], STANDS.interval[1], wind)*math.ln(max(hash01(bi, bj, seed + 621), 1e-4))
-	}
-	if abs(land.slid[c]) > 0.5 do age = min(age, region.features[landslide.feature].age)
+	if abs(land.slid[c]) > 0.5 && landslide.feature < len(region.features) do age = min(age, region.features[landslide.feature].age)
 	return age
 }
 
@@ -294,9 +292,24 @@ gap_fall :: #force_inline proc(bi, bj: i32) -> [2]f32 {
 }
 
 gap_at :: proc(x, z: f64, old, stand_age: f32) -> (inside: bool, fall: [2]f32, ago: f32) {
-	bi, bj: i32
-	inside, ago, bi, bj = gap_check(x, z, old, stand_age)
-	if inside do fall = gap_fall(bi, bj)
+	hx, hz := hash_pos(x, z)
+	hs := hash_seed()
+	a, b := STANDS.gap[0], STANDS.gap[1]
+	chance := old*old*STANDS.gaps*GAP_TILE*GAP_TILE/(math.PI*(a*a + a*b + b*b)/3)
+	gx, gz := i32(math.floor(hx/GAP_TILE)), i32(math.floor(hz/GAP_TILE))
+	for j in gz - 1..=gz + 1 do for i in gx - 1..=gx + 1 {
+		r := hash(i, j, hs + 630)
+		if f32(r & 0xFF)/256 >= chance do continue
+		mx, mz := (f64(i) + f64((r >> 8) & 0xFF)/256)*GAP_TILE, (f64(j) + f64((r >> 16) & 0xFF)/256)*GAP_TILE
+		if math.hypot(hx - mx, hz - mz) < f64(math.lerp(a, b, f32(r >> 24)/255)) {
+			// A later storm can reopen the gap, and a slide or a younger
+			// stand erases evidence of any older opening.
+			age := STANDS.refill*hash01(i, j, hs + 632)
+			if age >= stand_age || inside && age >= ago do continue
+			bearing := math.to_radians(f32(region.shape.swell)) + 1.2*(hash01(i, j, hs + 631) - 0.5)   // downwind, give or take 35°
+			inside, fall, ago = true, {-math.sin(bearing), math.cos(bearing)}, age
+		}
+	}
 	return
 }
 
@@ -1078,7 +1091,10 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns, leaf_roof: ^[P*P]u8
 		}
 	}
 	sp := SPECIES[t.kind]
-	h := hash(t.x, t.z, seed + 150)
+	thx, thz := hash_block(t.x, t.z)
+	hs := hash_seed()
+	leaf := species_leaf(t.kind, t.x, t.z)
+	h := hash(thx, thz, hs + 150)
 	draw :: #force_inline proc(h: ^u32) -> f32 {   // the tree's own stream of numbers in 0..1
 		h^ = h^*0x2C1B3C6D + 0x297A2D39
 		return f32(h^ >> 8)/16777216
@@ -1124,8 +1140,8 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns, leaf_roof: ^[P*P]u8
 				ray := [3]f32{math.cos(az), 0, math.sin(az)}*(r - 0.55)*(0.7 + 0.3*draw(&h))
 				arch := middle + 0.45*ray + {0, H - 0.5, 0}
 				tip := middle + ray + {0, max(clear + 0.25, H - 1 - 1.4*draw(&h)), 0}
-				line(blocks, layers, o, end, arch, sp.leaf, false, false, c, leaf_roof, leaf_dirty)
-				line(blocks, layers, o, arch, tip, sp.leaf, false, false, c, leaf_roof, leaf_dirty)
+				line(blocks, layers, o, end, arch, leaf, false, false, c, leaf_roof, leaf_dirty)
+				line(blocks, layers, o, arch, tip, leaf, false, false, c, leaf_roof, leaf_dirty)
 			}
 			continue
 		}
@@ -1160,6 +1176,8 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns, leaf_roof: ^[P*P]u8
 		// The limbs: from the fork, or from the leader in tiers up it.
 		for l in 0..<limbs {
 			az := turn + math.PI/f32(stems) + 2*math.PI*(f32(l) + 0.6*draw(&h))/f32(limbs)
+			// Turn each successive bough around the leader.
+			if sp.crown == .Spire do az += f32(l)*(2.399963 - 2*math.PI/f32(limbs))
 			if stems > 1 do az = turn + 2*math.PI*f32(s)/f32(stems) + 0.9*math.PI*(draw(&h) - 0.5)   // each stem of a clump carries its own side of the crown
 			dir := [3]f32{math.cos(az), 0, math.sin(az)}
 			out := sp.reach*r*(0.75 + 0.5*draw(&h))*(1 + 0.6*(dir.x*t.wind.x + dir.z*t.wind.y))   // longer downwind
@@ -1174,7 +1192,7 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns, leaf_roof: ^[P*P]u8
 					from.y = max(from.y, foot.y + clear + 0.6)
 					// Successive tiers shorten toward the leading shoot.
 					tip = middle + (tip - middle)*(1 - 0.83*f)
-					a *= 1 - 0.56*f
+					a *= 1.12 - 0.59*f
 					b = a*sp.squash
 				}
 				tip.y = from.y + 0.25*out
@@ -1199,7 +1217,7 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns, leaf_roof: ^[P*P]u8
 		}
 		// The top of the crown over the fork, or the leader's top plate.
 		a := sp.lobe*r*(1.1 if sp.leader else 0.9)
-		if sp.crown == .Spire do a *= 0.6
+		if sp.crown == .Spire do a *= 0.76
 		if n < len(lobes) do lobes[n] = {{mid.x, foot.y + H - a*sp.squash, mid.y}, a, a*sp.squash}
 		n += 1
 	}
@@ -1212,7 +1230,7 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns, leaf_roof: ^[P*P]u8
 		for d in ([5][3]i32{{0, 1, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}}) {
 			q := at + d
 			if q.x < 0 || q.x >= P || q.z < 0 || q.z >= P || f32(q.y + o.y - c.top[q.z*P + q.x]) < clear do continue
-			put(blocks, layers, q, sp.leaf, false, o.y, c, leaf_roof, leaf_dirty)
+			put(blocks, layers, q, leaf, false, o.y, c, leaf_roof, leaf_dirty)
 		}
 	}
 	if t.form == .Dead do return
@@ -1265,17 +1283,131 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns, leaf_roof: ^[P*P]u8
 					d2 := dx*dx + dyz2
 					if d2 > E_MAX2 do continue
 					if d2 > E_MIN2 {
-						e := 1.02 - 0.08*hash01(x + y*57, z, seed + 180)
+						hx, hz := hash_block(x, z)
+						e := 1.02 - 0.08*hash01(hx + y*57, hz, hs + 180)
 						if d2 > e*e do continue
 					}
 					if wind_active {
 						u := mx*t.wind.x + mz*t.wind.y   // metres downwind of the middle, times how exposed
 						if py > top_h - sp.wind*H*max(-u/r, 0) do continue
 					}
-					blocks[row_off + lx] = sp.leaf
+					blocks[row_off + lx] = leaf
 					if leaf_roof != nil && y >= col_top + 3 do leaf_roof[row_k + lx] = 1
 				}
 			}
+		}
+	}
+}
+
+tile_trees_in :: proc(x0, z0, x1, z1: i32, out: ^[dynamic]Tree, near := false) {
+	floor_div :: proc(a, b: i32) -> i32 { return (a - a %% b)/b }
+	ox := region.origin.x if region.on_continent else 0
+	oz := region.origin.y if region.on_continent else 0
+	hs := hash_seed()
+	m := i32(FALLEN) if near else 0
+	for gz in floor_div(z0 + oz - m, TREE_GRID)..=floor_div(z1 + oz + m, TREE_GRID) {
+		for gx in floor_div(x0 + ox - m, TREE_GRID)..=floor_div(x1 + ox + m, TREE_GRID) {
+			r := hash(gx, gz, hs + 140)
+			wx, wz := gx*TREE_GRID + i32(r % TREE_GRID), gz*TREE_GRID + i32((r >> 4) % TREE_GRID)
+			x, z := wx - ox, wz - oz
+			inside := x >= x0 && x <= x1 && z >= z0 && z <= z1
+			if !inside && (x < x0 - m || x > x1 + m || z < z0 - m || z > z1 + m) || trail_near(f64(x) + 0.5, f64(z) + 0.5) < 2.5 do continue   // nothing grows within a stride of a trail
+			fx, fz := f64(x) + 0.5, f64(z) + 0.5
+			if opened_hollow(x, z) do continue
+			cell := dithered(fx, fz, r >> 8)
+			if land.community[cell] == 255 do continue
+			spacing, tall, old := stand(land.age[cell])
+			gap, fall, ago := gap_at(fx, fz, old, land.age[cell])
+			if !inside && !gap do continue   // from beyond the rectangle only a fallen trunk reaches into it
+			reach, v, shade := 0.56*spacing, hash01(gx, gz, hs + 141), f32(0)   // canopy trees `spacing` apart on average
+			k := i32(math.ceil(reach/TREE_GRID))
+			for j in gz - k..=gz + k do for i in gx - k..=gx + k do if hash01(i, j, hs + 141) > v {
+				q := hash(i, j, hs + 140)
+				dx, dz := f32(i*TREE_GRID + i32(q % TREE_GRID) - wx), f32(j*TREE_GRID + i32((q >> 4) % TREE_GRID) - wz)
+				shade = max(shade, 1 - math.sqrt(dx*dx + dz*dz)/reach)
+			}
+			u := hash(gx, gz, hs + 142)
+			form: Tree_Form
+			switch {
+			case shade == 0 && gap:
+				survival := 2*STANDS.fallen*(1 - ago/STANDS.refill)
+				form = .Fallen if f32(u%1000)/1000 < survival else .Dead if f32(u%1000)/1000 < 2*survival else .Under
+			case shade == 0:        form = .Dead if f32(u%1000)/1000 < old*STANDS.snags else .Canopy
+			case gap:               form = .Under
+			case shade < 0.5:       form = .Between if f32(u%1000)/1000 < STANDS.between else .Under
+			case:                   form = .Under
+			}
+			// Some of the suppressed stems survive the storm. The others
+			// establish over the next few years as the opening refills.
+			young := gap && form == .Under
+			years_free: f32
+			if young {
+				years_free = ago + 8 - 16*hash01(gx, gz, hs + 145)
+				if years_free < 3 do continue
+				if years_free > 26 do form = .Between
+			}
+			if !near && form > .Between || !inside && form != .Fallen do continue
+			com := Community_Kind(land.community[cell])
+			c := COMMUNITIES[com]
+			if f32((u >> 10) & 0xFF)/255 >= (min(STANDS.young, c.density) if young else c.density if form != .Under else c.bushes) do continue
+			p := point_at(fx, fz, 1)
+			soil, g := surface_row(&p) == len(SURFACES) - 1, p.g
+			t := Tree{x = x, z = z, base = i32(math.round(g.h)), form = form, opened = ago}
+			// A young slide-dammed lake still has the trunks of the trees it drowned standing in it.
+			if lake := lake_near(fx, fz); lake != nil && g.h < lake.level && form <= .Between && lake.cause >= 0 && lake.cause < len(region.features) && region.features[lake.cause].kind == .Slide && region.features[lake.cause].age < DROWNED {
+				if (u >> 24)&1 == 0 do continue   // half have fallen
+				t.height, t.kind, t.form = 5 + i32((u >> 16)%6), pick_species(com, cell, hash01(gx, gz, hs + 143)), .Dead
+				if t.kind != .Scrub && t.kind != .Tree_Fern do append(out, t)
+				continue
+			}
+			if !soil do continue
+			t.kind = pick_species(com, cell, hash01(gx, gz, hs + 143))
+			if (form == .Dead || form == .Fallen) && (t.kind == .Scrub || t.kind == .Tree_Fern) do continue
+			if form == .Under && !gap && (u >> 18)&1 == 0 do t.kind = .Scrub   // a bush, or a sapling of the canopy's own trees
+			sp, w := SPECIES[t.kind], hash(gx, gz, hs + 144)
+			full := f32(sp.height[0] + i32(w % u32(sp.height[1] - sp.height[0] + 1)))*tall
+			t.radius = clamp(i32(CROWNS_MEET*spacing + 0.5), 1, sp.radius[0] + i32((w >> 8) % u32(sp.radius[1] - sp.radius[0] + 1)))
+			switch form {
+			case .Canopy:  t.height = max(i32(full), 3)
+			case .Between: t.height, t.radius = max(i32(0.65*full), 3), clamp(t.radius - 1, 1, 2)
+			case .Under:   t.height, t.radius = clamp(1 + i32((w >> 16)%2) if t.kind == .Scrub else 4 + i32((w >> 16)%3), 1, max(i32(full), 2)), 1
+			case .Dead:    t.height = clamp(i32(0.3*full), 2, 6)   // broken off by the storm that killed it
+			case .Stump: unreachable()   // set below when no stretch of trunk remains
+			case .Fallen:
+				// Moist wood decomposes sooner. The surviving length is
+				// also limited by the original tree and its support.
+				t.decay = min(ago/STANDS.refill*(0.8 + 0.5*land.wet[cell]), 1)
+				if t.decay >= 1 do continue
+				fallen_span(&t, fall, min(i32(full) - 1, 4 + i32((w >> 16)%4)))
+				if t.height == 0 do t.form, t.height = .Stump, 1
+			}
+			if young {
+				t.height = max(2, i32(full*(1 - math.exp(-years_free/STANDS.grows))))
+				t.radius = min(t.radius, 1 + t.height/6)
+			}
+			// Which way the crown reaches: away from stronger neighbours out to twice the reach of a
+			// crown, toward a gap beside it, down the slope, where the light comes from, and downwind
+			// as far as the place is open to the wind.
+			if form <= .Between {
+				push: [2]f32
+				for j in gz - 2*k..=gz + 2*k do for i in gx - 2*k..=gx + 2*k do if hash01(i, j, hs + 141) > v {
+					q := hash(i, j, hs + 140)
+					d := [2]f32{f32(i*TREE_GRID + i32(q % TREE_GRID) - wx), f32(j*TREE_GRID + i32((q >> 4) % TREE_GRID) - wz)}
+					if l := math.sqrt(d.x*d.x + d.y*d.y); l < 2*reach do push -= d/l*(1 - l/(2*reach))
+				}
+				for a in 0..<4 {
+					d := [2]f32{f32(1 - a%2*2)*f32(a/2), f32(1 - a%2*2)*f32(1 - a/2)}
+					if in_gap, _, _ := gap_at(fx + f64(d.x)*8, fz + f64(d.y)*8, old, land.age[cell]); in_gap do push += 1.5*d
+				}
+				bearing := math.to_radians(land.facing[cell])
+				push += 0.8*min(land.slope[cell], 1)*[2]f32{math.sin(bearing), -math.cos(bearing)}
+				if l := math.sqrt(push.x*push.x + push.y*push.y); l > 1 do push /= l
+				swell := math.to_radians(f32(region.shape.swell))
+				t.wind = land.exposed[cell]*[2]f32{-math.sin(swell), math.cos(swell)}
+				if sp.crown != .Bush do t.open = (sp.lean*push + sp.wind*t.wind)*f32(t.height)   // a bush grows from its root, and the wind only cuts it
+				if l, most := math.sqrt(t.open.x*t.open.x + t.open.y*t.open.y), f32(TREE_REACH - t.radius); l > most do t.open *= most/l
+			}
+			append(out, t)
 		}
 	}
 }

@@ -14,12 +14,14 @@ Field :: enum u8 {
 	Wetness, Livable, Slope, Drainage, Uplift, Rock, Facing, Humped, Inland, Sunlight, Exposure, Cold, Soil_Depth, Soil, Plants, Volcanic, Woods,
 	At_Limit, Cap, Valley, Slid, Disturbed, Stand_Age, Swell, Headland, Contact, Strength, Crossing, Risen, Trail, Lifted, Discharge, Surf, Sand_Kept, Washed, Canopy, Lift, Barrier, Fan, Grade, Water_Table,
 	// from the island's climate (climate.odin)
-	Temperature, Warmth, Rain, Dryness, Zone, Runoff, Recharge, Flora,
+	Temperature, Warmth, Rain, Dryness, Aridity, Zone, Runoff, Recharge, Flora,
 	Through, Soluble, Storage, Low_Flow, Seep, Saturation, Salinity, Flood, Alluvium, Peat_Depth, Weathered,
 	// from the world's plates at the point's place in the world (archipelago.odin)
 	Setting, Front, Trench, Track, Age, Rising, Depth, Crust, Offshore, Across, Vent,
 	// from the ground the generator makes at the point
 	Height, Steepness, Former, Gravel, Fallen, Beach, Too_Steep, Under_Water, Over_Water,
+	// continental mainland fields (0 on offshore islands)
+	Continental, Glacial, Wave_Exposure,
 }
 GROUND_FIELDS :: bit_set[Field]{.Washed, .Height, .Steepness, .Former, .Gravel, .Fallen, .Beach, .Too_Steep, .Under_Water, .Over_Water}
 
@@ -194,6 +196,33 @@ grid_gt :: #force_inline proc(v: []f32, p: ^Point, limit: f32) -> bool {
 	return land_at(v, n, p.x, p.z) > limit
 }
 
+aridity_at :: proc(p: ^Point) -> f32 {
+	t := temperature_at(p)
+	r := rain_at(p)
+	if region.on_continent {
+		wx, wz := p.x + f64(region.origin.x), p.z + f64(region.origin.y)
+		at := known_point(wx, wz)
+		lat, _ := climate_latitude_km(at.x, at.y)
+		inl := continent_bilerp(continent_world.inland, at.x, at.y) if continent_world.ready else f32(0)
+		sw := continent_swing(lat, inl)
+		return continent_aridity(r, t, sw, lat, inl)
+	}
+	return 1/max(dryness(t, region.climate.swing, r), 0.01)
+}
+
+continental_macro_at :: proc(p: ^Point, arr: []f32) -> f32 {
+	if !region.on_continent || !continent_world.ready || len(arr) == 0 do return 0
+	at := known_point(p.x + f64(region.origin.x), p.z + f64(region.origin.y))
+	return continent_bilerp(arr, at.x, at.y)
+}
+
+// Repeated rockfalls scour the soil from chutes. Small pockets can
+// still hold between them, even well up a steep fan.
+soil_excess :: proc(p: ^Point) -> f32 {
+	swept := smoothstep(0.15, 0.65, p.rockfall)
+	return p.steep - (SOIL_HOLDS + 0.15*p.vary - swept*(0.44 - 0.21*p.vary))
+}
+
 Field_Info :: struct {
 	name, unit, from: string,   // `from` reads after the value: "0.4 m under the line the waves..."
 	at:      proc(p: ^Point) -> f32,
@@ -270,6 +299,10 @@ FIELDS := [Field]Field_Info{
 	.Flood = {"flood", " m", "depth reached by a seasonal flood over connected ground on the land grid", proc(p: ^Point) -> f32 { return land.hydro[point_cell(p)].flood }, 0, 1.8, .Ramp, {0.94, 0.91, 0.79}, {0.03, 0.26, 0.57}},
 	.Weathered = {"weathered", "", "share of the upper two metres weathered since cutting exposed the rock", proc(p: ^Point) -> f32 { return grid_at(land.grid.weathered, p) }, 0, 1, .Ramp, {0.59, 0.61, 0.70}, {0.56, 0.28, 0.08}},
 	.Former = {"former", "", "closeness to an earlier channel outside the present bed of stones", proc(p: ^Point) -> f32 { return p.former }, 0, 1, .Ramp, {0.90, 0.90, 0.83}, {0.21, 0.36, 0.71}},
+	.Aridity   = {"aridity", "", "UNEP aridity index P/PET (rain over potential evapotranspiration): under 0.20 arid desert, to 0.42 semi-arid sage/steppe, to 0.82 open grassland/savanna, over 0.85 humid forest", aridity_at, 0.1, 1.5, .Ramp, {0.88, 0.68, 0.36}, {0.06, 0.38, 0.42}},
+	.Continental = {"continental", "", "1 on the formed continental mainland, 0 on offshore archipelago islands", proc(p: ^Point) -> f32 { return 1 if region.on_continent else 0 }, 0, 1, .Ramp, {0.20, 0.35, 0.55}, {0.75, 0.62, 0.38}},
+	.Glacial = {"glacial", "", "Quaternary glacial scour intensity from ice flux above the paleosnowline", proc(p: ^Point) -> f32 { return continental_macro_at(p, continent_world.glacial) }, 0, 1, .Ramp, {0.92, 0.92, 0.90}, {0.42, 0.72, 0.94}},
+	.Wave_Exposure = {"wave-exposure", "", "0 on a wave-sheltered cove or estuary to 1 on an open ocean headland", proc(p: ^Point) -> f32 { return continental_macro_at(p, continent_world.wave_exp) }, 0, 1, .Ramp, {0.35, 0.55, 0.45}, {0.15, 0.30, 0.78}},
 	.Peat_Depth = {"peat", " m", "organic matter preserved under persistent saturation since the last disturbance", proc(p: ^Point) -> f32 { return land.hydro[point_cell(p)].peat }, 0, 3, .Ramp, {0.91, 0.95, 0.80}, {0.20, 0.11, 0.03}},
 	.Alluvium = {"alluvium", " m", "coarse and fine sediment left by recent flows", proc(p: ^Point) -> f32 { return land.hydro[point_cell(p)].deposit }, 0, 2, .Ramp, {0.94, 0.91, 0.79}, {0.56, 0.26, 0.09}},
 	.Dryness   = {"dryness", "", "Holdridge's ratio of the water the year's warmth could draw from the ground to the rain: under 0.25 rain forest, to 0.5 wet forest, to 1 moist, to 2 dry forest", proc(p: ^Point) -> f32 { return point_dryness(p) }, 0.1, 1.2, .Ramp, {0.05, 0.25, 0.60}, {0.95, 0.80, 0.40}},
@@ -291,7 +324,7 @@ FIELDS := [Field]Field_Info{
 	.Gravel    = {"gravel", "", "1 on a bar or bed where a river lays gravel", proc(p: ^Point) -> f32 { return 1 if p.cover == .Gravel else 0 }, 0, 1, .Ramp, {0.95, 0.95, 0.90}, {0.10, 0.30, 0.75}},
 	.Fallen    = {"fallen", " m", "depth of rock fallen from the face above", proc(p: ^Point) -> f32 { return p.fallen }, 0, 3, .Ramp, {0.95, 0.95, 0.90}, {0.40, 0.30, 0.25}},
 	.Beach     = {"beach", " m", "of sand or stones the waves have laid on the shore (waters_edge, gen.odin)", proc(p: ^Point) -> f32 { return p.laid }, 0, 3, .Ramp, {0.30, 0.55, 0.30}, {0.95, 0.85, 0.50}},
-	.Too_Steep = {"too-steep", "", "how much steeper than soil holds, lower on exposed shoulders and higher in hollows", proc(p: ^Point) -> f32 { return p.steep - soil_limit(p.x, p.z, p.cell, point_vary(p)) }, -0.5, 0.5, .Ramp, {0.30, 0.55, 0.30}, {0.55, 0.50, 0.45}},
+	.Too_Steep = {"too-steep", "", "how much steeper than soil holds, usually a rise over run of 1.3 (52°), less on slopes swept by rockfall", soil_excess, -0.5, 0.5, .Ramp, {0.30, 0.55, 0.30}, {0.55, 0.50, 0.45}},
 	.Under_Water = {"under-water", " m", "of a lake's or pond's still water over the ground", proc(p: ^Point) -> f32 { l := lake_near(p.x, p.z); return max(l.level - p.h, 0) if l != nil else 0 }, 0, 5, .Ramp, {0.95, 0.95, 0.90}, {0.10, 0.30, 0.75}},
 	.Over_Water = {"over-water", " m", "of the ground over the level of the lake or pond it lies in or beside, or of a slow stream (on ground gentler than 1 in 5) within 8 m, or of the sea where a stream comes into a sheltered bay, or on a flat, of the water in the ground; under 0, the depth of water over it", proc(p: ^Point) -> f32 { return point_over_water(p) }, -1, 3, .Ramp, {0.10, 0.30, 0.75}, {0.95, 0.95, 0.90}},
 }

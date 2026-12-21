@@ -29,7 +29,10 @@ DEER := Animal{"sika deer",
 // How many times slower than open ground a person goes through each community's plants (guesses):
 // old laurel and valley forest are halls with an open floor, the ridge wood is low and close, susuki
 // and dwarf bamboo stand over a person's head. A young stand of close poles is twice as slow again.
-GOING := [Community_Kind]f32{.Valley = 1.3, .Slope = 1.2, .Ridge = 2, .Windy = 3, .Coast = 1.5, .Fresh = 2.5, .Alder = 2.5, .Young = 1.8, .Marsh = 3, .Swamp = 2.7, .Fen = 2.4, .Bog = 3.2, .Tidal = 3}
+GOING := [Community_Kind]f32{
+	.Valley = 1.3, .Slope = 1.2, .Ridge = 2, .Windy = 3, .Coast = 1.5, .Fresh = 2.5, .Alder = 2.5, .Young = 1.8, .Marsh = 3, .Swamp = 2.7, .Fen = 2.4, .Bog = 3.2, .Tidal = 3,
+	.Alpine_Snow = 2.8, .Glacier = 3.4, .Tundra = 1.6, .Boreal = 1.5, .Badlands = 1.4, .Desert = 1.5, .Sage = 1.8, .Steppe = 1.1, .Savanna = 1.2, .Delta_Marsh = 3.0,
+}
 
 Trail_Segment :: struct { a, b: [2]f32, route: i32, worn: u16 }   // the first route along it, and how many
 Trail_Entry :: struct {
@@ -155,7 +158,7 @@ trails_make :: proc() {
 		delete(g.heap.items)
 		g.heap = {}
 	}
-	trails.wade = make([]f32, len(g.order) + 1)
+	trails.wade = make([]f32, land_slots(g))
 	// A stream costs the time to wade it: across its width, much slower the deeper, and out up its
 	// banks. Just above a drop it runs over a lip a hand deep, where it is cheapest: a ford.
 	lips := make(map[int][2]f32, 64, context.temp_allocator)
@@ -176,7 +179,7 @@ trails_make :: proc() {
 
 	// A bed in each square where its host holds best, the seed breaking ties; feeding ground wherever its host holds.
 	dm := fast_div_make(n)
-	n_ord := len(g.order) + 1
+	n_ord := land_slots(g)
 	side := int(region.size/DEER.across) + 1
 	beds, best := make([]int, side*side, context.temp_allocator), make([]f32, side*side, context.temp_allocator)
 	feeds := make([]bool, n_ord, context.temp_allocator)
@@ -196,7 +199,12 @@ trails_make :: proc() {
 			p := Point{x = px, z = pz, cell = LAND_CELL}
 			dc.feeds[land_idx_xy(cx, cy)] = host(DEER.feed, &p) > 0
 			dc.bins[i] = i32(int((pz + half)/DEER.across)*side + int((px + half)/DEER.across))
-			dc.scores[i] = host(DEER.bed, &p)*(0.8 + 0.4*hash01(i32(c), 0, s800))
+			tie := hash01(i32(c), 0, s800)
+			if region.on_continent {
+				gx, gz := grid_world_cell(g, c)
+				tie = hash01(gx ~ (gz*31), 0, hash_seed() + 800)
+			}
+			dc.scores[i] = host(DEER.bed, &p)*(0.8 + 0.4*tie)
 		}
 	})
 	#no_bounds_check for ci, i in g.order {
@@ -298,7 +306,7 @@ trails_make :: proc() {
 		f := Feature{kind = .Trail, at = middle_of(g, b), to = middle_of(g, end), level = -1e9, age = age, cause = -1}
 		for c, j in path {
 			f.level = max(f.level, g.z[c])   // its highest point
-			if abs(land.slid[c]) > 0.5 do f.age = min(f.age, region.features[landslide.feature].age)
+			if abs(land.slid[c]) > 0.5 && landslide.feature < len(region.features) do f.age = min(f.age, region.features[landslide.feature].age)
 			if j == 0 do continue
 			f.size += span(g, c, path[j - 1])
 			ci_l, pi_l := land_idx(c), land_idx(path[j - 1])

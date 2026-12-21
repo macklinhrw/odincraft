@@ -6,6 +6,82 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
+**2026-12-20, mainland integration**
+
+- Keep the compact island grids and the dense halo around a continental tile. A mainland river can cross the grid boundary. Give those tiles the same flowing water vertices and waterfall geometry as islands, and keep the coarse river visible until its replacement arrives.
+- Carry the local province into the block query so the metre-scale face and the erosion model read the same beds. Test matching rock at both sides of a tile border.
+- Limit the extra floodplain soil to low slopes. A steep fall can have zero height above drainage without being a place where silt settles. On a steep valley side, a narrow river bar can cover only part of a cell. Pass the rest of its sediment downstream.
+- Give mainland water the same four texture channels as island water. Clouds use lift, waves use depth and exposure, and reflections use surface brightness.
+
+**2026-12-20, high slopes at the valley rim** (engineering choices for visual review)
+
+- Preserve the lower ice cut. At the rim give oversteepened rock a separate slope back toward the divide. Let the existing fractures and drainage grooves interrupt it, and keep the rock below a projecting cliff intact.
+- Measure the two sides from 800 to 1,200 m and the next 400 m separately. Keep the earlier transects. Compare with a deeper Alpine valley because only three of the Yosemite walls reached 1,200 m.
+- Use the weaker of the two trial cuts. Keep the original reach of the ice at 1,840 m. Above the cliff allow broken rock to fall back to 2,750 m from the valley axis. Carry the wall's joints, inclined shelves and grooves through the new surface. Let resistant ribs stand out between them.
+- Light the two-metre rock steps more like the slope they sample. Keep individual blocks at one metre and check the recurring dark stripes from a fixed camera separately from the shape of the ground.
+
+**2026-12-20, upper cliffs of the glacial valleys** (engineering choices for visual review)
+
+- Measure the two walls separately on the same 21 valley sections. Compare the 400–800 m slopes with Yosemite and check the next 400 m and the combined climb for a displaced cliff.
+- Keep the original distance the ice cut reaches. Let a fractured wall recede above a projecting lip. Position the lip by the local height over the bed and blend the wall back into the hillside by distance from the channel. Use this profile both in flight and on foot.
+- Vary the shoulder over a whole buttress. The first shoulders ran too far back and steepened the next band. Narrow cuts left pockets behind the spurs. Basing retreat on the depth removed at each point sometimes made higher ground produce a deeper recess.
+- Expose two sets of dipping ledges above the apron. Vary the spacing and depth of the slabs, bend the joints with the spurs and let them die away in intact rock. Unbroken planes looked like ruled lines across separate faces.
+
+**2026-12-20, middle slopes of the glacial valleys** (engineering choices for visual review)
+
+- A continuous grass stripe appeared where the slope became too steep for loose stone but could still hold soil. Let repeated rockfall strip soil from that band and concentrate the loose stone nearer the heads of fans.
+- Give the apron the same angle of rest as fallen blocks on ledges. Keep the loose rock on the wall that actually wins the cut, concentrated below gullies, leaving patches of the local grass and wood on stable ground. Let the local beds supply the stone.
+- Check slope lighting against the same geometry. Distant stone treads and risers should read as one hillside, while the closest blocks keep their individual faces.
+- Measure each wall separately between 150 and 400 m above its own local bed, on the same 21 sections as the previous review. Compare the spread of the angles as well as the median. Keep the low floor and check the steeper shoulders separately.
+- Measure the shoulder from 400 to 800 m above the bed as a guard against simply moving the steep band uphill. Let the steepening wall meet a tangent and blend it back into the surveyed hillside over a wider distance.
+- Carry the existing drainage grooves down the surveyed fall line across a cut wall. Let their smaller branches fade into the rock apron. Keep the floor level and keep steep walls between the gullies.
+- Give fallen rock a sloping apron of variable length below the cliff. Keep short aprons on resistant spurs and let them run farther beneath broken rock. Read the same profile at walking and flying scales, keeping the existing limits on stream and floodplain cuts.
+
+**2026-12-20, glacial troughs and rock faces** (engineering choices for visual review)
+
+- Use the survey's accumulated ice scour and the area draining through a valley to set the width of its floor. Ice can have crossed a pass even where today's stream is too small to draw from the air. Follow the surveyed drainage through the detailed terrain, leave the river stage and lake levels in place and reserve the narrow V profile for streams where little ice passed.
+- Round the path of the ice through each junction using the larger upstream catchment. Index the paths with the river survey so a dry glacial trough can exist without creating any new water. Vary the wall position in world space, from broad rock spurs down to joint clefts, so each side of the valley can weather independently. Keep a shallow apron where the steep face meets the sediment.
+- Cut steep, exposed mainland rock along two families of joints. Read the strike and the spacing of cracks in the actual rock at walking scale. A joint may cross thinly split slate as well as granite. Reserve the metre-wide prisms for beds whose own splits are at least a metre apart. Weather the exposed stone and scree in the distance with upright stains and smaller seams, tied to world coordinates. Keep its material in the volume and preserve the colour of snow and vegetation.
+- Let the existing river profile keep its low-gradient floodplain. Taper the ice cut there using the same grades that distinguish a floodplain from a gorge. Otherwise a second low route can compete with the mapped river at a tile boundary.
+- Measure the floor and shoulders on repeated transverse sections of the same valley. Compare the shape with the measured Yosemite floor, allowing for different catchments. Repeat the camera above the river as well as the one looking into the valley from the south.
+
+**2026-12-20, mountain and valley review** (engineering choices for visual review)
+
+- Use the same ground resolution for the photographs' regions and the playable world's mountain windows. Export the 64 m mainland columns over 32.768 km at a chosen point, before rounding or adding vegetation. Compare those windows in fixed lighting and repeat a fixed set of flight cameras. Record the locations so a change cannot quietly replace a disappointing view with a better one.
+- Preserve the surveyed mountain through local erosion. In the northern valley the detailed surface was as much as 859 m lower at the sampled points, and a player saw sky through the switch at 8 m cells. Let the streams cut the surface layer, leave a resistant core under high ground, keep the tributary and river cuts, and cover the difference at the edge of a drawing level.
+- Carry relief across high divides even where the local slope goes to zero. Use the height above surrounding valleys to place opposing faces and finer notches in the common height function. These shapes approximate the measured ridges. They do not simulate ice flow.
+- Keep the rock beds in the blocks. As a hillside recedes, light its steps by the continuous slope and let outcrop-scale colour take over from individual beds. Let snow stay farther up shaded hollows than on convex rock faces.
+- Protect the paths of streams draining 1.5 km² and up at both scales. Ease the divide into those channels in proportion to the surveyed catchment. The first high-relief pass blocked valleys that the original survey drained.
+- A thick continental bed can form a ledge, but its entire thickness need not stand as one step. Give snow and exposed rock first claim on freezing mainland slopes, using the same surface rows that decide whether a tree has soil.
+
+**2026-12-20, mainland review** (engineering choices, pending the owner's visual judgment)
+
+- The regional plate history ends 24 km short of the continental grid on each side. Where high land ran into that strip it repeated the last sample and ended in a straight wall. Give the outer margin a varying shelf before erosion and drainage, including a strip of open sea. Keep the interior and the island recipes.
+- Use the detailed mainland through the 4 m individual tree ring. At 8 m the broader local patches left a sharp square in the forest on high flights. Coarser cells and the water over them use the same continental survey regardless of which tiles have finished in the background. Keep the leaf material of a mainland tree as it recedes into a single crown and then a canopy.
+- A river can pass through land below sea level. Follow the filled drainage surface there, preserve its endpoints and vary the course gently on low gradients. Cut the banks and clear trees against the same line the water follows. Include the last half cell to the sea and pass the same upstream catchment to local tiles.
+- Use the same local bank for the first walk and the view from above on the mainland. On a river try both banks and look diagonally downstream across the channel, so the player can see where the water goes. Leave explicit camera coordinates alone.
+- Give moist air over high ground more cloud within the day's deck. Let summits stand in sunlight above it. Measure camera clearance with the finest sample at each location. Rechecking the terrain under the eye with an 8 km cell had added 2 km of unnecessary padding. Add the thinner upper atmosphere along long sight lines.
+- Stagger fir boughs around a tapering leader, keeping each tree's site, height and reach. Vary the offset of gravel tiles, let more skylight scatter through needles, and give freshwater a stronger tint with depth.
+- Keep the tectonic trend of a range through refinement. Blend fixed, elongated fields by strike and use the same folded beds in the erosion calculation and rock sections. Limit displacement between grids so a river keeps its valley. Give larger mountain catchments more time to cut tributaries into the rising terrain. Compare hillshade at fixed locations and scale, as well as the five-seed elevation spectrum. On the real and generated grids report how far apart prominent crests are on cross sections. Keep these new measurements separate from the 25 existing target ranges.
+- Keep the gentler grid refinement. In the five test worlds stronger shearing and deeper glacial troughs crowded crests to 8.7 km apart and reduced gentle slopes. Give steep hillsides below survey resolution a second grain along the fall line. Let the 64 m erosion grid and the flight view sample the same gullies. Keep floodplains and the river beds free of them.
+- Consider the nearby valley and how far the chosen reach lies inside the tile when choosing a mainland start. A large river that only clips a corner can strand the player by a trickle across the tile.
+- Interpolating a diagonal channel between survey cells can put a saddle above the river. Give the local erosion pass a common graded floor under the surveyed course, including tributaries carrying at least 8 m³/s. Reuse the surveyed elevations during each phase. Check the original mountain crossing and soil limits without relaxing them. Smaller tributaries draining 4 km² or more cut a V through interpolated saddles along their surveyed link. Use the shared stage for the broad belts where they overlap the surveyed channel.
+- Compare the cache named by the binary that rendered the map when multiple versions of a seed coexist. Record the selected mountain window for later comparisons.
+- Soften contrast on broad bare cliffs where a single drawn face represents several beds. Preserve each rock and the close view.
+- At flying height a broad river of unchanging width looked like a road. Let low-gradient reaches swing between the banks and vary their width with the bend, tapering the effect at steep drops, joins and outlets. The ribbon, valley and local floor all read that course.
+
+The erosion pass keeps the implicit stream-power update described by [Braun and Willett](https://doi.org/10.1016/j.geomorph.2012.10.008). [Perron, Dietrich and Kirchner](https://doi.org/10.1029/2007JF000977) relate first-order valley spacing to the competition between channel incision and hillslope transport. We compared relief across scales and prominent crests along profiles. Neither measurement establishes the spacing of first-order valleys below the 512 m grid. The finer gullies use the downhill direction as an approximation.
+
+In seeds 7, 1, 2, 3 and 4, comparing the shelf correction alone with the revised ranges, the median roughness exponent over 1–32 km moved from 0.45 to 0.32. Median spacing of 200 m prominence crests moved from 12.3 to 9.7 km, within the four regional medians of 9.2–13.3 km. The upper quartile fell to 14.8 km, below all four samples (16.9–27.1 km). Long gaps between ridges are still too scarce. The revised terrain meets 22 of 25 existing target bands, down from 24 after the shelf correction alone. Drainage density at both thresholds and inland lake cover are low. Keep the ranges for visual review with these trade-offs visible.
+
+**2026-12-20, cohesive continents and mainland** (engineering choices on `t3/generate-cohesive-continents` at `28f6b09`, visual judgment and macOS verification open)
+
+- Form organic 1,000 km continental tectonics in `plates.odin` and `known.odin` with semi-Lagrangian regional advection, an invertible multi-band warp and smooth margins and shelves that avoid radial rim drowning.
+- Run a cached whole-world 512 m macro continent simulation (`continent.odin`, cache v2 `0x434f4e32`, ~11 s uncached and ~0.2–0.7 s cached, bit-identical): active-orogen uplift and fault scarps, stratigraphic differential erodibility across eight geological provinces, Airy isostatic rebound, flat alluvial and piedmont plains, Harbor glacial carving (U-valleys, cirques, finger lakes and fjords), 16-direction coastal wave exposure and deltas, and real-Earth zonal climate (Hadley dry belt, 6–14× rain shadows, seasonal PET and UNEP `P/PET` aridity, and aspect, curvature and fractal ecotones).
+- Benchmark the macro world against real-Earth DEM, MODIS and satellite data in `tools/continents_compare.py` (New Zealand, the Pacific Northwest, Honshu and northern Patagonia at 512 m LAEA), improving the match from 2/25 to 22/25 target bands.
+- Extend the 3D continental horizon to 524 km (`LEVELS = 12`) with cell-unit `Quad` scaling at `s >= 8`, a sagitta cap, overflow-free high-altitude `haze()`, 13 appended true-color Earth `Mat` rows (`LIFT` and `RICH` at `1.05`), macro shader mottling, aspect shading and water tinting, and province-driven bimodal `afar.odin` terrain with four wave-driven coast regimes and curved river corridors.
+- Stream seam-free walkable 16 m mainland tiles across `continents.odin`, `regions.odin`, `gen.odin` and `render.odin`: macro-conditioned 4-color 4,096 m tiles (`Tile_Band` and `held_lean`, ~1.5 s and ~25 MB per tile), a static-address refcounted `[128]Tile_Slot` pool, cross-tile `gen_volume()` and `gen_columns()` core-ownership deduplication, bit-0 water mask handoff, and `--mainland` and `--continent` CLI options. Update Linux x86-64 `GOLDEN` to `{0xed03d19a4a0ec0db, 0x929b7055f71084f6}`; macOS `GOLDEN` and Apple Silicon benches remain open.
+
 **2026-12-20, by Codex for the owner to judge** (water and terrain together)
 
 - Keep the shaped banks, passages and island history from the terrain work. Give the water solver the same nearest channel and fall as the terrain, including its flow and direction. Build the initial current and cave spans with the chunk. Keep the shared terrain and plant buffers and draw the changing water from tiles.
