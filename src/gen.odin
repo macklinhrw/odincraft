@@ -267,7 +267,8 @@ Columns :: struct {
 	ground: [P*P]i32,   // elevation of the ground, which is lower than the top under a canopy
 	crown:  [P*P][2]i32, // the underside and top of a single tree's crown over the ground, where one hangs here
 	stem:   [P*P]u8,    // where a trunk stands in the cell: 1 + its x + 4 times its z in metres from the cell's corner, or 0
-	kind:   [P*P]Tree_Kind, // the species of that crown and trunk
+	leaf:   [P*P]Mat,   // the crown at its tree’s root, even when a branch crosses a tile
+	bark:   [P*P]Mat,   // the trunk can belong to a different, overtopped tree
 	water:  [P*P]f32,   // level of the river or sea standing here, or NO_WATER
 	mat:    [P*P]Mat,   // what the surface is made of
 	floor:  [P*P]Mat,   // what the ground is made of: the same, but under a canopy that is part of the column, whose surface is leaf
@@ -731,7 +732,7 @@ gen_columns :: proc(level, cx, cz: i32, c: ^Columns, flood: f32 = 0, held_box: ^
 	if box == nil {
 		lo_x, lo_z := f64(cx*CHUNK - 1)*cell - TREE_REACH, f64(cz*CHUNK - 1)*cell - TREE_REACH
 		hi_x, hi_z := f64(cx*CHUNK - 1 + P)*cell + TREE_REACH, f64(cz*CHUNK - 1 + P)*cell + TREE_REACH
-		local_box = regions_acquire_box(lo_x, lo_z, hi_x, hi_z, level <= 7)
+		local_box = regions_acquire_box(lo_x, lo_z, hi_x, hi_z, level < FAR_LEVEL)
 		box = &local_box
 	}
 	defer if held_box == nil do regions_release_box(&local_box)
@@ -783,9 +784,10 @@ gen_columns :: proc(level, cx, cz: i32, c: ^Columns, flood: f32 = 0, held_box: ^
 				gap, _, ago := gap_at(x, z, old, land.age[at])
 				if gap do tall *= 1 - math.exp(-ago/STANDS.grows)
 				if (!gap || ago > 26) && f32(r & 0xFFFF)/65536 < cover(com, at, spacing) {
-					sp := SPECIES[pick_species(com, at, f32((r >> 16) & 0xFF)/256)]
+					kind := pick_species(com, at, f32((r >> 16) & 0xFF)/256)
+					sp := SPECIES[kind]
 					c.top[k] += i32(f32(sp.height[0] + i32((r >> 24) % u32(sp.height[1] - sp.height[0] + 1)))*tall) - 1
-					c.mat[k] = sp.leaf
+					c.mat[k] = species_leaf(kind, i32(math.floor(x)), i32(math.floor(z)))
 				}
 			}
 		}
@@ -818,6 +820,7 @@ gen_columns :: proc(level, cx, cz: i32, c: ^Columns, flood: f32 = 0, held_box: ^
 				}
 				if t.form > (.Between if level == 1 else .Canopy) do continue   // past half a kilometre only the canopy trees: the ones between them are smaller than a cell there
 				mid := crown_at(t)
+				leaf := species_leaf(t.kind, t.x, t.z)
 				for j in max((t.z - TREE_REACH - z0)/s, 0)..=min((t.z + TREE_REACH - z0)/s, P - 1) {
 					for i in max((t.x - TREE_REACH - x0)/s, 0)..=min((t.x + TREE_REACH - x0)/s, P - 1) {
 						dx := f32(x0 + i*s) + f32(s)/2 - mid.x
@@ -826,15 +829,16 @@ gen_columns :: proc(level, cx, cz: i32, c: ^Columns, flood: f32 = 0, held_box: ^
 						lo, hi := envelope(t, math.sqrt(dx*dx + dz*dz))
 						under, over := max(t.base + i32(math.round(lo)), c.ground[k]), t.base + i32(math.round(hi))
 						if over <= under do continue
+						if over > c.crown[k][1] || c.crown[k][1] <= c.crown[k][0] do c.leaf[k] = leaf
 						if c.crown[k][1] > c.crown[k][0] do under, over = min(under, c.crown[k][0]), max(over, c.crown[k][1])
-						c.crown[k], c.kind[k] = {under, over}, t.kind
+						c.crown[k] = {under, over}
 					}
 				}
 				// The trunk's own cell always carries crown, so a small tree is never lost between cells.
 				if i, j := (t.x - x0)/s, (t.z - z0)/s; t.x >= x0 && t.z >= z0 && i < P && j < P {
 					k := j*P + i
-					c.stem[k], c.kind[k] = u8(1 + (t.x - x0 - i*s) + 4*(t.z - z0 - j*s)), t.kind
-					if lo, hi := envelope(t, 0); c.crown[k][1] <= c.crown[k][0] do c.crown[k] = {max(t.base + i32(math.round(lo)), c.ground[k]), t.base + i32(math.round(hi))}
+					c.stem[k], c.bark[k] = u8(1 + (t.x - x0 - i*s) + 4*(t.z - z0 - j*s)), SPECIES[t.kind].bark
+					if lo, hi := envelope(t, 0); c.crown[k][1] <= c.crown[k][0] do c.crown[k], c.leaf[k] = {max(t.base + i32(math.round(lo)), c.ground[k]), t.base + i32(math.round(hi))}, leaf
 				}
 			}
 		}

@@ -301,6 +301,44 @@ continent_macro_is_deterministic :: proc(t: ^testing.T) {
 	testing.expect(t, continent_world.ready && !continent_world.from_cache)
 	fmt.printfln("continent macro hash: run1 %x, run2 %x (%.2f s)", h1, h2, continent_world.took)
 	testing.expect_value(t, h1, h2)
+
+	// A continental shelf must reach open water on every edge, including
+	// where plate samples stop in a mountain range.
+	w := &continent_world
+	n := w.n
+	for i in 0..<n {
+		for c in ([4]int{i, n*(n-1)+i, i*n, i*n+n-1}) {
+			testing.expect(t, w.h[c] < SEA_SURFACE && w.area[c] == 0)
+		}
+	}
+	// Flying 2.5 km above open sea must not request local tree meshes.
+	offshore := continent_corner_world() - {100_000, 100_000}
+	testing.expect(t, clearance({offshore.x, 2500, offshore.y}) > 2400)
+	far_rivers_init()
+	uphill, gaps := 0, 0
+	for s, i in far_rivers.segs {
+		if s.yb > s.ya do uphill += 1
+		if i == 0 do continue
+		p := far_rivers.segs[i-1]
+		if p.reach == s.reach && (p.b != s.a || p.yb != s.ya) do gaps += 1
+	}
+	testing.expect(t, len(far_rivers.segs) > 0)
+	testing.expect_value(t, uphill, 0)
+	testing.expect_value(t, gaps, 0)
+}
+
+@(test)
+mainland_water_handoff :: proc(t: ^testing.T) {
+	wt: Water
+	key := Key{FAR_LEVEL - 1, -1, -WATER_SPAN - 2}
+	slot := water_slot(WATER_SPAN - 1, WATER_SPAN - 2)
+	water_detail(&wt, key, true)
+	testing.expect(t, wt.mask_stale && wt.detail[slot] == 1)
+	wt.mask_stale = false
+	water_detail(&wt, key, true)
+	testing.expect(t, !wt.mask_stale)
+	water_detail(&wt, key, false)
+	testing.expect(t, wt.mask_stale && wt.detail[slot] == 0)
 }
 
 // Pick a 2×2 mainland tile cluster on seed 7 that straddles BOTH a high mountain ridge/flank
@@ -868,8 +906,17 @@ continent_cross_tile_chunks :: proc(t: ^testing.T) {
 
 	x_border := f64(tx0 + 1)*TILE_CORE
 	z_mid := f64(tz0)*TILE_CORE + f64(TILE_CORE)*0.5
+	// The same distant chunk must be identical before and after the
+	// local terrain and its catchment are cached.
+	cold, hot := new(Columns), new(Columns)
+	defer { free(cold); free(hot) }
+	fx, fz := i32(x_border)/(CHUNK << FAR_LEVEL), i32(z_mid)/(CHUNK << FAR_LEVEL)
+	gen_columns(FAR_LEVEL, fx, fz, cold)
 	warmed := tiles_warm(x_border, z_mid, 1024)
 	testing.expect(t, warmed >= 2)
+	gen_columns(FAR_LEVEL, fx, fz, hot)
+	testing.expect(t, cold.top == hot.top && cold.ground == hot.ground)
+	testing.expect(t, cold.water == hot.water && cold.mat == hot.mat && cold.floor == hot.floor)
 
 	// Verify refcounted acquisition finds both adjacent tiles across the shared boundary.
 	sl := tile_acquire(x_border - 16, z_mid)
@@ -954,7 +1001,7 @@ continent_cross_tile_chunks :: proc(t: ^testing.T) {
 			il, ir := pair[0], pair[1]
 			for j in i32(1)..<P - 1 {
 				kl, kr := j*P + il, j*P + ir
-				if cl.top[kl] != cr.top[kr] || cl.ground[kl] != cr.ground[kr] || cl.mat[kl] != cr.mat[kr] || cl.crown[kl] != cr.crown[kr] || cl.stem[kl] != cr.stem[kr] {
+				if cl.top[kl] != cr.top[kr] || cl.ground[kl] != cr.ground[kr] || cl.mat[kl] != cr.mat[kr] || cl.crown[kl] != cr.crown[kr] || cl.stem[kl] != cr.stem[kr] || cl.leaf[kl] != cr.leaf[kr] || cl.bark[kl] != cr.bark[kr] {
 					far_mismatches += 1
 				}
 				if cl.crown[kl][1] > cl.crown[kl][0] do far_crowns += 1

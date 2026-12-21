@@ -97,7 +97,13 @@ static float haze(float3 rel, constant Frame &f) {
     float b = falloff * y1;
     float dy = b - a;
     float density = abs(dy) < 1e-3 ? exp(-0.5 * (a + b)) : (exp(-a) - exp(-b)) / dy;
-    return 1.0 - exp(-0.00006 * density * CLEAR * log(1.0 + dist / CLEAR));
+    // On a high flight most of the sight line lies above that sea mist.
+    // Integrate the thinner air too, with an 8 km scale height.
+    float high = (y1 - y0) / 8000.0;
+    float air = abs(high) < 1e-3 ? exp(-(y0 + y1) / 16000.0) : (exp(-y0 / 8000.0) - exp(-y1 / 8000.0)) / high;
+    float depth = 0.00006 * density * CLEAR * log(1.0 + dist / CLEAR);
+    if (f.focus.w < 0.5) depth += 0.000008 * air * dist;
+    return 1.0 - exp(-depth) * (1.0 - smoothstep(460000.0, 1080000.0, dist));
 }
 
 // ---- clouds -------------------------------------------------------------------------------
@@ -110,17 +116,16 @@ static float cloud_top(float2 rel, constant Frame &f, texture2d<float> lifted, s
     float c = f.weather.x - 0.5;   // the noise passes this level over a share `cover` of the sky
     float level = 0.5 - 0.36 * c - 0.5 * c * c * c - 0.3 * smoothstep(0.9, 1.0, f.weather.x) + 0.5 * (1.0 - smoothstep(0.0, 0.03, f.weather.x));
     float rise = lifted.sample(smp, (rel + f.cloud.zw) / f.weather.w).r - f.weather.y;
-    // Where no cap can stand, the deck is all there is, and where the noise stays under its level
-    // even if every octave still to come added all it could, there is none: those octaves are not
-    // worked out. Most of the steps through a fair sky end here.
-    float more = fine > 0.0 ? 0.125 * fine : 0.0;   // the most the fine octaves can add
-    bool deck_only = rise <= -30.0;
+    // Lift promotes condensation in moist air. Keep even a mountain
+    // cap within the layer traversed by cloud_span, with breaks between peaks.
+    level -= 0.14 * smoothstep(-30.0, 270.0, rise) * smoothstep(0.0, 0.55, f.weather.x);
+    float more = 0.125 * fine;
     float n = 0.5 * vnoise(q);
-    if (deck_only && n + 0.25 + 0.125 + more <= level) return 0.0;
+    if (n + 0.25 + 0.125 + more <= level) return 0.0;
     n += 0.25 * vnoise(q * 2.03 + 7.1);
-    if (deck_only && n + 0.125 + more <= level) return 0.0;
+    if (n + 0.125 + more <= level) return 0.0;
     n += (fine > 0.0 ? fine * (0.15 * vnoise(q * 4.1 + 3.7) + 0.1 * vnoise(q * 8.3 + 1.3) - 0.125) : 0.0) + 0.125;   // the fine octaves fade out with distance, where steps would alias them
-    return max(f.weather.z * smoothstep(0.0, 0.35, n - level), saturate((rise + 30.0) / 60.0) * (rise + 150.0) * (0.5 + n));
+    return f.weather.z * smoothstep(0.0, 0.35, n - level);
 }
 
 // The share of the sun's light that reaches a point through the cloud over where its ray
@@ -128,7 +133,10 @@ static float cloud_top(float2 rel, constant Frame &f, texture2d<float> lifted, s
 static float cloud_shade(float3 rel, constant Frame &f, texture2d<float> lifted, sampler smp) {
     if (f.focus.w > 0.5) return 1.0;   // from above the clouds are not drawn, and a shade with nothing to cast it reads as a stain on the ground
     float up = max(f.weather.y + 100.0 - f.cam.y - rel.y, 0.0) / max(f.sun.y, 0.05);
-    return 1.0 - 0.85 * smoothstep(0.0, 60.0, cloud_top(rel.xz + f.sun.xz * up, f, lifted, smp, 0.0));
+    float above_base = max(f.cam.y + rel.y - f.weather.y, 0.0);
+    if (above_base >= f.weather.z || f.weather.x <= 0.0) return 1.0;
+    float thickness = cloud_top(rel.xz + f.sun.xz * up, f, lifted, smp, 0.0) - above_base;
+    return 1.0 - 0.85 * smoothstep(0.0, 60.0, thickness);
 }
 
 // Where a ray from the camera enters and leaves the layer the clouds can fill, 0 and 0 if it never does.
@@ -156,7 +164,7 @@ static float2 cloud_span(float3 rd, constant Frame &f) {
 // its colour, hazed by its distance, and in w how much of what lies beyond still shows. The steps
 // `steps` of them, starting `start` of a step in, which differs from pixel to pixel.
 static float4 clouds(float3 rd, float far, int steps, float start, constant Frame &f, texture2d<float> lifted, sampler smp) {
-    if (f.focus.w > 0.5) return float4(0, 0, 0, 1);   // the view from above looks through the cloud layer at the ground
+    if (f.focus.w > 0.5 || f.weather.x <= 0.0) return float4(0, 0, 0, 1);   // the view from above looks through the cloud layer at the ground
     float2 span = cloud_span(rd, f);
     float lo = f.weather.y - f.cam.y, t0 = span.x, t1 = min(span.y, far);
     if (t1 <= t0) return float4(0, 0, 0, 1);
@@ -168,7 +176,8 @@ static float4 clouds(float3 rd, float far, int steps, float start, constant Fram
         float h = (rd.y + bend * t) * t - lo, top = cloud_top(rd.xz * t, f, lifted, smp, saturate(2.0 - t / 4000.0));
         float a = 1.0 - exp(-saturate((top - h) / max(abs(rd.y + 2.0 * bend * t) * dt, 20.0) + 0.5) * min(dt, 80.0) * 0.02);   // the share of the step inside; a long step is not let make the cloud opaque alone, or far cloud sparkles
         if (a <= 0.0 || top <= 0.0) continue;
-        float3 light = lit * exp(-0.012 * (top - h)) * mix(0.55, 1.0, saturate(top / 250.0)) + sky * (0.45 + 0.35 * saturate(h / max(top, 1.0)));   // the sun dims through the cloud above, and the low tops lie in the high ones' shade
+        a *= smoothstep(0.0, 16.0, top);
+        float3 light = lit * exp(-0.012 * max(top - h, 0.0)) * mix(0.55, 1.0, saturate(top / 250.0)) + sky * (0.45 + 0.35 * saturate(h / max(top, 1.0)));   // the sun dims through the cloud above, and the low tops lie in the high ones' shade
         col += trans * a * light;
         trans *= 1.0 - a;
         if (first < 0.0) first = t;
@@ -271,7 +280,7 @@ struct TerrainV {
     float ao;
     float cell [[flat]];
     uint info [[flat]];     // face | flip | sky in the low byte (QuadIn), the material over it, and over that what the cut made of it (cut_corner)
-    uint growth [[flat]];   // moss and decay on near faces only
+    uint growth [[flat]];   // moss, decay and loose gravel on near faces
     float3 soft [[flat]];   // direction the light treats this face as pointing
     float clip [[clip_distance]];
 };
@@ -408,6 +417,10 @@ fragment float4 fs_terrain(TerrainV in [[stage_in]], constant Frame &f [[buffer(
         float2 turned = fract(uv) - 0.5;
         uint quarter = uint(hash21(floor(world.xz - N.xz * 0.01) + 3.0) * 4.0);
         uv = turn_tile(turned, quarter) + 0.5;
+        if ((in.growth & 32u) != 0u) {
+            float2 offset = float2(block, hash21(floor(inside.xz) + 81.0));
+            uv = fract(uv + floor(offset * 16.0) / 16.0);
+        }
         dx = turn_tile(dx, quarter);
         dy = turn_tile(dy, quarter);
     }
@@ -438,7 +451,14 @@ fragment float4 fs_terrain(TerrainV in [[stage_in]], constant Frame &f [[buffer(
     albedo *= mix(float3(1.0), macro_tint, 0.55 * macro_w * non_snow);
     float slope_mask = face == 2u ? 1.0 : smoothstep(2.0, 16.0, in.cell);
     float steep_crev = smoothstep(0.06, 0.38, saturate(1.0 - in.soft.y)) * slope_mask * non_snow;
+    // A distant cliff spans many beds. Reduce the contrast between
+    // adjacent ledges as they become too thin to resolve individually.
+    float bare = 1.0 - smoothstep(0.005, 0.035, albedo.g - max(albedo.r, albedo.b));
+    float beds = smoothstep(4.0, 32.0, in.cell) * bare * non_snow
+               * smoothstep(0.16, 0.48, length(in.soft.xz));
+    float3 dust = mix(float3(0.125, 0.125, 0.131), float3(0.175, 0.153, 0.131), macro_v);
     albedo = mix(albedo, float3(lum) * 0.84, 0.22 * steep_crev);
+    albedo = mix(albedo, dust, 0.67 * beds);
     float aspect_strength = smoothstep(0.04, 0.30, length(in.soft.xz)) * slope_mask * non_snow;
     float3 aspect_tint = mix(float3(0.94, 0.99, 1.05), float3(1.06, 1.01, 0.93), saturate(in.soft.z * 0.5 + 0.5));
     albedo *= mix(float3(1.0), aspect_tint, 0.65 * aspect_strength);
@@ -452,7 +472,11 @@ fragment float4 fs_terrain(TerrainV in [[stage_in]], constant Frame &f [[buffer(
         albedo = mix(albedo.g * late, albedo, green);
     }
     uint growth = in.growth;
-    if (growth != 0u) {
+    if ((growth & 32u) != 0u) {
+        float stain = vnoise(world.xz * 0.41 + world.y * 0.21);
+        albedo *= mix(float3(0.62, 0.68, 0.71), float3(1.18, 1.05, 0.89), stain);
+    }
+    if ((growth & 31u) != 0u) {
         if ((growth & 16u) != 0u) albedo *= float3(0.61, 0.58, 0.48);
         float moss = float(growth & 15u) / 15.0;
         float3 pixel = floor(world * 16.0) / 16.0;
@@ -484,7 +508,7 @@ fragment float4 fs_terrain(TerrainV in [[stage_in]], constant Frame &f [[buffer(
     // beyond that block, so a second block can still shade the leaf.
     bool through = (lighting & 1u) != 0u && turned && outside && dist < LEAF_FAR;
     if (through) {
-        ndl = 0.26 * saturate(-dot(N, sun)) * (1.0 - smoothstep(32.0, LEAF_FAR, dist));
+        ndl = 0.42 * saturate(-dot(N, sun)) * (1.0 - smoothstep(32.0, LEAF_FAR, dist));
         probe = in.rel + sun * 1.35;
     }
     float lit = ndl > 0.0 && outside ? shadow_at(probe, through ? sun : turned ? in.soft : N, f, shadow_map, shadow_smp, false) * shade : 0.0;   // only a leaf is seen from inside, and the inside of a crown is in its own shade
@@ -493,6 +517,10 @@ fragment float4 fs_terrain(TerrainV in [[stage_in]], constant Frame &f [[buffer(
     sky = open_sky(sky, lighting >> 2u, in.rel, f);
     float3 col = albedo * (f.sunlight.xyz * ndl * lit * mix(1.0, ao, 0.45) * (in.cell > 1.0 ? sky : 1.0) + sky_ambient(in.soft, f) * ao * sky * mix(0.7, 1.0, shade));
 
+    if ((lighting & 1u) != 0u) {
+        // Light scattered by adjacent leaves also reaches the shaded face.
+        col += albedo * f.skylight.xyz * (0.36 * sky * ao) * float3(1.12, 1.04, 0.86);
+    }
     if ((lighting & 2u) != 0u && dist < 120.0) {
         float damp = 1.0 - smoothstep(60.0, 120.0, dist);
         float gloss = pow(saturate(dot(reflect(normalize(in.rel), N), sun)), 24.0);
@@ -591,6 +619,8 @@ fragment float4 fs_plant(PlantV in [[stage_in]], constant Frame &f [[buffer(0)]]
     float ao = mix(0.5, 1.0, in.ao) * mix(0.6, 1.0, saturate(in.up / 0.6));   // darker toward the root, in the plant's own shade
     float sky = 1.0 - float((in.info >> 4u) & 15u) / 15.0;
     sky = open_sky(sky, in.info >> 10u, in.rel, f);
+    float green = smoothstep(0.0, 0.25, tex.g - max(tex.r, tex.b));
+    tex.rgb *= mix(float3(1.0), float3(0.90, 0.72, 1.04), green);
     float3 col = tex.rgb * (f.sunlight.xyz * ndl * lit * mix(1.0, ao, 0.45) + sky_ambient(in.soft, f) * ao * sky * mix(0.7, 1.0, shade));
     return finish(apply_fog(col, in.rel, in.position.xy, f, lifted, smp, seen), in.position.xy, a);
 }
@@ -694,6 +724,7 @@ struct WaterV {
     float2 river;   // x: -1 to 1 across a river ribbon, y: 1 for river water down to 0 for the sea
     float2 flow;    // metres a second, where the water is simulated
     float3 kind;    // x: -1 sea or lake, 0 river, 1 local, y: 0..1 churn, 2..3 impact foam, 4+ discharge per metre, z: depth or lip half-width
+    float survey [[flat]]; // +1 continental, -1 detailed mainland, 0 island, sea or solver
     float roof;     // the share of it under a roof of rock
     float clip [[clip_distance]];
 };
@@ -712,6 +743,7 @@ vertex WaterV vs_water(uint vid [[vertex_id]], uint cell [[instance_id]], consta
     o.flow = float2(0.0);
     o.kind = float3(-1.0, 0.0, 10.0);
     o.roof = 0.0;
+    o.survey = 0.0;
     o.position = drawn(o.rel, f);
     o.clip = f.cut.x - o.rel.y + 0.002;
     return o;
@@ -727,8 +759,9 @@ vertex WaterV vs_river(RiverIn in [[stage_in]], constant Frame &f [[buffer(0)]],
     bool lake = in.p.w >= 2.0;   // a lake carries 2 + depth in place of the channel coordinate
     o.river = float2(lake ? 0.0 : in.p.w, smoothstep(0.0, 1.2, in.p.y - f.cam.w));   // near sea level a river takes on the sea's look
     o.flow = float2(0.0);
-    o.kind = float3((lake ? -1.0 : 0.0) - (d.origin.w > 0.5 ? 2.0 : 0.0), 0.0, lake ? in.p.w - 2.0 : 1.5);
+    o.kind = float3(lake ? -1.0 : 0.0, 0.0, lake ? in.p.w - 2.0 : 1.5);
     o.roof = 0.0;
+    o.survey = d.origin.w;
     o.position = drawn(o.rel, f);
     o.clip = f.cut.x - o.rel.y + 0.002;
     return o;
@@ -757,6 +790,7 @@ vertex WaterV vs_pool(PoolIn in [[stage_in]], uint vid [[vertex_id]], constant F
     if (m.w < 0.0) m.w = -m.w;   // a fall's own water (falls_make, rivers.odin) is under no roof, and says what it is below zero
     o.kind = float3(1.0, m.w - 2.0 * quarters, m.z);
     o.roof = quarters * 0.25;
+    o.survey = min(d.origin.w, 0.0);
     o.position = drawn(o.rel, f);
     o.clip = f.cut.x - o.rel.y + 0.002;
     return o;
@@ -787,12 +821,14 @@ fragment float4 fs_water(WaterV in [[stage_in]], constant Frame &f [[buffer(0)]]
         int2 chunk = int2(floor((w + edge) / 32.0));
         int2 away = chunk - int2(floor((f.cam.xz + f.focus.xz) / 32.0));
         if (all(abs(away) < 16) && simulated.read(uint2(chunk & 31)).r > 0.5) discard_fragment();
-        // Coarse continental macro water yields cleanly to Ready 16 m continental tile ribbons.
-        if (in.kind.x < -1.5) {
-            int2 tile = int2(floor(w / 4096.0));
-            int2 taway = tile - int2(floor((f.cam.xz + f.focus.xz) / 4096.0));
-            if (all(abs(taway) < 8) && (uint(simulated.read(uint2(tile & 15)).r * 255.0 + 0.5) & 1u) != 0u) discard_fragment();
-        }
+    }
+    // The arriving mesh owns the handoff, down to the actual 4 m ring
+    // boundary. A completed background tile alone cannot hide a river.
+    if (in.survey != 0.0) {
+        int2 detail = int2(floor(w / 128.0));
+        int2 offset = detail - int2(floor((f.cam.xz + f.focus.xz) / 128.0));
+        bool local = max(abs(offset.x), abs(offset.y)) < 16 && (uint(simulated.read(uint2(detail & 31)).r * 255.0 + 0.5) & 1u) != 0u;
+        if (local != (in.survey < 0.0)) discard_fragment();
     }
 
     // Water receives the banks' shadows, but the sky it reflects stays
@@ -840,7 +876,7 @@ fragment float4 fs_water(WaterV in [[stage_in]], constant Frame &f [[buffer(0)]]
     float2 weight = 1.0 - abs(2.0 * turn - 1.0);
     float2 q0 = w - in.flow * (turn.x - 0.5) * 1.8;
     float2 q1 = w - in.flow * (turn.y - 0.5) * 1.8 + 37.0;
-    slope += (ripples(q0 * 1.9) * weight.x + ripples(q1 * 1.9) * weight.y) * 0.16 * running;
+    slope += (ripples(q0 * 1.9) * weight.x + ripples(q1 * 1.9) * weight.y) * mix(0.034, 0.16, running);
     float carried = vnoise(q0 * 2.3) * weight.x + vnoise(q1 * 2.3) * weight.y;   // 0..1, drifting downstream
 
     slope /= 1.0 + dist * 0.03;   // flatter with distance, so it never shimmers
@@ -864,7 +900,7 @@ fragment float4 fs_water(WaterV in [[stage_in]], constant Frame &f [[buffer(0)]]
     float3 sea_deep = mix(float3(0.006, 0.031, 0.056), float3(0.011, 0.044, 0.064), sea_var);
     float3 sea_shallow = float3(0.022, 0.088, 0.084);
     float3 sea_col = mix(sea_deep, sea_shallow, shallow_w * (in.kind.x > 0.5 ? 0.85 : 0.35));
-    float3 low_river = mix(float3(0.024, 0.074, 0.060), float3(0.028, 0.066, 0.048), smoothstep(1.0, 28.0, water_y));
+    float3 low_river = mix(float3(0.016, 0.099, 0.088), float3(0.014, 0.078, 0.071), smoothstep(1.0, 28.0, water_y));
     float3 alpine_col = mix(float3(0.022, 0.094, 0.112), float3(0.009, 0.046, 0.086), deep_lake);
     float3 fresh_col = mix(mix(low_river, float3(0.009, 0.038, 0.066), deep_lake * 0.85), alpine_col, alpine_w);
     float3 body = mix(sea_col, fresh_col, in.river.y);
@@ -876,7 +912,7 @@ fragment float4 fs_water(WaterV in [[stage_in]], constant Frame &f [[buffer(0)]]
     float3 col = mix(body * (0.15 + 0.85 * daylight(sun)) * (0.5 + 0.5 * cloud * mix(1.0, direct, f.sunlight.x / 1.7)) * (1.0 - 0.7 * in.roof), mirrored, fresnel);
     col += f.sunlight.xyz * 2.5 * shade * pow(saturate(dot(r, sun)), 600.0) * (1.0 - in.roof);
     float alpha = mix(mix(0.80, 0.62, in.river.y), 1.0, max(fresnel, smoothstep(8000.0, 16000.0, dist) * (1.0 - in.river.y)));   // nothing shows through the sea past 16 km, where the rings coarser than COARSE draw no sea floor
-    alpha = mix(alpha, 0.96, in.river.y * smoothstep(1.5, 7.0, in.kind.z));   // deep fresh water is dark: a lake hides its bed, a stream shows it
+    alpha = mix(alpha, 0.96, in.river.y * smoothstep(0.6, 4.5, in.kind.z));   // deep fresh water is dark: a lake hides its bed, a stream shows it
     alpha *= 1.0 - 0.8 * in.river.y * smoothstep(0.35, 0.85, abs(in.river.x));
     alpha *= 0.25 + 0.75 * smoothstep(0.0, 0.35, in.kind.z);
 

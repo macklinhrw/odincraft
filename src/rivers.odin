@@ -529,9 +529,17 @@ reach_build :: proc(traced: []River_Point, id: u32) {
 
 		a, b := pts[i], pts[i + 1]
 		if i%8 == 4 && slope[i] <= FALL_STEEP && !gorge[i] {   // a bank to start on, but not by a fall or a cascade
-			off_bank := (half[i]*1.04 + 2) if (region.on_continent && half[i] >= BELT_HALF) else (half[i]*1.3 + 5)
-			bank := a.p + [2]f32{-flow[i].y, flow[i].x}*off_bank
-			append(&rivers.spots, Spot{{bank.x, from[i], bank.y}, math.atan2(flow[i].x, -flow[i].y), a.flow})
+			off_bank := half[i]*1.04 + 2 if region.on_continent else half[i]*1.3 + 5
+			normal := [2]f32{-flow[i].y, flow[i].x}
+			yaw := math.atan2(flow[i].x, -flow[i].y)
+			for side in ([2]f32{1, -1}) {
+				bank := a.p + normal*(side*off_bank)
+				// On the broad mainland rivers try either bank, looking
+				// partly across the channel and partly downstream.
+				turn := side*math.to_radians(f32(42)) if region.on_continent else 0
+				append(&rivers.spots, Spot{{bank.x, from[i], bank.y}, yaw - turn, a.flow})
+				if !region.on_continent do break
+			}
 		}
 		index := i32(len(rivers.segments))
 		drop := to[i] - from[i + 1] if i + 1 < last else 0

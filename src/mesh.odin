@@ -15,7 +15,7 @@ Quad :: struct {
 	mat:     Mat,   // what it is made of: its tiles in the atlas
 	using extra: struct #raw_union {
 		floor: Mat,   // far column only, the material beneath its canopy
-		growth: u16,  // block volume only, four bits of moss and one of decay
+		growth: u16,  // block volume only, four bits of moss, one of decay, one for pebbles
 	},
 	}
 
@@ -33,6 +33,7 @@ Quad :: struct {
 LEAF_FACE   :: 1 << 8
 WET_FACE    :: 2 << 8
 CROWN_SHIFT :: 10
+PEBBLE_FACE :: 1 << 5   // in growth, above the moss and decay fields
 #assert(size_of(Quad) == 20 && size_of(Mat) == 2)   // as the shader reads it (QuadIn, shaders.metal; make_pipeline, render.odin)
 
 // Faces in the order +X -X +Y -Y +Z -Z, with axes chosen so that U x V points outward.
@@ -222,6 +223,7 @@ mesh_volume :: proc(blocks: []Mat, h: i32, c: ^Columns, out, plants: ^[dynamic]Q
 						// for diffuse light only. Direct sun uses the shadow map.
 						for d in ([5]i32{0, -1, 1, -P, P}) do if crown[k+d] > y do q.info += 1 << CROWN_SHIFT
 						// A dark, damp rim just above a persistent waterline.
+						if is(m, PEBBLES) do q.growth |= PEBBLE_FACE
 						if MATERIALS[m].strength > 0 || is(m, PEBBLES) {
 							wet := c.water[(nz + 1)*P + nx + 1]
 							if f == 2 do wet = max(wet, c.water[k-1], c.water[k+1], c.water[k-P], c.water[k+P])
@@ -356,21 +358,21 @@ mesh_columns :: proc(c: ^Columns, s, y_base: i32, out: ^[dynamic]Quad, ranges: ^
 				k := (j + 1)*P + i + 1
 				under, over := c.crown[k][0], c.crown[k][1]
 				if over <= under do continue
-				tree := SPECIES[c.kind[k]]
+				leaf := c.leaf[k]
 				hung := len(out)
-				defer for &q in out[hung:] do q.info |= HUNG | (1 << CANOPY if q.mat == tree.leaf else 0)
+				defer for &q in out[hung:] do q.info |= HUNG | (1 << CANOPY if q.mat == leaf else 0)
 				if c.stem[k] > 0 && under > t {
-					for face in ([4]int{0, 1, 4, 5}) do wall(out, i*s + i32(c.stem[k] - 1)%4, j*s + i32(c.stem[k] - 1)/4, 1, t - y_base, under - t, face, tree.bark, {})
+					for face in ([4]int{0, 1, 4, 5}) do wall(out, i*s + i32(c.stem[k] - 1)%4, j*s + i32(c.stem[k] - 1)/4, 1, t - y_base, under - t, face, c.bark[k], {})
 				}
-				append(out, quad(i*s, over - y_base, j*s, s, s, 2, tree.leaf, corners(c, i, j, over, s, true), {}))
-				if under > t do append(out, quad(i*s, under - y_base, j*s, s, s, 3, tree.leaf, OPEN, {}))
+				append(out, quad(i*s, over - y_base, j*s, s, s, 2, leaf, corners(c, i, j, over, s, true), {}))
+				if under > t do append(out, quad(i*s, under - y_base, j*s, s, s, 3, leaf, OPEN, {}))
 				for side in sides {
 					beside := c.crown[(j + side.y + 1)*P + i + side.x + 1]
 					edge := (side.x == 1 && i == x0 + HALF - 1) || (side.x == -1 && i == x0) ||
 					        (side.y == 1 && j == z0 + HALF - 1) || (side.y == -1 && j == z0)
 					if edge || beside[1] <= beside[0] do beside = {over, over}   // nothing beside it covers it
-					if low := min(beside[0], over); low > under do wall(out, i*s, j*s, s, under - y_base, low - under, int(side.z), tree.leaf, {})
-					if high := max(beside[1], under); high < over do wall(out, i*s, j*s, s, high - y_base, over - high, int(side.z), tree.leaf, {})
+					if low := min(beside[0], over); low > under do wall(out, i*s, j*s, s, under - y_base, low - under, int(side.z), leaf, {})
+					if high := max(beside[1], under); high < over do wall(out, i*s, j*s, s, high - y_base, over - high, int(side.z), leaf, {})
 				}
 			}
 		}

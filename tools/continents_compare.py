@@ -62,7 +62,7 @@ import urllib.request
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-from scipy import ndimage
+from scipy import ndimage, signal
 
 N = 2048
 CELL_M = 512.0
@@ -853,11 +853,15 @@ def classify_biome_name(name):
     return "barren_rock"
 
 
-def load_odincraft_continent(worlds_dir, seed):
-    """Load continent-<seed>-*.bin (picking newest mtime if multiple hashes exist).
+def load_odincraft_continent(worlds_dir, seed, cache_name=None):
+    """Load continent-<seed>-*.bin (newest mtime if no binary identified the file).
     Supports v1 (0x434f4e31, 10 f32 arrays) AND bumped magic versions (0x434f4e31..0x434f4e39)
     with extra trailing/inserted f32 or u8 macro arrays (e.g. wave_exp, glacial, aridity)."""
     matches = glob.glob(os.path.join(worlds_dir, f"continent-{seed}-*.bin"))
+    if cache_name:
+        matches = [path for path in matches if os.path.basename(path) == cache_name]
+        if not matches:
+            raise FileNotFoundError(f"Rendered cache {cache_name} missing from {worlds_dir}")
     if not matches:
         raise FileNotFoundError(f"No continent-{seed}-*.bin found in {worlds_dir}")
     path = max(matches, key=os.path.getmtime)
@@ -978,6 +982,26 @@ def coastline_metrics(ocean):
         "coast_box_counts": box_counts,
         "coast_coarse_perims_km": coarse_perims,
     }
+
+
+def crest_spacing(h):
+    """Spacing along profiles, not a count of independent mountain ranges.
+
+    Take both east-west and north-south profiles every 4.096 km. Suppress
+    one-cell roughness and count intervals between peaks rising 200 m or
+    more above their saddles. Never bridge a stretch below sea level.
+    """
+    distances = []
+    for grid in (h, h.T):
+        for line in grid[4::8]:
+            profile = ndimage.gaussian_filter1d(np.maximum(line, 0), sigma=0.88)
+            peaks, _ = signal.find_peaks(profile, prominence=200.0)
+            crossings = np.cumsum(line <= 0)
+            distances.extend(np.diff(peaks)[np.diff(crossings[peaks]) == 0])
+    if not distances:
+        return {}
+    q = np.percentile(distances, [25, 50, 75]) * CELL_KM
+    return {f"crest_spacing_p{p}_km": float(d) for p, d in zip((25, 50, 75), q)}
 
 
 def analyze_grid(name, world_kind, h, lib, modis=None, sat=None, odin=None, biome_enum=None):
@@ -1221,6 +1245,7 @@ def analyze_grid(name, world_kind, h, lib, modis=None, sat=None, odin=None, biom
         "dog_16_32km_m": dog_rms[5],
         "dog_32_64km_m": dog_rms[6],
         "hurst_H_1_32km": hurst_H,
+        **crest_spacing(h),
         "ridge_drop_med_m": ridge_drop_med,
         "ridge_drop_p90_m": ridge_drop_p90,
         "valley_incision_8km_med_m": val_incision_med,
@@ -1706,6 +1731,9 @@ SUMMARY_ROWS = [
     ("DoG roughness 2–4 km RMS (m)",      "dog_2_4km_m",               "{:.1f}"),
     ("DoG roughness 8–16 km RMS (m)",     "dog_8_16km_m",              "{:.1f}"),
     ("DoG roughness 16–32 km RMS (m)",    "dog_16_32km_m",             "{:.1f}"),
+    ("Crest spacing p25 (km, ≥200 m)",    "crest_spacing_p25_km",       "{:.1f}"),
+    ("Crest spacing p50 (km, ≥200 m)",    "crest_spacing_p50_km",       "{:.1f}"),
+    ("Crest spacing p75 (km, ≥200 m)",    "crest_spacing_p75_km",       "{:.1f}"),
     ("Roughness Hurst H (1–32 km)",       "hurst_H_1_32km",            "{:.2f}"),
     ("Ridge crest 4-nbr drop p90 (m)",    "ridge_drop_p90_m",          "{:.1f}"),
     ("Valley incision 8 km p90 (m)",      "valley_incision_8km_p90_m", "{:.0f}"),
@@ -1888,6 +1916,8 @@ def main():
         s_cache = os.path.join(real_cache_dir, f"{key}_sat.png")
         if all(os.path.exists(p) for p in (m_cache, r_cache, c_cache, s_cache)):
             rec = json.load(open(m_cache))
+            if "crest_spacing_p50_km" not in rec:
+                rec.update(crest_spacing(load_real_region(args.data_dir, key)["h"]))
             real_res.append(rec)
             real_relief_tiles.append(Image.open(r_cache).convert("RGB"))
             real_sat_tiles.append(Image.open(s_cache).convert("RGB"))
@@ -1918,16 +1948,24 @@ def main():
               f"sl>10°={rec['slope_steep_gt10_pct']:4.1f}%, flat<1°={rec['slope_flat_lt1_pct']:4.1f}%, "
               f"DoG0.5-1={rec['dog_05_1km_m']:4.1f}m, forest={rec['lc_dense_forest_pct']:4.1f}%", flush=True)
 
+    # Compare the same mountain window, even if the highest peak moves.
+    before_json = None
+    if args.before:
+        bj_path = os.path.join(args.before, "metrics.json")
+        if os.path.exists(bj_path):
+            before_json = json.load(open(bj_path))
+    windows = {r["name"]: r["_crop_xy"] for r in (before_json or {}).get("odincraft", [])
+               if "_crop_xy" in r}
+
     # 2. Odincraft continent seeds
     odin_res = []
     odin_relief_tiles, odin_sat_tiles, odin_crop_tiles = [], [], []
     odin_relief_lbls, odin_sat_lbls, odin_crop_lbls = [], [], []
 
     for seed in seeds:
-        raw = load_odincraft_continent(args.worlds_dir, seed)
-        rec, aux = analyze_grid(f"Odincraft Seed {seed}", "odincraft", raw["h"], lib, odin=raw, biome_enum=biome_enum)
-
-        # Render or invoke --continent natural map to measure exact RGB green-dominance
+        # Ask the renderer which cache it used. Newest mtime can refer to
+        # a different generator after switching branches or comparing builds.
+        cache_name = None
         nat_rgb = None
         if game_bin:
             tmp_png = os.path.join(args.out_dir, f"_tmp_seed{seed}_all.png")
@@ -1935,16 +1973,22 @@ def main():
             bin_worlds = os.path.join(os.path.dirname(os.path.abspath(game_bin)), "worlds")
             if os.path.abspath(bin_worlds) == os.path.abspath(args.worlds_dir):
                 try:
-                    subprocess.run(
+                    result = subprocess.run(
                         [game_bin, f"--seed={seed}", f"--continent={tmp_png}", "--overlay=all"],
-                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                     )
+                    for line in result.stdout.splitlines():
+                        if line.startswith("continent cache: "):
+                            cache_name = os.path.basename(line.removeprefix("continent cache: "))
                     nat_rgb = np.array(Image.open(tmp_png).convert("RGB"), dtype=np.uint8)
                 except Exception as e:
                     print(f"[warn] game --continent render failed for seed {seed}: {e}", file=sys.stderr)
                 finally:
                     if os.path.exists(tmp_png):
                         os.unlink(tmp_png)
+        raw = load_odincraft_continent(args.worlds_dir, seed, cache_name)
+        rec, aux = analyze_grid(f"Odincraft Seed {seed}", "odincraft", raw["h"], lib, odin=raw, biome_enum=biome_enum)
+
         if nat_rgb is None:
             nat_rgb = render_fallback_natural_map(raw, aux["ocean"], aux["lake"], aux["area"], biome_enum, nat_colors)
 
@@ -1958,22 +2002,18 @@ def main():
             odin_relief_lbls.append(f"ODINCRAFT Seed {seed} ({rec['land_pct']:.0f}% land, {rec['elev_max_m']:.0f}m, >10°:{rec['slope_steep_gt10_pct']:.1f}%)")
             odin_sat_tiles.append(Image.fromarray(nat_rgb).resize((512, 512), Image.Resampling.LANCZOS))
             odin_sat_lbls.append(f"ODINCRAFT Seed {seed} (green {gd:.0f}%, forest {rec['lc_dense_forest_pct']:.0f}%)")
-            cx, cy = pick_mountain_crop(aux)
+            cx, cy = windows.get(rec["name"]) or pick_mountain_crop(aux)
+            rec["_crop_xy"] = [cx, cy]
             odin_crop_tiles.append(render_hillshade_crop(aux["h"], aux["ocean"], aux["lake"], aux["area"], cx, cy, 128, 512))
             cp90 = float(np.percentile(aux["slope_deg"][cy - 128:cy + 128, cx - 128:cx + 128], 90))
-            odin_crop_lbls.append(f"ODINCRAFT Seed {seed}: Peak Range (128 km) [p90:{cp90:.1f}°]")
+            odin_crop_lbls.append(f"ODINCRAFT Seed {seed}: Range (128 km) [p90:{cp90:.1f}°]")
 
         print(f"Odin [Seed {seed:9d}]: land={rec['land_pct']:4.1f}%, peak={rec['elev_max_m']:4.0f}m, "
               f"sl>10°={rec['slope_steep_gt10_pct']:4.1f}%, flat<1°={rec['slope_flat_lt1_pct']:4.1f}%, "
               f"DoG0.5-1={rec['dog_05_1km_m']:4.1f}m, forest={rec['lc_dense_forest_pct']:4.1f}% "
               f"(magic={raw['_magic']}, +f32={raw['_extra_f32']})", flush=True)
 
-    # 3. Load optional --before curves before writing outputs, then write CSV, summary.md, metrics.json & 4 PNGs
-    before_json = None
-    if args.before:
-        bj_path = os.path.join(args.before, "metrics.json")
-        if os.path.exists(bj_path):
-            before_json = json.load(open(bj_path))
+    # 3. Write the comparison sheets and measurements.
     md = write_outputs(real_res, odin_res, args.out_dir, before_dir=args.before)
 
     make_grid_sheet(

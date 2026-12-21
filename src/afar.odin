@@ -36,7 +36,7 @@ island_apron :: proc(wx, wz: f64) -> f64 {
 
 // ---- Smoothed Continental River Segment Index (Exact Terrain <-> Ribbon Alignment) ----------
 
-FAR_RIVER_MIN_FLOW :: f32(20.0)   // m³/s (~26 m wide major continental rivers)
+FAR_RIVER_MIN_FLOW :: f32(8.0)    // m³/s, including mountain tributaries shared by adjacent tiles
 FAR_RIVER_N        :: 512         // 512x512 spatial index over 1,048,576 m (2,048 m buckets)
 
 Far_River_Seg :: struct {
@@ -62,6 +62,13 @@ far_rivers: Far_Rivers
 @(private="file")
 far_rivers_tag :: #force_inline proc() -> u64 {
 	return (u64(1) << 32) | u64(continent_world.seed)
+}
+
+@(private="file")
+river_stage :: #force_inline proc(w: ^Continent_World, c: int) -> f32 {
+	if w.area[c] == 0 do return SEA_SURFACE
+	if w.lake[c] > NO_LAKE*0.5 do return w.lake[c]
+	return max(w.fill[c], SEA_SURFACE)
 }
 
 // Precompute smoothed Chaikin river segments for all major continental rivers and file them
@@ -94,8 +101,10 @@ far_rivers_init :: proc() {
 	in_deg := make([]u8, N)
 	defer { delete(is_riv); delete(in_deg) }
 
+	// Only the open ocean has zero catchment. A through-flowing basin
+	// can have a bed below sea level without being classified as a lake.
 	for c in 0..<N {
-		if w.area[c] >= 16.0 && w.flow[c] >= FAR_RIVER_MIN_FLOW && (w.h[c] > 0 || w.lake[c] > NO_LAKE*0.5) {
+		if w.area[c] >= 16.0 && w.flow[c] >= FAR_RIVER_MIN_FLOW {
 			is_riv[c] = true
 		}
 	}
@@ -147,23 +156,45 @@ far_rivers_init :: proc() {
 			rw := continent_river_width(q)
 			half := max(0.50*rw, 22.0)
 			depth := clamp(3.5 + 0.05*rw, 4.0, 9.0)
-			y := max(w.h[c], SEA_SURFACE)
-			if w.lake[c] > NO_LAKE*0.5 && w.lake[c] > w.h[c] do y = w.lake[c]
+			y := river_stage(w, c)
 
 			r := w.next[c]
 			grade := w.slope[c]
 			if r >= 0 {
 				rp := cell_pos(int(r)%n, int(r)/n, cell, half_side)
-				ey := SEA_SURFACE if w.h[r] <= 0 else w.lake[r] if w.lake[r] > NO_LAKE*0.5 else max(w.h[r], SEA_SURFACE)
+				ey := river_stage(w, int(r))
 				grade = max(y - ey, 0)/max(linalg.length(rp - p), cell)
 			}
 			append(&raw, Node{p, y, half, depth, q, grade})
 
-			if r < 0 do break
+			if r < 0 {
+				// The routing grid records the last land cell, leaving up
+				// to half a cell between the ribbon and the actual shore.
+				// Continue into the adjoining ocean, never across a closed basin.
+				if r == -1 {
+					x, z := c%n, c/n
+					best, outlet := f32(-1e9), -1
+					for o in OFFSETS {
+						nx, nz := x + o.x, z + o.y
+						if nx < 0 || nx >= n || nz < 0 || nz >= n do continue
+						nb := nz*n + nx
+						if w.area[nb] > 0 do continue
+						dir := [2]f32{f32(o.x), f32(o.y)}
+						score := -w.h[nb]*0.001 - linalg.length(dir)
+						if len(raw) > 1 do score += linalg.dot(linalg.normalize0(p - raw[len(raw)-2].p), linalg.normalize0(dir))
+						if score > best do best, outlet = score, nb
+					}
+					if outlet >= 0 {
+						ep := cell_pos(outlet%n, outlet/n, cell, half_side)
+						append(&raw, Node{ep, SEA_SURFACE, half*1.15, depth, q, y/cell})
+					}
+				}
+				break
+			}
 			rc := int(r)
 			if !is_riv[rc] {
 				ep := cell_pos(rc%n, rc/n, cell, half_side)
-				ey := SEA_SURFACE if w.h[rc] <= 0 else w.lake[rc] if w.lake[rc] > NO_LAKE*0.5 else max(w.h[rc], SEA_SURFACE)
+				ey := river_stage(w, rc)
 				append(&raw, Node{ep, min(y, ey), half*1.05, depth, q, grade})
 				break
 			}
@@ -171,7 +202,7 @@ far_rivers_init :: proc() {
 				ep := cell_pos(rc%n, rc/n, cell, half_side)
 				eq := max(w.flow[rc], FAR_RIVER_MIN_FLOW)
 				ew := max(0.50*continent_river_width(eq), 22.0)
-				append(&raw, Node{ep, min(y, max(w.h[rc], SEA_SURFACE)), ew, depth, eq, grade})
+				append(&raw, Node{ep, min(y, river_stage(w, rc)), ew, depth, eq, grade})
 				break
 			}
 			cur = r
@@ -203,18 +234,34 @@ far_rivers_init :: proc() {
 			append(&smooth, ..tmp[:])
 		}
 
-		// Compute strictly monotonic downstream water surface elevation along the smoothed polyline,
-		// and taper natural headwater width gracefully so rivers never start with a blunt square cap.
+		// Let long, gentle reaches wander between the grid centres. Pin
+		// confluences and outlets, and always take the tangent before bending.
 		is_head := in_deg[start] == 0 && w.lake[start] <= NO_LAKE*0.5
-		prev_y := smooth[0].y
-		for i in 0..<len(smooth) {
-			ex, ez := smooth[i].p.x/1000.0, smooth[i].p.y/1000.0
-			ch := continent_cubic(w.h, ex, ez)
-			if ll, ok := lake_level_near(ex, ez); ok && ch < ll do ch = ll
-			cand := smooth[i].y if i == 0 else min(smooth[i].y, ch)
-			y := min(prev_y, max(cand, SEA_SURFACE))
-			prev_y = y
-			smooth[i].y = y
+		prev := smooth[0].p
+		along := f32(0)
+		for &node, i in smooth {
+			old := node.p
+			along += linalg.length(old - prev)
+			if i > 0 do node.y = min(smooth[i - 1].y, node.y)
+			if i > 0 && i + 1 < len(smooth) {
+				t := linalg.normalize0(smooth[i + 1].p - prev)
+				taper := smoothstep(0, 4, f32(min(i, len(smooth) - 1 - i)))
+				amp := min(4*node.half, 120) * taper * smoothstep(0.055, 0.001, node.grade)
+				bend := fbm(f64(node.p.x), f64(node.p.y), 1300, 128, 2, world_seed + 6187)
+				// A broad, slowly descending river has room to shift
+				// between alternate banks on the alluvial floor. Measure
+				// along the reach so bends survive a change of direction.
+				free := taper*smoothstep(14, 36, node.flow)*smoothstep(0.018, 0.002, node.grade)
+				shift := bend*amp
+				if free > 0 {
+					phase := fbm(f64(old.x), f64(old.y), 1800, 128, 2, world_seed + 6188)
+					turn := math.sin(along*(2*math.PI/1040) + 2.6*phase)
+					shift += free*min(node.half*3, 82)*turn
+					node.half *= 1 + free*(0.24*turn*turn + 0.30*phase - 0.06)
+				}
+				node.p += [2]f32{-t.y, t.x}*shift
+			}
+			prev = old
 			if is_head && i < 6 {
 				smooth[i].half *= math.lerp(f32(0.25), 1.0, f32(i)/6.0)
 			}
@@ -271,10 +318,9 @@ far_rivers_init :: proc() {
 
 // Query the nearest smoothed continental river segment to known-world km (e, s).
 // Returns distance (m), ribbon half-width (m), monotonic water surface y (m), depth (m),
-// discharge (m³/s), local channel grade (rise/run), and found.
-// O(1) instant return on the ~96% of buckets containing no major river.
-@(private="file")
-river_near_km :: proc(e, s: f32) -> (dist_m, half_m, river_y, depth_m, flow_m3s, grade: f32, found: bool) {
+// discharge (m³/s), local channel grade, direction toward the bank, and found.
+// Empty buckets return immediately.
+river_near_km :: proc(e, s: f32) -> (dist_m, half_m, river_y, depth_m, flow_m3s, grade: f32, bank: [2]f32, found: bool) {
 	if sync.atomic_load_explicit(&far_rivers.ready_tag, .Acquire) != far_rivers_tag() do far_rivers_init()
 	fr := &far_rivers
 	if len(fr.count) == 0 do return
@@ -301,6 +347,7 @@ river_near_km :: proc(e, s: f32) -> (dist_m, half_m, river_y, depth_m, flow_m3s,
 		d2 := linalg.dot(d, d)
 		if d2 < best_d2 {
 			best_d2 = d2
+			bank = d
 			half_m = math.lerp(seg.ha, seg.hb, t)
 			river_y = math.lerp(seg.ya, seg.yb, t)
 			depth_m = math.lerp(seg.da, seg.db, t)
@@ -309,7 +356,10 @@ river_near_km :: proc(e, s: f32) -> (dist_m, half_m, river_y, depth_m, flow_m3s,
 			found = true
 		}
 	}
-	if found do dist_m = math.sqrt(best_d2)
+	if found {
+		dist_m = math.sqrt(best_d2)
+		bank /= max(dist_m, 0.01)
+	}
 	return
 }
 
@@ -339,12 +389,26 @@ lake_level_near :: #force_inline proc(e, s: f32) -> (level: f32, found: bool) {
 	return
 }
 
+// The surveyed fall line and curvature, shared by the local erosion grid,
+// camera height and visible terrain. Sample over most of a survey cell.
+continental_flank :: proc(at: [2]f32) -> (gradient: [2]f32, curvature: f32) {
+	d_km := f32(CONTINENT_CELL/1000.0)*0.85
+	h_c := continent_bilerp(continent_world.h, at.x, at.y)
+	h_l := continent_bilerp(continent_world.h, at.x - d_km, at.y)
+	h_r := continent_bilerp(continent_world.h, at.x + d_km, at.y)
+	h_u := continent_bilerp(continent_world.h, at.x, at.y - d_km)
+	h_d := continent_bilerp(continent_world.h, at.x, at.y + d_km)
+	mgx := (h_r - h_l)/(2*d_km*1000.0)
+	mgz := (h_d - h_u)/(2*d_km*1000.0)
+	curv_macro := clamp((0.25*(h_l + h_r + h_u + h_d) - h_c)/75.0, -1, 1)
+	return {mgx, mgz}, curv_macro
+}
+
 // Bimodal province-driven micro-relief below the 512 m macro cell size, fading smoothly to 0
 // by `cell >= 512` so distant terrain matches the average of nearer terrain (ADR 0001).
 // Alluvial plains, piedmont fans, deltas and flat playas stay razor-flat (~0 m), while slopes
 // and uplands show distinct mesas/cuestas, strike-aligned hogbacks, karst dolines, domes or crags.
-@(private="file")
-far_relief :: proc(wx, wz, cell: f64, h, slope, sed: f32, prov: Province_Kind, st: [2]f32) -> f32 {
+continental_relief :: proc(wx, wz, cell: f64, h, slope, sed: f32, prov: Province_Kind, st, gradient: [2]f32) -> f32 {
 	if h <= 0 || cell >= f64(CONTINENT_CELL) do return 0
 	b1 := band(420, cell)
 	b2 := band(160, cell)
@@ -357,9 +421,6 @@ far_relief :: proc(wx, wz, cell: f64, h, slope, sed: f32, prov: Province_Kind, s
 	plain_keep := 1.0 - 0.94*flat_plain
 	if plain_keep <= 0.02 do return 0
 
-	along := wx*f64(st.x) + wz*f64(st.y)
-	across := wz*f64(st.x) - wx*f64(st.y)
-
 	amp: f32
 	n := f32(0)
 	#partial switch prov {
@@ -367,12 +428,12 @@ far_relief :: proc(wx, wz, cell: f64, h, slope, sed: f32, prov: Province_Kind, s
 		// Sharp strike-aligned hogback & cuesta ribs on ridges and flanks.
 		amp = (3.5 + 46.0*clamp(slope, 0, 0.78))*shore*plain_keep*smoothstep(0.010, 0.055, slope)
 		if b1 > 0 {
-			v := fbm(along*0.48, across*1.60, 420, cell, 2, world_seed + 6101)
+			v := strike_field(wx, wz, st, 360, world_seed + 6110)
 			r := (1 - abs(v))*2 - 1
 			n += 0.56*b1*math.lerp(v, r, smoothstep(0.08, 0.36, slope))
 		}
 		if b2 > 0 {
-			v := fbm(along*0.65, across*1.35, 160, cell, 2, world_seed + 6102)
+			v := strike_field(wx, wz, st, 145, world_seed + 6114)
 			r := (1 - abs(v))*2 - 1
 			n += 0.30*b2*math.lerp(v, r, smoothstep(0.12, 0.45, slope))
 		}
@@ -420,7 +481,7 @@ far_relief :: proc(wx, wz, cell: f64, h, slope, sed: f32, prov: Province_Kind, s
 	case .Craton_Shield:
 		// Glaciated knobby roche-moutonnée bedrock swells along structural grain.
 		amp = (3.0 + 32.0*clamp(slope, 0, 0.70))*shore*plain_keep*smoothstep(0.008, 0.050, slope)
-		if b1 > 0 do n += 0.58*b1*fbm(along*0.60, across*1.35, 380, cell, 2, world_seed + 6107)
+		if b1 > 0 do n += 0.58*b1*strike_field(wx, wz, st, 340, world_seed + 6118)
 		if b2 > 0 do n += 0.28*b2*fbm(wx, wz, 160, cell, 2, world_seed + 6102)
 		if b3 > 0 do n += 0.14*b3*fbm(wx, wz, 56, cell, 2, world_seed + 6103)
 
@@ -431,7 +492,18 @@ far_relief :: proc(wx, wz, cell: f64, h, slope, sed: f32, prov: Province_Kind, s
 		if b2 > 0 do n += 0.26*b2*fbm(wx, wz, 160, cell, 2, world_seed + 6102)
 		if b3 > 0 do n += 0.12*b3*fbm(wx, wz, 56, cell, 2, world_seed + 6103)
 	}
-	return amp*n
+	// Incise the flank between structural ribs. The narrow troughs run
+	// down the surveyed slope and die out where the gradient vanishes.
+	relief := amp*n
+	grade := linalg.length(gradient)
+	if grade > 0.07 && h > 65 && b1 > 0 {
+		fall := gradient/grade
+		high := smoothstep(65, 360, h)*smoothstep(0.07, 0.26, grade)
+		gully := strike_field(wx, wz, fall, 245, world_seed + 6130)
+		depth := min(126*grade, 88)*high*plain_keep*band(350, cell)
+		relief += depth*(1.6*min(abs(gully), 0.94) - 0.65)
+	}
+	return relief
 }
 
 // Compute incised terraced river valley profile parameters for a river reach.
@@ -439,7 +511,7 @@ far_relief :: proc(wx, wz, cell: f64, h, slope, sed: f32, prov: Province_Kind, s
 // steep mountain rivers cut tighter incised canyon gorges.
 @(private="file")
 river_valley_profile :: #force_inline proc(rhalf, rgrade: f32, cell: f64) -> (eff_half, terrace_outer, valley_outer: f32) {
-	eff_half = max(rhalf, f32(cell)*0.38)
+	eff_half = max(rhalf + min(f32(cell), 64)*0.71, f32(cell)*0.38)
 	gorge := smoothstep(0.005, 0.025, rgrade)
 	terrace_mult := math.lerp(f32(2.35), f32(1.30), gorge)
 	terrace_pad := math.lerp(f32(55.0), f32(20.0), gorge)
@@ -466,7 +538,6 @@ river_valley_carve :: #force_inline proc(h, rdist, eff_half, terrace_outer, vall
 }
 
 // Domain-warped province lookup breaking 512 m macro cell stairsteps into organic geological contacts.
-@(private="file")
 far_province :: #force_inline proc(wx, wz: f64, at: [2]f32, cell: f64, fallback: Province_Kind) -> Province_Kind {
 	wl := max(cell*3.0, 2_600.0)
 	pw_x := fbm(wx, wz, wl, max(cell, 96.0), 2, world_seed + 6191)*0.68
@@ -489,7 +560,7 @@ far_ground :: proc(wx, wz, cell: f64) -> f32 {
 	iy := clamp(int((at.y + half_km)/step_km), 0, w.n - 1)
 	mc := iy*w.n + ix
 	ll, near_lake := lake_level_near(at.x, at.y)
-	rdist, rhalf, ry, rdepth, _, rgrade, near_riv := river_near_km(at.x, at.y)
+	rdist, rhalf, ry, rdepth, _, rgrade, _, near_riv := river_near_km(at.x, at.y)
 	eff_half, terrace_outer, valley_outer := river_valley_profile(rhalf, rgrade, cell)
 	if !near_lake || h > ll + 4.0 {
 		if h > 0 && cell < f64(CONTINENT_CELL) {
@@ -498,7 +569,8 @@ far_ground :: proc(wx, wz, cell: f64) -> f32 {
 			prov := far_province(wx, wz, at, cell, w.province[mc])
 			st := continent_strike_km(at.x, at.y) if (prov == .Fold_Belt || prov == .Craton_Shield) else [2]f32{1, 0}
 			riv_damp := smoothstep(eff_half*0.85, terrace_outer, rdist) if near_riv else f32(1)
-			h += far_relief(wx, wz, cell, h, sl, sed, prov, st)*riv_damp
+			gradient, _ := continental_flank(at)
+			h += continental_relief(wx, wz, cell, h, sl, sed, prov, st, gradient)*riv_damp
 		}
 		if near_riv && rdist < valley_outer && !(near_lake && h < ll) {
 			h = river_valley_carve(h, rdist, eff_half, terrace_outer, valley_outer, ry, rdepth)
@@ -528,15 +600,19 @@ far_canopy :: proc(
 	u := f32(r & 0xFFFF)/65536.0
 	sp_fine := f32((r >> 16) & 0xFF)/256.0
 	ht := f32((r >> 24) & 0xFF)/256.0
-	steep_fade := 1.0 - smoothstep(0.42, 0.62, slope)
+	steep_fade := 1.0 - smoothstep(0.48, 0.84, slope)
 	if steep_fade <= 0.05 do return .Air, 0, false
 
 	// Blend smoothly across LOD levels (8 -> 64 m) from fine individual crowns to coherent multi-km
 	// ecological groves, keeping organic feathered edges and zero LOD ring seams.
 	fine_w := clamp(1.0 - (f32(math.log2(cell)) - 3.0)/3.0, 0, 1)
 	sp := clamp(0.5 + 0.44*species_n + (sp_fine - 0.5)*(0.26 + 0.44*fine_w), 0, 0.999)
-	clump := 0.58*stand_n + 0.42*grove_n
-	cover_test := 0.5 + 0.46*clump + (u - 0.5)*(0.22 + 0.56*fine_w)
+	// Openings and mixed stands persist between rings. Use a common
+	// grove at the scale of a clearing, leaving individual gaps to the hash.
+	clearing := fbm(wx, wz, 240, cell, 2, world_seed + 6138)
+	sp = clamp(sp + 0.32*clearing, 0, 0.999)
+	clump := 0.38*stand_n + 0.43*grove_n + 0.72*clearing
+	cover_test := 0.5 + 0.62*clump + (u - 0.5)*(0.20 + 0.35*fine_w)
 
 	cover := canopy_target*steep_fade
 	h_lo, h_hi := f32(10), f32(18)
@@ -618,7 +694,7 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 	lake_level := ll if near_lake else NO_LAKE
 
 	// Smooth curved river corridor query from the exact same Chaikin segments drawn by continent_ribbon_build.
-	rdist, rhalf, ry, rdepth, rflow, rgrade, near_riv := river_near_km(at.x, at.y)
+	rdist, rhalf, ry, rdepth, rflow, rgrade, bank, near_riv := river_near_km(at.x, at.y)
 	eff_half, terrace_outer, valley_outer := river_valley_profile(rhalf, rgrade, cell)
 
 	// At coarse LOD levels (cell >= 1024 m) covering multiple 512 m macro cells, check covered
@@ -652,39 +728,30 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 		}
 	}
 
-	// Compute smooth bilinear macro slope & curvature (eliminates all 512 m cell-grid checkerboard seams!).
-	d_km := step_km*0.85
-	h_c := continent_bilerp(w.h, at.x, at.y)
-	h_l := continent_bilerp(w.h, at.x - d_km, at.y)
-	h_r := continent_bilerp(w.h, at.x + d_km, at.y)
-	h_u := continent_bilerp(w.h, at.x, at.y - d_km)
-	h_d := continent_bilerp(w.h, at.x, at.y + d_km)
-	mgx := (h_r - h_l)/(2*d_km*1000.0)
-	mgz := (h_d - h_u)/(2*d_km*1000.0)
-	curv_macro := clamp((0.25*(h_l + h_r + h_u + h_d) - h_c)/75.0, -1, 1)
+	gradient, curv_macro := continental_flank(at)
 
 	// Domain-warped province breaks 512 m stairsteps into organic geological contact lines.
 	prov := far_province(wx, wz, at, cell, s.province)
 
 	// Smooth curved lake shoreline + bimodal province-driven sub-512 m relief + 4-neighbor exact gradient.
 	is_lake := lake_level > NO_LAKE*0.5 && h < lake_level
-	gx, gz := mgx, mgz
+	gx, gz := gradient.x, gradient.y
 	curv := curv_macro
 	if !is_lake && h > 0 && cell < f64(CONTINENT_CELL) {
 		river_damp := smoothstep(eff_half*0.85, terrace_outer, rdist) if near_riv else f32(1)
 		lake_damp := smoothstep(0, 12, h - lake_level) if lake_level > NO_LAKE*0.5 else f32(1)
 		damp := river_damp*lake_damp
 		st := continent_strike_km(at.x, at.y) if (prov == .Fold_Belt || prov == .Craton_Shield) else [2]f32{1, 0}
-		fr_c := far_relief(wx, wz, cell, h, s.slope, s.sediment, prov, st)*damp
-		h += fr_c
+		fr_c := continental_relief(wx, wz, cell, h, s.slope, s.sediment, prov, st, gradient)*damp
 		// 4-neighbor local derivative at spacing max(cell, 28 m) aligns rock/snow/aspect 100% with rendered 3D geometry.
 		dstep := max(cell, 28.0)
-		fr_x0 := far_relief(wx - dstep, wz, cell, h, s.slope, s.sediment, prov, st)*damp
-		fr_x1 := far_relief(wx + dstep, wz, cell, h, s.slope, s.sediment, prov, st)*damp
-		fr_z0 := far_relief(wx, wz - dstep, cell, h, s.slope, s.sediment, prov, st)*damp
-		fr_z1 := far_relief(wx, wz + dstep, cell, h, s.slope, s.sediment, prov, st)*damp
+		fr_x0 := continental_relief(wx - dstep, wz, cell, h, s.slope, s.sediment, prov, st, gradient)*damp
+		fr_x1 := continental_relief(wx + dstep, wz, cell, h, s.slope, s.sediment, prov, st, gradient)*damp
+		fr_z0 := continental_relief(wx, wz - dstep, cell, h, s.slope, s.sediment, prov, st, gradient)*damp
+		fr_z1 := continental_relief(wx, wz + dstep, cell, h, s.slope, s.sediment, prov, st, gradient)*damp
 		gx += (fr_x1 - fr_x0)/f32(2*dstep)
 		gz += (fr_z1 - fr_z0)/f32(2*dstep)
+		h += fr_c
 		curv_micro := clamp((0.25*(fr_x0 + fr_x1 + fr_z0 + fr_z1) - fr_c)/max(f32(dstep)*0.22, 6.0), -1, 1)
 		curv = clamp(curv_macro + 0.72*curv_micro, -1, 1)
 	}
@@ -699,11 +766,11 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 		// Add valley-bluff steepness contribution so river canyon walls expose real bedrock strata!
 		if rdist >= eff_half && rdist < valley_outer && h_before > h + 0.5 {
 			bluff_slope := (h_before - h)/max(valley_outer - eff_half, 40.0)*2.4
-			gx += bluff_slope*0.7
-			gz += bluff_slope*0.7
+			gx += bluff_slope*bank.x
+			gz += bluff_slope*bank.y
 		}
 		in_channel = rdist < rhalf*1.02
-		clear_trees = rdist < max(rhalf*1.16 + 20.0, f32(cell)*0.52)
+		clear_trees = rdist < max(rhalf*1.16 + 20.0, eff_half)
 	}
 
 	// Smooth offshore apron around formed island squares.
@@ -769,7 +836,7 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 		prov, wx, wz, cell,
 	)
 
-	// Band-limited multi-scale landscape & grove variation + fractal ecotone dithering (ZERO geometric ovals!).
+	// Break up biome boundaries at the scale of stands and groves.
 	var_n := fbm(wx, wz, 14_000, cell, 2, world_seed + 6120)
 	stand_n := fbm(wx, wz, 6_500, cell, 3, world_seed + 6122)
 	grove_n := fbm(wx, wz, 1_100, cell, 2, world_seed + 6124)
@@ -790,8 +857,8 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 	near_coast := h < 14.0 && s.inland < 1.8
 
 	// Steepness thresholds (aligned to true 3D local slope + aridity/elevation).
-	rock_cliff := local_steep > 0.62 || (local_steep > 0.44 && h > 950) || (local_steep > 0.38 && ev.aridity < 0.32)
-	scree_slope := local_steep > 0.35 && (temp_here < 7.5 || ev.aridity < 0.60 || h > 750)
+	rock_cliff := local_steep > 0.84 || (local_steep > 0.58 && h > 950) || (local_steep > 0.38 && ev.aridity < 0.32)
+	scree_slope := local_steep > 0.46 && (temp_here < 7.5 || ev.aridity < 0.60 || h > 750)
 	snow_here := active_biome == .Glacier_Snow || active_biome == .Glacier_Ice || ev.snow_frac > 0.48
 	snow_crest := local_steep > 0.52 || (local_steep > 0.34 && curv < -0.14)
 	glacier_here := (active_biome == .Glacier_Ice || (s.glacial > 0.30 && temp_here < 1.0 && curv > 0.06)) && local_steep < 0.44
@@ -818,7 +885,7 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 	case snow_here:
 		m = .Snow
 
-	// 4 Wave-Exposure-Driven Coast Regimes (eliminates the uniform pale sand outline!)
+	// Wave exposure and ice distinguish the four coastal regimes.
 	case near_coast && s.glacial > 0.30 && local_steep > 0.14:
 		// Regime 4: Glaciated dark rocky fjord walls plunging straight into deep water.
 		m = rock if local_steep > 0.24 else .Lichen_Rock if temp_here < 7.0 else scree

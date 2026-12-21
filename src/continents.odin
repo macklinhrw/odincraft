@@ -2,6 +2,7 @@ package main
 
 import "core:fmt"
 import "core:math"
+import "core:math/linalg"
 import "core:slice"
 import "core:sync"
 import "core:time"
@@ -144,69 +145,18 @@ tile_macro_smooth :: #force_inline proc(wx, wz: f64) -> (h, slope, area_km2, sed
 	return
 }
 
-// World-space sub-512 m bimodal province-driven micro-relief added on the initial 64 m grid before
-// local valley carving. Strictly zero on oceans, lakes, alluvial floodplains/fans/deltas, and Macro
-// trunks, while amplifying crisp province-specific landforms (mesas, hogbacks, karst, domes, spurs)
-// on slopes and uplands to match `afar.odin`'s `far_relief` seamlessly across tile boundaries.
+// Start the local erosion grid on the same spurs, knobs and saddles
+// as the flight view. Leave the larger rivers and lake beds room to drain.
 @(private="file")
 tile_micro_relief :: proc(wx, wz: f64, lake_level: f32) -> f32 {
-	h, slope, area_km2, sed := tile_macro_smooth(wx, wz)
-	if h <= 2 || (lake_level > NO_LAKE*0.5 && h < lake_level + 4) do return 0
-	// Bimodal plain mask: alluvial plains, piedmont fans, deltas, playas, and sediment-filled valley floors stay smooth.
-	flat_plain := smoothstep(4.5, 16.0, sed)*smoothstep(0.028, 0.009, slope)
-	valley_sed := smoothstep(6.0, 22.0, sed)
-	mask := smoothstep(2, 22, h)*(1 - 0.94*flat_plain)*(1 - 0.85*valley_sed)*(1 - smoothstep(2.0, 12.0, area_km2))
-	if mask <= 0.01 do return 0
-
+	h, slope, area, sed := tile_macro_smooth(wx, wz)
+	if h <= 2 || h < lake_level + 4 || area >= 12 do return 0
 	at := known_point(wx, wz)
-	prov := continent_province_km(at.x, at.y)
-	st := continent_strike_km(at.x, at.y)
-	along := wx*f64(st.x) + wz*f64(st.y)
-	across := wz*f64(st.x) - wx*f64(st.y)
-
-	val, amp: f32
-	#partial switch prov {
-	case .Fold_Belt:
-		// Strike-aligned hogback & cuesta ribs (moderated ridge weight avoids damming steep valleys).
-		n1 := fbm(along*0.48, across*1.55, 420, 64, 3, world_seed + 4601)
-		n2 := fbm(wx, wz, 220, 64, 2, world_seed + 4602)
-		r1 := (1 - abs(n1))*2 - 1
-		val = 0.65*math.lerp(n1, r1, 0.35*smoothstep(0.08, 0.35, slope)) + 0.35*n2
-		amp = min(4.0 + 26.0*slope, 18.0)*smoothstep(0.012, 0.065, slope)
-	case .Sedimentary_Basin, .Flood_Basalt:
-		// Stepped plateau mesas, cuesta benches & incised canyon rims.
-		n1 := fbm(wx, wz, 420, 64, 2, world_seed + 4603)
-		n2 := fbm(wx, wz, 200, 64, 2, world_seed + 4602)
-		tier := n1 - 0.32*math.sin(2*math.PI*n1*2.5)/2.5
-		val = 0.72*tier + 0.28*n2
-		amp = min(3.5 + 28.0*slope, 20.0)*smoothstep(0.012, 0.060, slope)
-	case .Limestone_Karst:
-		// Cockpit-karst humps & shallow doline pits.
-		n1 := fbm(wx, wz, 340, 64, 2, world_seed + 4604)
-		n2 := fbm(wx, wz, 180, 64, 2, world_seed + 4602)
-		pit := -0.45*smoothstep(-0.18, -0.62, n1)
-		val = 0.65*n1 + 0.35*n2 + pit
-		amp = min(3.5 + 26.0*slope, 19.0)*smoothstep(0.010, 0.055, slope)
-	case .Granite_Batholith, .Volcanic_Arc:
-		// Exfoliation domes, radial barrancos & rocky alpine spurs.
-		n1 := fbm(along*0.75, across*1.25, 380, 64, 3, world_seed + 4601)
-		n2 := fbm(wx, wz, 220, 64, 2, world_seed + 4602)
-		r2 := (1 - abs(n2))*2 - 1
-		val = 0.60*n1 + 0.40*math.lerp(n2, r2, 0.45*smoothstep(0.10, 0.40, slope))
-		amp = min(4.5 + 28.0*slope, 19.0)*smoothstep(0.012, 0.065, slope)
-	case .Craton_Shield:
-		// Glaciated roche-moutonnée knobby bedrock swells.
-		n1 := fbm(along*0.60, across*1.30, 360, 64, 2, world_seed + 4605)
-		n2 := fbm(wx, wz, 190, 64, 2, world_seed + 4602)
-		val = 0.65*n1 + 0.35*n2
-		amp = min(3.5 + 26.0*slope, 18.0)*smoothstep(0.010, 0.055, slope)
-	case: // .Coastal_Plain
-		n1 := fbm(wx, wz, 420, 64, 2, world_seed + 4606)
-		n2 := fbm(wx, wz, 220, 64, 2, world_seed + 4602)
-		val = 0.68*n1 + 0.32*n2
-		amp = min(2.0 + 18.0*slope, 12.0)*smoothstep(0.014, 0.070, slope)
-	}
-	return mask*amp*val
+	prov := far_province(wx, wz, at, 64, continent_province_km(at.x, at.y))
+	st := continent_strike_km(at.x, at.y) if prov == .Fold_Belt || prov == .Craton_Shield else [2]f32{1, 0}
+	mask := smoothstep(2, 22, h)*smoothstep(12, 2, area)*(1 - 0.85*smoothstep(6, 22, sed))
+	gradient, _ := continental_flank(at)
+	return mask*continental_relief(wx, wz, 64, h, slope, sed, prov, st, gradient)
 }
 
 // Allocate an empty continental Grid with world-space lattice, jitter, soft, rock base & bodies, and lake floor.
@@ -467,28 +417,80 @@ tile_held_apply :: proc(g: ^Grid, phase_idx: int) {
 	}
 }
 
-// Gently anchor major Macro river trunks (drainage >= 3 km²) and broad alluvial valley floors toward
-// Macro elevation so no false knickpoint cliff ever launches from a tile border or over-incises
-// already-equilibrated continental rivers.
+// The smaller tributaries have no ribbon. A diagonal reach between
+// two high shoulders still needs a way through. Lower the saddle to a
+// V-shaped profile along the surveyed drainage link, leaving space for
+// the fine grid to choose its own bed.
 @(private="file")
-tile_trunk_anchor :: proc(g: ^Grid, strength: f32) {
-	Anchor :: struct { g: ^Grid, s: f32 }
-	an := Anchor{g, strength}
-	shared(g.n, rows(g.n), &an, proc(an: ^Anchor, lo, hi: int) {
-		g, n, st := an.g, an.g.n, an.s
-		for c in lo*n..<hi*n {
-			if g.sea[c] || (g.lake_floor != nil && g.z[c] < g.lake_floor[c]) do continue
+tile_tributary_floor :: proc(at: [2]f32, height: f32) -> f32 {
+	w := &continent_world
+	p := (at*1000 + f32(CONTINENT_SIDE/2))/w.cell - 0.5
+	x, z := int(math.round(p.x)), int(math.round(p.y))
+	if x < 1 || z < 1 || x >= w.n - 1 || z >= w.n - 1 do return height
+	floor := height
+	for j in z - 1..=z + 1 do for i in x - 1..=x + 1 {
+		c := j*w.n + i
+		r := int(w.next[c])
+		if r < 0 || w.area[c] < 4 || w.flow[c] >= FAR_RIVER_MIN_FLOW do continue
+		d := [2]f32{f32(r%w.n - i), f32(r/w.n - j)}
+		a := p - [2]f32{f32(i), f32(j)}
+		t := clamp(linalg.dot(a, d)/max(linalg.dot(d, d), 1), 0, 1)
+		dist := linalg.length(a - t*d)*w.cell
+		if dist >= 230 do continue
+		bed := math.lerp(w.fill[c], w.fill[r], t) + 0.18*dist
+		floor = min(floor, math.lerp(height, bed, smoothstep(230, 45, dist)))
+	}
+	return floor
+}
+
+// Cubic interpolation can bridge a diagonal channel with a saddle. Start
+// each resolution with one continuous valley floor, common to both tiles.
+// The local river pass cuts its own narrower wet channel below this bank.
+@(private="file")
+Valley_Floor :: struct {
+	height, weight, channel: f32,
+}
+
+@(private="file")
+tile_valley_floors :: proc(g: ^Grid) -> []Valley_Floor {
+	floors := make([]Valley_Floor, g.n*g.n)
+	Survey :: struct { g: ^Grid, floors: []Valley_Floor }
+	survey := Survey{g, floors}
+	shared(g.n, rows(g.n), &survey, proc(s: ^Survey, lo, hi: int) {
+		g := s.g
+		for c in lo*g.n..<hi*g.n {
+			if g.sea[c] || g.z[c] < g.lake_floor[c] do continue
 			wx, wz := tile_cell_world(g, c)
-			mh, _, marea, msed := tile_macro_smooth(wx, wz)
-			// C¹-smooth anchor on Macro river trunks (>=4 km²) and broad alluvial floodplains (>=12 m sediment),
-			// plus local channel area so the river centerline itself stays graded to Macro with zero 512 m boxes.
-			local_km2 := g.area[c]/1e6
-			w := max(smoothstep(4.0, 28.0, marea), smoothstep(4.0, 16.0, local_km2), 0.75*smoothstep(10.0, 28.0, msed))
-			if w <= 0 do continue
-			target := max(mh, 0.25)
-			g.z[c] = math.lerp(g.z[c], target, st*w)
+			mh, _, area, sed := tile_macro_smooth(wx, wz)
+			weight := max(smoothstep(4, 28, area), 0.75*smoothstep(10, 28, sed))
+			at := known_point(wx, wz)
+			cut := tile_tributary_floor(at, mh)
+			if cut < mh {
+				mh = cut
+				weight = 1
+				g.z[c] = min(g.z[c], max(cut, 0.25))
+			}
+			dist, half, stage, _, _, _, _, river := river_near_km(at.x, at.y)
+			channel := f32(0)
+			if river {
+				width := max(half, g.d)
+				channel = smoothstep(width + 145, width, dist)
+				mh = math.lerp(mh, stage + FREEBOARD + 0.018*dist, channel)
+				g.z[c] = math.lerp(g.z[c], mh, channel)
+			}
+			s.floors[c] = {max(mh, 0.25), weight, channel}
 		}
 	})
+	return floors
+}
+
+@(private="file")
+tile_trunk_anchor :: proc(g: ^Grid, floors: []Valley_Floor, strength: f32) {
+	for floor, c in floors {
+		if floor.height == 0 do continue
+		w := max(floor.weight, smoothstep(4, 16, g.area[c]/1e6))
+		g.z[c] = math.lerp(g.z[c], floor.height, max(strength*w, floor.channel))
+	}
 }
 
 // ---- Macro Upstream Perimeter Inflow Injection ----------------------------------------------
@@ -526,7 +528,7 @@ tile_compute_inflows :: proc(g: ^Grid) {
 	for mj in mj0..=mj1 do for mi in mi0..=mi1 {
 		mc := mj*w.n + mi
 		mr := int(w.next[mc])
-		if mr < 0 || w.area[mc] < 0.25 || (w.h[mc] <= 0 && w.lake[mc] <= NO_LAKE*0.5) do continue
+		if mr < 0 || w.area[mc] < 0.25 do continue
 		p_out := world_of(macro_km(mi, mj, w.n))
 		if in_grid(p_out, x0, z0, x1, z1) do continue
 		p_in := world_of(macro_km(mr%w.n, mr/w.n, w.n))
@@ -637,6 +639,14 @@ tile_carve_belts :: proc(g: ^Grid) {
 		half := river_half(q)
 		if half < BELT_HALF do continue
 		stage := g.fill[c] - FREEBOARD
+		// Adjacent tiles can have different downstream spill elevations
+		// in their halos. Tie the belt to the common surveyed stage.
+		wx, wz := tile_cell_world(g, c)
+		at := known_point(wx, wz)
+		dist, width, level, _, _, _, _, river := river_near_km(at.x, at.y)
+		if river && dist < width + 90 {
+			stage = math.lerp(stage, level, smoothstep(width + 90, width + g.d, dist))
+		}
 		if stage <= SEA_SURFACE do continue
 		r := g.next[c]
 		grade := land.slope[c] if r < 0 else max(g.fill[c] - g.fill[r], 0)/span(g, c, int(r))
@@ -1003,6 +1013,8 @@ tile_form_phases :: proc(tx, tz: i32, bands: [8]^Tile_Band, out: ^Formed, out_ba
 	for p, pi in phases {
 		for g.d > f32(p.cell) do g = refine(g)
 		g.lift = p.uplift
+		floors := tile_valley_floors(g)
+		defer delete(floors)
 		tile_held_apply(g, pi)
 		// Initial route to discover valley cells along the rim, then bind Macro upstream inflows.
 		route(g)
@@ -1012,7 +1024,7 @@ tile_form_phases :: proc(tx, tz: i32, bands: [8]^Tile_Band, out: ^Formed, out_ba
 			erode(g, p.years)
 			creep(g, p.years)
 			coast(g, p.years)
-			tile_trunk_anchor(g, 0.28)
+			tile_trunk_anchor(g, floors, 0.28)
 			tile_held_apply(g, pi)
 		}
 		if out_band != nil {
@@ -1196,14 +1208,17 @@ mainland_start_spot :: proc() -> (wx, wz: f64, yaw: f32, ok: bool) {
 			near_isl := false
 			for &f in formed do if off_island(&f, wp.x, wp.y) < 4000 { near_isl = true; break }
 			if near_isl do continue
-			// Measure nearby relief within 6 km so the valley has dramatic mountains/hills behind it.
+			// A river that only clips a corner can leave no accessible
+			// bank in this tile. Prefer room for the channel to turn.
+			key := tile_key_at(wp.x, wp.y)
+			offset := wp - [2]f64{f64(key.x) + 0.5, f64(key.y) + 0.5}*TILE_CORE
+			room := f32(TILE_CORE/2 - max(abs(offset.x), abs(offset.y)))
 			hi_near := h
-			for dy := -12; dy <= 12; dy += 4 do for dx := -12; dx <= 12; dx += 4 {
+			for dy := -5; dy <= 5; dy += 2 do for dx := -5; dx <= 5; dx += 2 {
 				hi_near = max(hi_near, w.h[(j + dy)*n + (i + dx)])
 			}
-			relief := clamp(hi_near - h, 0, 900)
-			coast_bonus := f32(180) * smoothstep(28, 3, w.inland[c])
-			score := 35*math.sqrt(w.flow[c]) + 0.45*relief + coast_bonus
+			relief := clamp(hi_near - h, 0, 1100)
+			score := 35*math.sqrt(w.flow[c]) + 0.55*relief + 320*smoothstep(100, 1350, room) + 175*smoothstep(380, 1200, w.rain[c])
 			if score > best_score {
 				best_score = score
 				wx, wz, ok = wp.x, wp.y, true

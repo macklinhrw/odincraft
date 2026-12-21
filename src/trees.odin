@@ -394,7 +394,7 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns) {
 			i := clamp(int(f*3), 0, 2)
 			return knee[i] + (knee[i + 1] - knee[i])*(f*3 - f32(i))
 		}
-		if sp.crown != .Bush do for i in 0..<3 do line(blocks, layers, o, knee[i], knee[i + 1], sp.bark, big && s == 0, true)
+		if sp.crown != .Bush do for i in 0..<3 do line(blocks, layers, o, knee[i], knee[i + 1], sp.bark, big && s == 0 && (sp.crown != .Spire || i == 0), true)
 		if sp.crown == .Fronds && t.form != .Dead {
 			// A single crown of arching fronds. Each rises from the stem
 			// and bends down outside the unfurling leaves at the centre.
@@ -440,6 +440,9 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns) {
 		// The limbs: from the fork, or from the leader in tiers up it.
 		for l in 0..<limbs {
 			az := turn + math.PI/f32(stems) + 2*math.PI*(f32(l) + 0.6*draw(&h))/f32(limbs)
+			// A single turn from bottom to tip left one side of a fir bare.
+			// Rotate each successive bough by the golden angle, keeping its jitter.
+			if sp.crown == .Spire do az += f32(l)*(2.399963 - 2*math.PI/f32(limbs))
 			if stems > 1 do az = turn + 2*math.PI*f32(s)/f32(stems) + 0.9*math.PI*(draw(&h) - 0.5)   // each stem of a clump carries its own side of the crown
 			dir := [3]f32{math.cos(az), 0, math.sin(az)}
 			out := sp.reach*r*(0.75 + 0.5*draw(&h))*(1 + 0.6*(dir.x*t.wind.x + dir.z*t.wind.y))   // longer downwind
@@ -454,7 +457,7 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns) {
 					from.y = max(from.y, foot.y + clear + 0.6)
 					// Successive tiers shorten toward the leading shoot.
 					tip = middle + (tip - middle)*(1 - 0.83*f)
-					a *= 1 - 0.56*f
+					a *= 1.12 - 0.59*f
 					b = a*sp.squash
 				}
 				tip.y = from.y + 0.25*out
@@ -479,7 +482,7 @@ grow :: proc(blocks: []Mat, t: Tree, o: [3]i32, c: ^Columns) {
 		}
 		// The top of the crown over the fork, or the leader's top plate.
 		a := sp.lobe*r*(1.1 if sp.leader else 0.9)
-		if sp.crown == .Spire do a *= 0.6
+		if sp.crown == .Spire do a *= 0.76
 		if n < len(lobes) do lobes[n] = {{mid.x, foot.y + H - a*sp.squash, mid.y}, a, a*sp.squash}
 		n += 1
 	}

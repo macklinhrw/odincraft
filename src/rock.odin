@@ -997,6 +997,13 @@ continent_province :: proc(wx, wz: f64) -> Province_Kind {
 	return continent_province_km(at.x, at.y)
 }
 
+// Use the same folded datum for the rock a river cuts and the beds
+// exposed on its walls. Both take the point in continental kilometres.
+fold_base :: proc(at, strike: [2]f32, p: Province_Info) -> f32 {
+	x, z := f64(at.x)*1000, f64(at.y)*1000
+	return p.fold_amp*strike_field(x, z, strike, p.fold_wave, world_seed + 4431)
+}
+
 // Bounded world-space tectonic strata base & pluton roof at (wx, wz) in game metres.
 // Never uses unbounded linear dip, so strata remain in [STACK_LO, STACK_LO+STACK_LEN) across 1,000 km.
 world_rock_under :: proc(wx, wz, cell: f64) -> (prov: Province_Kind, u: Under) {
@@ -1004,11 +1011,9 @@ world_rock_under :: proc(wx, wz, cell: f64) -> (prov: Province_Kind, u: Under) {
 	prov = continent_province_km(at.x, at.y)
 	p := PROVINCES[prov]
 	strike := continent_strike_km(at.x, at.y)
-	across := wx*f64(-strike.y) + wz*f64(strike.x)
 	// Bounded regional domes/basins + strike-aligned folds; stays within ~[-1000, +1000] m everywhere.
 	broad := 260*fbm(wx, wz, 28_000, cell, 3, world_seed + 4430)
-	fold_n := fbm(wx, wz, p.fold_wave, cell, 2, world_seed + 4431)
-	folded := p.fold_amp*f32(math.sin(2*math.PI*across/p.fold_wave + 2.2*f64(fold_n))) if p.ridged else p.fold_amp*fold_n
+	folded := fold_base(at, strike, p)*band(p.fold_wave, cell) if p.ridged else p.fold_amp*fbm(wx, wz, p.fold_wave, cell, 2, world_seed + 4431)
 	u = {base = broad + folded, cover = NO_COVER, roof = NO_ROOF}
 	if prov == .Granite_Batholith {
 		dome := 0.5 + 0.5*fbm(wx, wz, 24_000, cell, 3, world_seed + 4435)
@@ -1042,13 +1047,8 @@ world_rock_erodibility :: proc(e, s, y: f32, strike: [2]f32, prov: Province_Kind
 	erodes, limit = p.erode_scale, p.slope_limit
 	wx, wz := f64(e)*1000, f64(s)*1000
 	if p.ridged {
-		across := e*(-strike.y) + s*strike.x   // km across tectonic strike
-		along := e*strike.x + s*strike.y
-		warp := 2.2*fbm(wx, wz, 28_000, 512, 2, world_seed + 4440)
-		// Asymmetric sawtooth-like hogback/cuesta stratigraphy (5.2 km wavelength) on upland ranges,
-		// softening on low foreland piedmont aprons (<350 m) so alluvial plains grade flat.
 		upland := smoothstep(180, 520, y)
-		ph := (across + warp)/5.2 + 0.0014*y + 0.35*math.sin(along/16.0)
+		ph := (y - fold_base({e, s}, strike, p))/620
 		frac := ph - math.floor(ph)
 		hard_w := smoothstep(0.05, 0.28, frac)*(1 - smoothstep(0.42, 0.78, frac))*upland
 		erodes *= math.lerp(f32(1.75), f32(0.52), hard_w)

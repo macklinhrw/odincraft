@@ -53,6 +53,7 @@ Water :: struct {
 	mask:           ^sdl.GPUTexture,   // which squares have simulated water drawn, for the far water to give way to
 	calm:           ^sdl.GPUBuffer,    // the surface of every calm chunk (water_calm)
 	mask_stale:     bool,
+	detail:         [WATER_SPAN*WATER_SPAN]u8, // bit 0 for each visible mainland DETAIL_CHUNK
 }
 
 water_cell :: #force_inline proc(x, z: i32) -> int {
@@ -61,6 +62,15 @@ water_cell :: #force_inline proc(x, z: i32) -> int {
 
 water_slot :: #force_inline proc(cx, cz: i32) -> int {
 	return int(cx & (WATER_SPAN - 1)) + int(cz & (WATER_SPAN - 1))*WATER_SPAN
+}
+
+// Each ring is smaller than WATER_SPAN. The two wrapping maps share
+// one texture but have separate coordinates (32 m and 128 m chunks).
+water_detail :: proc(wt: ^Water, key: Key, present: bool) {
+	i := water_slot(key.x, key.z)
+	if wt.detail[i] == u8(present) do return
+	wt.detail[i] = u8(present)
+	wt.mask_stale = true
 }
 
 water_init :: proc(wt: ^Water, dev: ^sdl.GPUDevice) {
@@ -441,7 +451,6 @@ water_update :: proc(wt: ^Water, dev: ^sdl.GPUDevice, dt: f64) {
 			break
 		}
 	}
-	if tiles_mask_dirty() do wt.mask_stale = true
 	if len(pieces) == 0 && !wt.mask_stale do return
 
 	MASK :: WATER_SPAN*WATER_SPAN
@@ -449,9 +458,8 @@ water_update :: proc(wt: ^Water, dev: ^sdl.GPUDevice, dt: f64) {
 	staging := sdl.CreateGPUTransferBuffer(dev, {usage = .UPLOAD, size = bytes + MASK})
 	mapped := cast([^]u8)sdl.MapGPUTransferBuffer(dev, staging, false)
 	if bytes > 0 do copy(mapped[:bytes], (cast([^]u8)raw_data(quads))[:bytes])
-	// Bit 7 (128): simulated level-0 water chunk; Bit 0 (1): Ready 16 m continental tile core.
-	for c, s in wt.chunks do mapped[int(bytes) + s] = 128 if c != nil && !wt.unbuilt[s] else 0
-	tiles_fill_mask(mapped[int(bytes):int(bytes) + MASK])
+	// Bit 7 selects the live solver. Bit 0 selects the local river mesh.
+	for c, s in wt.chunks do mapped[int(bytes) + s] = wt.detail[s] | (128 if c != nil && !wt.unbuilt[s] else 0)
 	sdl.UnmapGPUTransferBuffer(dev, staging)
 
 	cmd := sdl.AcquireGPUCommandBuffer(dev)

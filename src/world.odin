@@ -15,7 +15,11 @@ import sdl "vendor:sdl3"
 
 LEVELS    :: 12  // cells of 1 m to 2,048 m (524 km reach)
 RADIUS    :: 8   // chunks kept on each side of the camera, per level
-FAR_LEVEL :: 2   // cells >= 4 m render immediately from afar.odin while continental tiles stream in
+// Keep the last detailed ring wholly inside the keeper's one-tile margin.
+// Coarser rings always read the continent, never a patchwork of cached tiles.
+FAR_LEVEL :: 3
+DETAIL_CHUNK :: CHUNK << (FAR_LEVEL - 1)
+#assert(DETAIL_CHUNK == 128 && (RADIUS + 2)*DETAIL_CHUNK < TILE_CORE)
 
 Key :: struct { level, x, z: i32 }
 
@@ -43,6 +47,7 @@ Chunk :: struct {
 Job :: struct { key: Key, edits: []Edit, urgent: bool, flood: f32 }
 
 Built :: struct {
+	mainland: bool,
 	key:                Key,
 	quads, plants:      []Quad,
 	ranges:             [6][4][2]u32,
@@ -63,6 +68,8 @@ World :: struct {
 	finest:  i32,                     // the finest level any ground is near enough to need
 	sited:   [3]f64,                  // where the camera was when that was last worked out
 	started: bool,
+	tile_generation: u64,
+	waiting: bool,   // a visible chunk is waiting for its island or mainland tile
 	islands: int,                     // islands formed when the rings were last filled: a chunk over one not yet formed waits for it
 	behind:  bool,                    // the rings moved while a worker held the queue: they are filled next frame
 	backlog: int,                     // work queued, building or waiting for upload, when last counted
@@ -144,7 +151,7 @@ build :: proc(job: Job) -> (b: Built) {
 	pad := f64(32) if job.key.level == 0 else f64(TREE_REACH)
 	lo_x, lo_z := f64(job.key.x*CHUNK - 1)*cell - pad, f64(job.key.z*CHUNK - 1)*cell - pad
 	hi_x, hi_z := f64(job.key.x*CHUNK - 1 + P)*cell + pad, f64(job.key.z*CHUNK - 1 + P)*cell + pad
-	box := regions_acquire_box(lo_x, lo_z, hi_x, hi_z, job.key.level <= 7)
+	box := regions_acquire_box(lo_x, lo_z, hi_x, hi_z, job.key.level < FAR_LEVEL)
 	defer regions_release_box(&box)
 	defer if home != nil do bind(home)   // never leave thread-local pointers on a released tile slot
 
@@ -176,8 +183,10 @@ build :: proc(job: Job) -> (b: Built) {
 			}
 		}
 	} else {
-		if cf := regions_lookup(&box, f64((job.key.x*CHUNK + CHUNK/2)*s), f64((job.key.z*CHUNK + CHUNK/2)*s)); cf != nil do bind(cf)
-		else if home != nil do bind(home)
+		if cf := regions_lookup(&box, f64((job.key.x*CHUNK + CHUNK/2)*s), f64((job.key.z*CHUNK + CHUNK/2)*s)); cf != nil {
+			bind(cf)
+			b.mainland = cf.region.on_continent
+		} else if home != nil do bind(home)
 		skirt := min(2*s, 2048)
 		b.y_base = c.lo - skirt - 1
 		mesh_columns(c, s, b.y_base, &quads, &parts)
@@ -226,6 +235,10 @@ clearance :: proc(p: [3]f64) -> (clear: f64) {
 	for l in 0..<max_l {
 		step := f64(i32(CHUNK*2) << u32(l))
 		for j in -4..=4 do for i in -4..=4 {
+			// The previous grid has already measured the central 5×5,
+			// with a smaller margin. At 8 km spacing rechecking the
+			// point below the eye would invent 2 km of extra relief.
+			if l > 0 && abs(i) <= 2 && abs(j) <= 2 do continue
 			d := [2]f64{f64(i), f64(j)}*step
 			wx, wz := p.x + d.x, p.z + d.y
 			h: f32
@@ -275,28 +288,13 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 	if islands != w.islands do moved = true
 	w.islands = islands
 
-	// Stream continental 16 m tiles around the camera and smoothly upgrade overlapping afar chunks
-	// via `w.dirty` whenever a tile finishes forming (keeping the old mesh displayed until replaced).
-	tiles_update(cam.x, cam.z)
-	newly_ready := make([dynamic][2]i32, 0, 8, context.temp_allocator)
-	tiles_take_ready(&newly_ready)
-	if len(newly_ready) > 0 {
-		moved = true
-		for key, c in w.chunks {
-			if key.level > 7 || c.dirty do continue
-			s := f64(i32(CHUNK) << u32(key.level))
-			pad := s/CHUNK + TREE_REACH
-			lo_x, lo_z := f64(key.x)*s - pad, f64(key.z)*s - pad
-			hi_x, hi_z := f64(key.x + 1)*s + pad, f64(key.z + 1)*s + pad
-			for tk in newly_ready {
-				tlo_x, tlo_z := f64(tk.x)*TILE_CORE, f64(tk.y)*TILE_CORE
-				if lo_x < tlo_x + TILE_CORE && hi_x > tlo_x && lo_z < tlo_z + TILE_CORE && hi_z > tlo_z {
-					c.dirty = true
-					append(&w.dirty, key)
-					break
-				}
-			}
-		}
+	// While the local simulation catches up the parent remains visible,
+	// with its own river. Only missing children need to be queued on arrival.
+	if w.finest < FAR_LEVEL {
+		tiles_update(cam.x, cam.z)
+		generation := sync.atomic_load_explicit(&tile_pool.ready_gen, .Acquire)
+		if generation != w.tile_generation do moved = true
+		w.tile_generation = generation
 	}
 
 	if moved {
@@ -309,6 +307,7 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 			c := w.chunks[key]
 			if c.buffer != nil do sdl.ReleaseGPUBuffer(dev, c.buffer)
 			if key.level == 0 do water_unload(&w.water, dev, c)
+			if key.level == FAR_LEVEL - 1 do water_detail(&w.water, key, false)
 			if c.plant_buf != nil do sdl.ReleaseGPUBuffer(dev, c.plant_buf)
 			delete(c.plants)
 			delete(c.blocks)
@@ -322,6 +321,7 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 		// The queue: what has left the rings leaves it, and what has come into them joins it.
 		if w.behind = !sync.try_lock(&w.mutex); !w.behind {
 			w.focus = w.center
+			w.waiting = false
 			for i := len(w.pending) - 1; i >= 0; i -= 1 {
 				if !in_ring(w, w.pending[i].key, RADIUS + 1) || w.pending[i].key.level < w.finest {
 					delete(w.pending[i].edits)
@@ -332,7 +332,11 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 				for dz in -i32(RADIUS)..=RADIUS {
 					for dx in -i32(RADIUS)..=RADIUS {
 						key := Key{l, w.center[l].x + dx, w.center[l].y + dz}
-						if key in w.chunks || waits(key) do continue
+						if key in w.chunks do continue
+						if waits(key) {
+							w.waiting = true
+							continue
+						}
 						c := new(Chunk)
 						c.key = key
 						c.building = true
@@ -346,7 +350,7 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 		}
 	}
 
-	// Rebuild chunks the player has changed (or afar chunks upgrading to a newly-Ready continental tile).
+	// Rebuild chunks the player has changed.
 	// The old mesh stays up until the new one lands.
 	for i := len(w.dirty) - 1; i >= 0; i -= 1 {
 		c := w.chunks[w.dirty[i]] or_else nil
@@ -421,6 +425,7 @@ world_update :: proc(w: ^World, dev: ^sdl.GPUDevice, cam: [3]f64) {
 			c.ranges, c.y_base, c.y_lo, c.y_hi = b.ranges, b.y_base, b.y_lo, b.y_hi
 			c.blocks, c.h = b.blocks, b.h
 			c.ready, c.building = true, false
+			if b.key.level == FAR_LEVEL - 1 do water_detail(&w.water, b.key, b.mainland)
 			w.meshes += 1
 			if b.key.level == 0 {
 				// All its plants, as the generator left them clear of its water. If the simulated water
@@ -459,7 +464,7 @@ waits :: proc(key: Key) -> bool {
 // Work still queued, building or waiting for upload; at least one while a worker holds the queue.
 world_backlog :: proc(w: ^World) -> int {
 	if !sync.try_lock(&w.mutex) do return max(w.backlog, 1)
-	w.backlog = len(w.pending) + w.active + len(w.done)
+	w.backlog = len(w.pending) + w.active + len(w.done) + int(w.waiting || w.behind)
 	sync.unlock(&w.mutex)
 	return w.backlog
 }

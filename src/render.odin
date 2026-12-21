@@ -558,7 +558,6 @@ islands_upload :: proc(g: ^Gpu, flood: f32) {
 				slot.formed.falls, slot.formed.falls_count = upload(g, raw_data(r.falls), len(r.falls)*size_of(Water_Quad)), u32(len(r.falls))
 				sync.lock(&tile_pool.mu)
 				slot.gpu_ready = true
-				tile_pool.mask_dirty = true
 				sync.unlock(&tile_pool.mu)
 				uploaded += 1
 			}
@@ -1029,15 +1028,15 @@ render :: proc(g: ^Gpu, w: ^World, v: View, shot := "", video: ^Movie = nil) {
 	}
 
 	// Ready 16 m continental tile ribbons & falls (main-thread synchronized by islands_upload above).
-	if continent_world.ready {
+	if continent_world.ready && w.finest < FAR_LEVEL {
 		for &slot in tile_pool.slots {
 			if sync.atomic_load_explicit(&slot.state, .Acquire) != .Ready || !slot.gpu_ready do continue
 			tf := &slot.formed
 			if tf.ribbon == nil && tf.falls == nil do continue
 			dx := f64(tf.region.origin.x) - v.eye.x
 			dz := f64(tf.region.origin.y) - v.eye.z
-			if abs(dx) > 32_000 || abs(dz) > 32_000 do continue
-			from_eye := [4]f32{f32(dx), f32(-v.eye.y), f32(dz), 0}
+			if max(abs(dx - f64(focus.x)), abs(dz - f64(focus.z))) > TILE_CORE/2 + (RADIUS + 2)*DETAIL_CHUNK do continue
+			from_eye := [4]f32{f32(dx), f32(-v.eye.y), f32(dz), -1}
 			if tf.ribbon != nil && tf.ribbon_count > 0 {
 				sdl.BindGPUGraphicsPipeline(pass, g.river)
 				sdl.BindGPUFragmentSamplers(pass, 0, &water_bindings[0], 4)

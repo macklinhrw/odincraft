@@ -102,8 +102,8 @@ continent_world: Continent_World
 
 // ---- Coordinates & Tectonic Helpers ---------------------------------------------------------
 
-// Known-world km coordinates clamped inside the sampled 1,000 km Known window so the 24 km
-// margin around the 1,048 km macro grid continues continental crust instead of dropping to -5,000 m.
+// Extend the outermost plate sample into the 24 km margin. The shelf
+// tapers this provisional crust below sea level before drainage begins.
 known_clamped :: proc(e, s: f32) -> (k: Known_Sample, inland: f32) {
 	half := f32(WINDOW/2 - 1)
 	return known_at({clamp(e, -half, half), clamp(s, -half, half)})
@@ -143,24 +143,24 @@ continent_strike_km :: proc(e, s: f32) -> [2]f32 {
 	return {math.cos(a), math.sin(a)}
 }
 
-// Ridged multifractal in 0..1: sharp crests and branching saddles, anisotropic along strike.
-ridged_fbm :: proc(u, v, wavelength, cell: f64, octaves: int, s: u32) -> f32 {
-	sum, amp, total, weight := f32(0), f32(1), f32(0), f32(1)
-	px, pz, wl := u, v, wavelength
-	for i in 0..<octaves {
-		total += amp
-		if b := band(wl, cell); b > 0 {
-			val, _, _ := noise(px/wl, pz/wl, s + u32(i))
-			r := 1 - abs(val*2 - 1)
-			r = r*r*weight
-			weight = clamp(r*1.8, 0.15, 1)
-			sum += b*amp*r
-		}
-		amp *= 0.5
-		wl *= 0.5
-		px, pz = 0.85*px - 0.52*pz, 0.52*px + 0.85*pz
+// A changing strike must not rotate a point around the centre of the
+// continent. Blend elongated, world-fixed fields instead. Opposite strikes
+// describe the same beds. Adjacent directions overlap as a range bends.
+strike_field :: proc(x, z: f64, strike: [2]f32, wavelength: f64, seed: u32) -> f32 {
+	// Offset the directions from the cardinal axes of the drainage grid.
+	axes :: [4][2]f32{{0.951057, 0.309017}, {0.453990, 0.891007}, {-0.309017, 0.951057}, {-0.891007, 0.453990}}
+	val, weights: f32
+	for axis, i in axes {
+		d := linalg.dot(axis, strike)
+		w := max(2*d*d - 1, 0)
+		if w <= 0 do continue
+		u := (x*f64(axis.x) + z*f64(axis.y))/(wavelength*4)
+		v := (z*f64(axis.x) - x*f64(axis.y))/wavelength
+		q, _, _ := noise(u, v, seed + u32(i))
+		val += (2*q - 1)*w
+		weights += w*w
 	}
-	return sum/max(total, 1e-6)
+	return val/math.sqrt(max(weights, 0.001))
 }
 
 // Hydraulic geometry for continental rivers (uncapped Leopold-Maddock): estimated channel width (m).
@@ -284,14 +284,14 @@ macro_fill_fields :: proc(g: ^Macro_Grid, provs: []Province_Kind) {
 			c := y*n + x
 			// World-space hash using fine-grid coordinates so jitter is scale-consistent.
 			gx, gz := i32(x*scale), i32(y*scale)
-			g.jitter[c] = {hash01(gx, gz, world_seed + 5201) - 0.5, hash01(gx, gz, world_seed + 5202) - 0.5}*0.84
+			g.jitter[c] = {hash01(gx, gz, world_seed + 5201) - 0.5, hash01(gx, gz, world_seed + 5202) - 0.5}*0.46
 			at := macro_km(x, y, n)
 			p := continent_province_km(at.x, at.y)
 			if provs != nil do provs[c] = p
 			strike := macro_strike_sample(g, x, y)
 			e, lim := world_rock_erodibility(at.x, at.y, g.z[c], strike, p)
 			// Stronger multi-scale outcrop heterogeneity encourages natural valley deflection & meandering.
-			outcrop := math.exp(0.42*(hash01(gx, gz, world_seed + 5203) - 0.5))
+			outcrop := math.exp(0.24*(hash01(gx, gz, world_seed + 5203) - 0.5))
 			g.erodes[c] = e*outcrop
 			g.limit[c] = lim
 		}
@@ -380,20 +380,14 @@ macro_init_stage0 :: proc(g: ^Macro_Grid) {
 			prov := continent_province_km(at.x, at.y)
 
 			// Tectonic strike coordinates (stretched along mountain chain strike for real linear cordilleras).
-			along := wx*f64(st.x) + wz*f64(st.y)
-			across := wx*f64(-st.y) + wz*f64(st.x)
-			bend := 20_000*f64(fbm(wx, wz, 110_000, 2048, 3, world_seed + 5110))
-			r_main := ridged_fbm(along/3.0, across + bend, 34_000, 2048, 4, world_seed + 5111)
-			r_fine := ridged_fbm(along/2.0, across + bend*0.6, 12_000, 2048, 3, world_seed + 5112)
-			// Asymmetric fault-block escarpment profile across strike (steep thrust/fault scarp + dip ramp).
-			f_ph := (across + bend*0.85)/36_000.0 + 0.35*f64(fbm(wx, wz, 58_000, 2048, 2, world_seed + 5113))
-			ft := f32(f_ph - math.floor(f_ph))
-			scarp := math.pow(clamp(ft, 0, 1), 0.36)*(1 - smoothstep(0.74, 1.0, ft))
-			belt := 0.45*r_main + 0.30*r_fine + 0.25*scarp
-
-			// Orogenic intensity: strictly concentrated on actual mountain cores (~30-40% of land),
-			// leaving Coastal_Plain, low Sedimentary_Basin, and low foreland foothills genuinely
-			// quiet so flat <1° alluvial plains stand beside razor-sharp alpine ranges!
+			bx := wx + 6800*f64(fbm(wx, wz, 56_000, 2048, 3, world_seed + 5110))
+			bz := wz + 6800*f64(fbm(wx, wz, 56_000, 2048, 3, world_seed + 5128))
+			main := strike_field(bx, bz, st, 24_000, world_seed + 5150)
+			folds := strike_field(bx, bz, st, 11_000, world_seed + 5154)
+			// Shortening raises a narrow, continuous spine. The surrounding
+			// block shares its regional rise, but has less local uplift.
+			spine := smoothstep(0.57, 0.0, abs(folds + 0.36*main))
+			belt := clamp(0.12 + 0.74*spine + 0.26*main, 0, 1.15)
 			orogen := smoothstep(35.5, 44.5, thick)*0.95
 			if k.row == 4 do orogen = max(orogen, 0.78)
 			if k.front < 1e3 && abs(k.front) < 55 && k.cont do orogen = max(orogen, 0.65*(1 - abs(k.front)/55))
@@ -416,34 +410,38 @@ macro_init_stage0 :: proc(g: ^Macro_Grid) {
 			if land_mask > 0 {
 				// Zero constant rolling-hill floor on flat plains (6 m); crisp mid-scale relief in mountain belts.
 				buzzsaw := smoothstep(3500, 1700, h)
-				mountain_relief := (6 + 240*orogen)*(belt - 0.30)*land_mask*(0.40 + 0.60*buzzsaw)
-				trough_n := fbm(along/2.6, across + bend, 32_000, 2048, 3, world_seed + 5115)
+				mountain_relief := (6 + 910*orogen)*(belt - 0.36)*land_mask*(0.40 + 0.60*buzzsaw) - 0.38*max(h - 480, 0)
+				trough_n := main
 				valley_cut := 155*orogen*smoothstep(-0.10, -0.58, trough_n)*land_mask
 
 				// Active fault-controlled structural rift, foreland sag & piedmont graben lake basins
 				// (hosts genuine 1.4-2.1% continental lakes preserved by clear-water sill armoring).
 				basin := f32(0)
 				if k.cont && h > 16 {
-					bn := fbm(along/2.6, across*1.22 + bend*0.35, 66_000, 2048, 3, world_seed + 5118)
+					bn := strike_field(bx, bz, st, 38_000, world_seed + 5160)
 					rift_boost := f32(1.60) if k.row == 5 else f32(1.30) if (prov == .Sedimentary_Basin || prov == .Coastal_Plain) else f32(1.05)
 					low_fav := smoothstep(16, 65, h)*smoothstep(0.85, 0.18, orogen)
 					if bn < -0.10 {
 						b_str := smoothstep(-0.10, -0.44, bn)*low_fav*rift_boost
 						basin += 215*b_str
-						subside += 0.00038*b_str
+						subside += 0.00023*b_str
 					}
-					bn2 := fbm(along/2.4, across*1.35 + bend*0.25, 28_000, 2048, 2, world_seed + 5119)
+					bn2 := strike_field(bx, bz, st, 15_000, world_seed + 5164)
 					if bn2 < -0.19 {
 						b2_str := smoothstep(-0.19, -0.49, bn2)*smoothstep(20, 105, h)*smoothstep(0.95, 0.28, orogen)
 						basin += 185*b2_str
-						subside += 0.00030*b2_str
+						subside += 0.00020*b2_str
 					}
 				}
 				// Regime-modulated coastal sinuosity (clean natural bays & beaches without Swiss-cheese shreds).
 				coast_scale := f32(0.26) if prov == .Coastal_Plain else f32(0.65)
 				coast_band := smoothstep(-260, -20, h)*(1 - smoothstep(120, 440, h))*coast_scale
 				coast_n := 36*fbm(wx, wz, 34_000, 2048, 3, world_seed + 5120) + 10*fbm(wx, wz, 10_000, 2048, 2, world_seed + 5121)
-				h += mountain_relief - valley_cut - basin + coast_n*coast_band
+				// A lowland rift may subside below sea level. In rising
+				// terrain taper the relief into the foothills instead.
+				mountain := smoothstep(0.12, 0.38, orogen)*smoothstep(0, 90, h)
+				ridge := max(mountain_relief - valley_cut, -0.60*max(h, 0))
+				h += mountain*ridge - basin*0.72 + coast_n*coast_band
 			} else {
 				h += 80*fbm(wx, wz, 48_000, 2048, 3, world_seed + 5125)
 			}
@@ -457,7 +455,7 @@ macro_init_stage0 :: proc(g: ^Macro_Grid) {
 			g.z[c] = h
 
 			// Active-orogen uplift (0.6..1.7 mm/yr in mountain spines) vs quiescent basins/plains (~0..0.05 mm/yr).
-			oro_up := orogen*(0.00048 + 0.00084*clamp(belt, 0, 1.20))
+			oro_up := orogen*(0.00025 + 0.00125*belt)
 			plain_damp := f32(0.05) if (prov == .Coastal_Plain || (prov == .Sedimentary_Basin && orogen < 0.12)) else f32(0.25) if (orogen < 0.22) else f32(1.0)
 			u_tot := (ctx.base_up[c]*plain_damp + oro_up) - subside
 			g.uplift[c] = clamp(u_tot, -0.00046, 0.00175)
@@ -501,6 +499,27 @@ macro_init_stage0 :: proc(g: ^Macro_Grid) {
 		}
 	}
 
+	// The last 24 km on each side have no plate samples of their own. A
+	// clamped mountain there used to end in a perfectly straight cliff.
+	// Let the crust thin toward open water before drainage is routed. Vary
+	// the shelf width along strike, keeping the outer cells under the sea
+	// even beside a high range. Leave any deeper trench alone.
+	for y in 0..<n do for x in 0..<n {
+		at := macro_km(x, y, n)
+		off := f32(CONTINENT_SIDE/2000) - max(abs(at.x), abs(at.y))
+		if off >= 80 do continue
+		wx, wz := f64(at.x)*1000, f64(at.y)*1000
+		bay := fbm(wx, wz, 128_000, f64(g.d), 4, world_seed + 5144)
+		edge := 3 + 23*smoothstep(-0.32, 0.65, bay)
+		width := edge + 12 + 40*smoothstep(-0.45, 0.60, bay)
+		if off >= width do continue
+		c := y*n + x
+		shelf := smoothstep(edge, width, off)
+		floor := -180 - 2100*smoothstep(edge + 8, edge, off)
+		g.z[c] = min(g.z[c], math.lerp(floor, g.z[c], shelf))
+		g.uplift[c] *= shelf
+		g.orogen[c] *= shelf
+	}
 	macro_fill_fields(g, nil)
 }
 
@@ -743,7 +762,12 @@ macro_erode :: proc(g: ^Macro_Grid, dt: f32, deposit: bool, keep_lakes: bool) #n
 			}
 		}
 		// Stream power with m = 0.45 concavity (Whipple & Tucker 1999).
-		f := MACRO_ERODE*g.erodes[c]*sill_armor*math.pow(g.area[c], 0.45)*dt/run
+		// The first headwater cells drain only their own slopes. Incision
+		// accelerates as they join, preserving spurs between tributaries.
+		range_w := smoothstep(0.16, 0.72, g.orogen[c])
+		channel := smoothstep(1.0e6, 14e6, g.area[c])
+		k := MACRO_ERODE * (1 + range_w*(1.12*channel + 1.05*smoothstep(12e6, 95e6, g.area[c]) - 0.40))
+		f := k*g.erodes[c]*sill_armor*math.pow(g.area[c], 0.45)*dt/run
 		z_new := (lifted + f*below)/(1 + f)
 		z_new = clamp(z_new, below + 0.00012*run, below + g.limit[c]*run)
 		g.z[c] = z_new
@@ -877,11 +901,16 @@ macro_creep :: proc(g: ^Macro_Grid, coeff: f32) {
 			if g.sediment[c] > 6.0 || (g.erodes[c] > 1.35 && g.orogen[c] < 0.25) {
 				rate = min(k*1.65, 0.16)
 			} else if g.orogen[c] > 0.35 || g.erodes[c] < 0.80 {
-				rate = k*0.18*clamp(g.erodes[c], 0.25, 0.90)
+				rate = k*0.82*clamp(g.erodes[c], 0.25, 0.90)
 			} else {
 				rate = k*0.55*clamp(g.erodes[c], 0.45, 1.30)
 			}
 			lap := old[c - 1] + old[c + 1] + old[c - n] + old[c + n] - 4*old[c]
+			// Steep hillsides shed rock faster. Keep the tributary floors
+			// open instead of diffusing across them from both sides.
+			if g.orogen[c] > 0.2 && g.area[c] < 2e6 {
+				rate += 0.055*smoothstep(0.16, 0.64, abs(lap)/g.d)
+			}
 			g.z[c] = old[c] + rate*lap
 		}
 	})
@@ -1050,6 +1079,20 @@ macro_alluvial_grade :: proc(g: ^Macro_Grid, smooth_passes: int) {
 		below := f32(0) if r < 0 else g.scratch[r]
 		run := g.d if r < 0 else macro_span(g, c, int(r))
 		sl := max(g.scratch[c] - below, 0)/run
+		// The main valley broadens as tributaries join. A large river
+		// can plane down the feet of spurs even in a rising range.
+		if area_km2 > 35 && sl < 0.055 && g.orogen[c] > 0.24 {
+			width := smoothstep(35, 260, area_km2)*smoothstep(0.055, 0.010, sl)
+			for o in OFFSETS {
+				x, y := c%n + o.x, c/n + o.y
+				if x < 0 || y < 0 || x >= n || y >= n do continue
+				nb := y*n + x
+				if g.ocean[nb] || g.lake_mask[nb] || g.area[nb] > 0.25*g.area[c] do continue
+				runout := macro_step_dist(g, c, o)
+				toe := g.scratch[c] + runout*(0.36 - 0.30*width)
+				g.z[nb] = min(g.z[nb], math.lerp(g.scratch[nb], toe, 0.70*width))
+			}
+		}
 		if sl > 0.020 || g.scratch[c] > 850.0 do continue
 
 		zc := g.scratch[c]
@@ -1198,8 +1241,8 @@ macro_glaciate :: proc(g: ^Macro_Grid, passes: int) {
 				nb := ny*n + nx
 				dist := math.hypot(f32(dx), f32(dy))
 				if dist > f32(wrad) + 0.25 do continue
-				if !g.ocean[nb] && g.z[nb] <= g.z[c] + 180.0 {
-					w := 0.44*(1.0 - dist/(f32(wrad) + 0.8))
+				if !g.ocean[nb] && g.z[nb] <= g.z[c] + 180.0 + 330*smoothstep(12, 150, fl) {
+					w := (0.44 + 0.61*smoothstep(12, 150, fl))*(1.0 - dist/(f32(wrad) + 0.8))
 					dz[nb] -= scour*w
 					g.glacial[nb] += scour*w
 				}
@@ -1277,6 +1320,9 @@ macro_mark_lakes :: proc(g: ^Macro_Grid, min_depth: f32, min_km2: f32) {
 			}
 		}
 		area_km2 := f32(len(comp))*cell_km2
+		// Do not lock in single-cell pits from the initial uplift.
+		// Broad basins and scoured cirques retain their outlets.
+		if len(comp) < 4 && g.glacial[start] == 0 && g.orogen[start] > 0.45 && g.fill[start] > 300 do continue
 		if area_km2 >= min_km2 && max_d >= min_depth {
 			for c in comp do g.lake_mask[c] = true
 		}
@@ -1302,28 +1348,18 @@ macro_refine :: proc(coarse: ^Macro_Grid, provs: []Province_Kind = nil) -> ^Macr
 			e := (f32(x) + 0.5)*step_km - half_km
 			s := (f32(y) + 0.5)*step_km - half_km
 			wx, wz := f64(e)*1000, f64(s)*1000
-			// Area-preserving divergence-free curl warp bends carved inland valleys into realistic
-			// sinuous meanders & curved fold belts (matching real-Earth Hack's Law L(100 km^2) ~ 20 km
-			// and drainage density 0.135-0.155 without ever pinching valleys or shredding shorelines!).
 			u_raw := (f32(x) + 0.5)/2 - 0.5
 			v_raw := (f32(y) + 0.5)/2 - 0.5
 			cx0, cy0 := clamp(int(math.floor(u_raw)), 0, m - 2), clamp(int(math.floor(v_raw)), 0, m - 2)
 			z_probe := coarse.z[cy0*m + cx0]
-			// Calm warp along the ocean shoreline (keeps compactness ~3-5 & coast D ~1.18) while
-			// meandering inland valleys strongly across Stage 2 & Stage 3 for Real Earth Hack's Law
-			// (dd_25 >= 0.128, dd_100 >= 0.060).
-			coast_calm := 0.08 + 0.92*smoothstep(0, 120, z_probe)
-			wl1 := f64(g.d)*22.0
-			wl2 := f64(g.d)*9.2
-			_, gx1, gz1 := noise(wx/wl1, wz/wl1, world_seed + 5301 + u32(n))
-			_, gx2, gz2 := noise(wx/wl2, wz/wl2, world_seed + 5302 + u32(n))
-			du := (5.3*gz1 + 2.25*gz2)*coast_calm
-			dv := (-5.3*gx1 - 2.25*gx2)*coast_calm
-			// Taper warp gently near outer map rim so edges stay well-behaved.
-			rim := min(min(f32(x), f32(n - 1 - x)), min(f32(y), f32(n - 1 - y)))
-			rim_w := smoothstep(0, 24, rim)
-			u := u_raw + du*rim_w
-			v := v_raw + dv*rim_w
+			// Bend the inherited valleys gently. The unbounded curl of the
+			// previous warp folded the drainage back on itself.
+			calm := 0.08 + 0.92*smoothstep(0, 120, z_probe)
+			wl := f64(g.d)*13
+			du := fbm(wx, wz, wl, f64(g.d), 2, world_seed + 5301 + u32(n))
+			dv := fbm(wx, wz, wl, f64(g.d), 2, world_seed + 5303 + u32(n))
+			u := u_raw + du*1.84*calm
+			v := v_raw + dv*1.84*calm
 			x0, y0 := clamp(int(math.floor(u)), 0, m - 2), clamp(int(math.floor(v)), 0, m - 2)
 			tu, tv := clamp(u - f32(x0), 0, 1), clamp(v - f32(y0), 0, 1)
 			k := y0*m + x0
@@ -1335,21 +1371,16 @@ macro_refine :: proc(coarse: ^Macro_Grid, provs: []Province_Kind = nil) -> ^Macr
 			oro := bilerp(coarse.orogen, k, m, tu, tv)
 			sed := bilerp(coarse.sediment, k, m, tu, tv)
 			gl := bilerp(coarse.glacial, k, m, tu, tv)
-			// Crisp short-scale (1-3 km) branching ridge & spur fabric on orogenic uplands & foothills
-			// (strictly zero on flat alluvial plains, basins, deltas, and lakes -> true bimodal relief
-			// AND authentic Earth multi-scale roughness Hurst H = 0.22-0.32!).
+			// Add smaller folds along the inherited strike. Sediment
+			// buries this relief on alluvial plains.
 			if z > 0 && !coarse.lake_mask[k] {
 				plain := smoothstep(10, 1.0, sed)*smoothstep(0.10, 0.36, oro)
 				if plain > 0.005 {
 					st := macro_strike_sample(g, x, y)
-					along := wx*f64(st.x) + wz*f64(st.y)
-					across := wx*f64(-st.y) + wz*f64(st.x)
-					r1 := ridged_fbm(along/1.8, across, f64(g.d)*6.2, f64(g.d), 3, world_seed + 5308 + u32(n))
-					r2 := ridged_fbm(across/1.5, along, f64(g.d)*3.6, f64(g.d), 2, world_seed + 5312 + u32(n))
-					scale_d := g.d/512.0
-					amp := min(74.0 + z*0.18, 225.0)*plain*(0.88 + 0.12*scale_d)
-					detail := (0.50*r1 + 0.50*r2 - 0.36)*amp
-					rough := 0.015*g.d*(hash01(i32(x), i32(y), world_seed + 5305 + u32(n)) - 0.5)*plain
+					fold := strike_field(wx, wz, st, f64(g.d)*4.8, world_seed + 5308 + u32(n))
+					amp := min(58.0 + z*0.09, 155.0)*plain
+					detail := fold*amp
+					rough := 0.025*g.d*(hash01(i32(x), i32(y), world_seed + 5305 + u32(n)) - 0.5)*plain
 					z = max(z + detail + rough, 0.2)
 				}
 			}
@@ -1825,7 +1856,7 @@ continent_form :: proc() {
 	macro_compute_wave_exp(g.ocean, g.wave_exp, g.n)
 	for step in 0..<7 {
 		macro_route(g, trace = 0.00006)
-		macro_erode(g, 15_000, deposit = true, keep_lakes = true)
+		macro_erode(g, 33_000, deposit = true, keep_lakes = true)
 		if step == 2 || step == 6 do macro_creep(g, 0.018)
 		if step == 3 || step == 6 do macro_coast_retreat(g, 0.90)
 	}

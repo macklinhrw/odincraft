@@ -170,8 +170,6 @@ Tile_Pool :: struct {
 	has_focus:  bool,
 	epoch:      u64,
 	ready_gen:  u64,
-	ready_keys: [dynamic][2]i32,
-	mask_dirty: bool,
 	keeper:     ^thread.Thread,
 	quit:       bool,
 }
@@ -504,9 +502,7 @@ tiles_warm :: proc(cx, cz, radius_m: f64) -> (formed_count: int) {
 			tile_store_band_locked(j.key, j.band)
 			if j.full && j.slot_idx >= 0 {
 				sync.atomic_store_explicit(&tile_pool.slots[j.slot_idx].state, .Ready, .Release)
-				tile_pool.ready_gen += 1
-				append(&tile_pool.ready_keys, j.key)
-				tile_pool.mask_dirty = true
+				sync.atomic_add_explicit(&tile_pool.ready_gen, 1, .Release)
 				formed_count += 1
 			}
 		}
@@ -549,8 +545,7 @@ tiles_update :: proc(focus_x, focus_z: f64) {
 		} else {
 			slot.gpu_free = true
 			sync.atomic_store_explicit(&slot.state, .Retiring, .Release)
-			tile_pool.mask_dirty = true
-			tile_pool.ready_gen += 1
+			sync.atomic_add_explicit(&tile_pool.ready_gen, 1, .Release)
 		}
 	}
 	// Soft LRU cap: if more than TILE_MAX_READY tiles are kept, retire oldest outside the active ring.
@@ -563,8 +558,7 @@ tiles_update :: proc(focus_x, focus_z: f64) {
 			if max(abs(slot.key.x - ftx), abs(slot.key.y - ftz)) <= TILE_ACTIVE_R do continue
 			slot.gpu_free = true
 			sync.atomic_store_explicit(&slot.state, .Retiring, .Release)
-			tile_pool.mask_dirty = true
-			tile_pool.ready_gen += 1
+			sync.atomic_add_explicit(&tile_pool.ready_gen, 1, .Release)
 			excess -= 1
 		}
 	}
@@ -609,10 +603,8 @@ tiles_reset :: proc() {
 		free(entry, runtime.heap_allocator())
 	}
 	clear(&tile_pool.bands)
-	clear(&tile_pool.ready_keys)
 	tile_pool.has_focus = false
-	tile_pool.mask_dirty = false
-	tile_pool.ready_gen += 1
+	sync.atomic_add_explicit(&tile_pool.ready_gen, 1, .Release)
 }
 
 @(private="file")
@@ -721,9 +713,7 @@ tile_keeper_proc :: proc() {
 		sync.lock(&tile_pool.mu)
 		tile_store_band_locked(best_key, band)
 		sync.atomic_store_explicit(&tile_pool.slots[slot_idx].state, .Ready, .Release)
-		tile_pool.ready_gen += 1
-		append(&tile_pool.ready_keys, best_key)
-		tile_pool.mask_dirty = true
+		sync.atomic_add_explicit(&tile_pool.ready_gen, 1, .Release)
 		sync.unlock(&tile_pool.mu)
 	}
 }
@@ -741,31 +731,12 @@ tiles_waiting_box :: proc(lo_x, lo_z, hi_x, hi_z: f64) -> bool {
 		if max(abs(tx - tile_pool.focus.x), abs(tz - tile_pool.focus.y)) > TILE_ACTIVE_R do continue
 		if idx, ok := tile_pool.by_key[{tx, tz}]; ok {
 			st := sync.atomic_load_explicit(&tile_pool.slots[idx].state, .Acquire)
-			if st == .Forming do return true
+			if st != .Ready do return true
 			continue
 		}
 		if tile_wanted(tx, tz) do return true
 	}
 	return false
-}
-
-// Drain newly-Ready continental tile keys so `world_update` can smoothly upgrade overlapping `afar` chunks.
-tiles_take_ready :: proc(out: ^[dynamic][2]i32) {
-	if !continent_world.ready do return
-	sync.lock(&tile_pool.mu)
-	if len(tile_pool.ready_keys) > 0 {
-		append(out, ..tile_pool.ready_keys[:])
-		clear(&tile_pool.ready_keys)
-	}
-	sync.unlock(&tile_pool.mu)
-}
-
-tiles_mask_dirty :: proc() -> bool {
-	if !continent_world.ready do return false
-	sync.lock(&tile_pool.mu)
-	dirty := tile_pool.mask_dirty
-	sync.unlock(&tile_pool.mu)
-	return dirty
 }
 
 tiles_gpu_pending :: proc() -> bool {
@@ -774,24 +745,6 @@ tiles_gpu_pending :: proc() -> bool {
 		if sync.atomic_load_explicit(&slot.state, .Acquire) == .Ready && !slot.gpu_ready do return true
 	}
 	return false
-}
-
-// OR bit 0 (0x01) into the 32×32 water mask at `(tx & 15) + (tz & 15)*WATER_SPAN` for every Ready
-// continental tile whose GPU ribbon is active, so `fs_water` discards coarse `continent_ribbon`
-// fragments inside Ready 16 m tiles with pixel-exact handoff and zero double-water z-fighting.
-tiles_fill_mask :: proc(mask: []u8) {
-	if !continent_world.ready do return
-	sync.lock(&tile_pool.mu)
-	for &slot in tile_pool.slots {
-		if sync.atomic_load_explicit(&slot.state, .Acquire) == .Ready && slot.gpu_ready {
-			if tile_pool.has_focus && max(abs(slot.key.x - tile_pool.focus.x), abs(slot.key.y - tile_pool.focus.y)) >= 8 do continue
-			ix := int(slot.key.x & 15)
-			iz := int(slot.key.y & 15)
-			mask[ix + iz*WATER_SPAN] |= 1
-		}
-	}
-	tile_pool.mask_dirty = false
-	sync.unlock(&tile_pool.mu)
 }
 
 // Islands waiting to be formed, nearest the start first, the next one to take, and whether play has begun.

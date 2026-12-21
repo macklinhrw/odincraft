@@ -89,7 +89,7 @@ light_at_chunk_edge :: proc(t: ^testing.T) {
 		if q.mat == .Gravel && q.info & 7 == 2 {
 			top = true
 			testing.expect_value(t, q.slope, c.slope[k])
-			testing.expect_value(t, q.growth, u16(11))
+			testing.expect_value(t, q.growth, u16(11 | PEBBLE_FACE))
 			testing.expect_value(t, q.info >> CROWN_SHIFT, u16(5))
 			testing.expect(t, q.info & WET_FACE != 0 && q.info & LEAF_FACE == 0)
 		}
