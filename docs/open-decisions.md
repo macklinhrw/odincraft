@@ -6,6 +6,13 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
+**2026-12-20, high slopes at the valley rim** (engineering choices for visual review)
+
+- Preserve the lower ice cut. At the rim give oversteepened rock a separate slope back toward the divide. Let the existing fractures and drainage grooves interrupt it, and keep the rock below a projecting cliff intact.
+- Measure the two sides from 800 to 1,200 m and the next 400 m separately. Keep the earlier transects. Compare with a deeper Alpine valley because only three of the Yosemite walls reached 1,200 m.
+- Use the weaker of the two trial cuts. Keep the original reach of the ice at 1,840 m. Above the cliff allow broken rock to fall back to 2,750 m from the valley axis. Carry the wall's joints, inclined shelves and grooves through the new surface. Let resistant ribs stand out between them.
+- Light the two-metre rock steps more like the slope they sample. Keep individual blocks at one metre and check the recurring dark stripes from a fixed camera separately from the shape of the ground.
+
 **2026-12-20, upper cliffs of the glacial valleys** (engineering choices for visual review)
 
 - Measure the two walls separately on the same 21 valley sections. Compare the 400–800 m slopes with Yosemite and check the next 400 m and the combined climb for a displaced cliff.

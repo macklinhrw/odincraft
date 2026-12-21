@@ -308,7 +308,9 @@ vertex TerrainV vs_terrain(QuadIn q [[stage_in]], uint vid [[vertex_id]],
     float3 G = float3(g.x, sqrt(max(1.0 - dot(g, g), 0.0)), g.y);
     uint mat = (o.info >> 8u) & 0xFFFFu;
     bool outcrop = mat >= uint(f.outcrop.z) && mat <= uint(f.outcrop.w);
-    float far_n = smoothstep(2.0, outcrop ? 4.0 : 12.0, d.origin.w);
+    // At two metres a rock face can span hundreds of steps. Keep
+    // some block light here and the full near treatment at one metre.
+    float far_n = outcrop ? smoothstep(1.0, 2.3, d.origin.w) : smoothstep(2.0, 12.0, d.origin.w);
     o.soft = packed == 0u || k.mark == 1u ? N : normalize(N * (1.0 - far_n) + G);
     return o;
 }
@@ -526,7 +528,7 @@ fragment float4 fs_terrain(TerrainV in [[stage_in]], constant Frame &f [[buffer(
     bool turned = dot(N, sun) <= 0.0;
     // On distant outcrops even a sunward tread can lie behind
     // the next block. Probe clear of the step on the smoothed slope.
-    float offset = turned ? 1.5 : (outcrop ? 0.75 * smoothstep(2.0, 5.0, in.cell) : 0.0);
+    float offset = turned ? 1.5 : (outcrop ? 0.75 * smoothstep(1.0, 2.0, in.cell) : 0.0);
     float3 probe = in.rel + in.soft * (offset * in.cell);
     float shade = cloud_shade(in.rel, f, lifted, smp);   // under a cloud the sky round the sun is dimmed too
     // A low sun seen through the outermost block of a crown. Probe
@@ -538,7 +540,7 @@ fragment float4 fs_terrain(TerrainV in [[stage_in]], constant Frame &f [[buffer(
     }
     float lit = ndl > 0.0 && outside ? shadow_at(probe, through ? sun : turned ? in.soft : N, f, shadow_map, shadow_smp, false) * shade : 0.0;   // only a leaf is seen from inside, and the inside of a crown is in its own shade
     float ao = mix(0.5, 1.0, in.ao);
-    ao = mix(ao, 1.0, 0.83 * smoothstep(2.0, outcrop ? 6.0 : 16.0, in.cell));
+    ao = mix(ao, 1.0, 0.83 * (outcrop ? smoothstep(1.0, 2.5, in.cell) : smoothstep(2.0, 16.0, in.cell)));
     float sky = 1.0 - float((in.info >> 4u) & 15u) / 15.0;   // the share of the sky a face under a roof sees (mesh.odin); far off, of the sunlight too
     sky = open_sky(sky, lighting >> 2u, in.rel, f);
     float3 col = albedo * (f.sunlight.xyz * ndl * lit * mix(1.0, ao, 0.45) * (in.cell > 1.0 ? sky : 1.0) + sky_ambient(in.soft, f) * ao * sky * mix(0.7, 1.0, shade));

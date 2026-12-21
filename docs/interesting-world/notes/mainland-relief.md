@@ -159,3 +159,51 @@ build/odincraft --fly --near=0 --size=1440x810 --pos=152710,1435,-712918 --look=
 All 32 tests passed, including the new checks on the lip, shoulder and ledges. The starting island and 512 m continent maps matched `5008062` byte for byte, and the four 64 m survey windows each reproduced on a second run. The extended survey reproduced all earlier columns on the old grids and handled a synthetic section where only one wall reached 1,200 m.
 
 The same 1.2 km flight as above on Linux offscreen Vulkan on the RTX 3090 gave an 8.33 ms median on both builds. The 99th percentile was 25.00 ms before and 16.67 ms after. The revised build still exceeded 12.5 ms on 21 of 937 measured frames, with a worst interval of 41.67 ms. One run per build cannot establish a performance gain.
+
+## Higher slopes at the rim
+
+The steep band above the new shoulder came partly from the end of the valley cut. In the northern valley, between x = 152340 and 152404 near z = −712500, the ground climbed 234 m in one 64 m interval. The ice had to give way to the full height of the uncut hillside by 1,840 m from the centre line.
+
+The glacier still stops cutting there. Higher up, a second slope represents the rock left after the wall retreats. It rises at a grade of 0.8 behind the shoulder. Only rock above that slope can be removed. The cut takes up to 48% of the excess on a resistant rib and 75% on broken rock. It fades away by 2,750 m from the valley axis and closes around the ends of each reach. The same grooves and dipping joint planes pass through the upper face. Shorter fractures divide the high ribs where the grid can resolve them. The original 234 m climb now measures 104 m. The strongest trial lowered one point in the northern window by 571 m and left little of the near ridge. The final version lowers at most 443 m in that window.
+
+At two and four metres, a narrow shelf sampled along the grid axes alone can leave a dotted line of shading. For rock, include diagonal neighbours in the slope used for light. Start the transition to slope lighting on the two-metre outcrops. The one-metre lighting and the shape of individual blocks are unchanged by these lighting adjustments. Some thin lines remain in the close views.
+
+### Comparing the two sides
+
+The [description of the glacial terraces at Lauterbrunnen](https://www.jungfrau.ch/en-gb/lauterbrunnen-valley-made-by-glaciers/) and [Strunden et al. on observed rockfall](https://agupubs.onlinelibrary.wiley.com/doi/full/10.1002/2014JF003274) informed the choice of a second, deeper reference valley. The cut approximates a shape. It does not calculate a rate of retreat. Heights come from the [same terrain survey](../../../tools/README.md#alpine-terrain-at-64-m) as Yosemite.
+
+Median angle from horizontal, with the number of wall sections reaching the upper contour in parentheses. Each valley has 21 sections and two walls.
+
+| Height above bed | Northern valley before | Northern valley after | Lauterbrunnen |
+| --- | ---: | ---: | ---: |
+| 400–800 m | 42.7° (42) | 41.7° (42) | 51.9° (40) |
+| 800–1,200 m, west | 64.0° (21) | 53.1° (21) | 14.2° (21) |
+| 800–1,200 m, east | 29.5° (18) | 29.5° (18) | 51.7° (14) |
+| 1,200–1,600 m | 57.3° (19) | 48.9° (15) | 27.8° (9) |
+
+The Swiss west wall gives way to a much broader terrace. The steeper side of the game valley is the west. All 15 game walls that still reach 1,600 m are on that side. Comparing only those same 15 sections gives the same pair of medians in the last row. All 21 game widths at 400 m stayed the same. The median width 50 m above the bed stayed at 880 m.
+
+The highest point in each of the four game windows stayed unchanged. In the north the share of land more than 20 m below a spill path moved from 0.172% to 0.174%. The other three windows agreed to three decimal places. The four final height grids reproduced byte for byte. The survey also reproduced the old columns on the parent grids and handled a synthetic section where only one side reached 1,600 m.
+
+### Cameras along the rim
+
+Seed 7 on Linux, using the same valley as the west face cameras above.
+
+```sh
+build/odincraft --fly --near=0 --size=1440x810 --pos=152550,2020,-712108 --look=332,-1 --hour=8.36 --weather=0.15,3180 --shot=out/rim.png
+build/odincraft --fly --near=0 --size=1440x810 --pos=152711,2330,-711955 --look=332,-12 --hour=8.25 --weather=0.2,3330 --shot=out/crest.png
+```
+
+### Checks after the rim changed
+
+All 33 tests passed on Linux, including the new checks for high ribs, grooves and the extent of the cut. The starting island and the 512 m continent maps matched `f551462` byte for byte. The sampled tile borders had no hollows deeper than 2 m and no spurious river mouths.
+
+Offscreen Vulkan on the RTX 3090 gave an 8.33 ms median on each route. All exceeded the 12.5 ms frame target. The valley flights cover the same 1.2 km as the earlier checks. The revised flight had fewer slow frames and a longer worst interval in this pair of runs. One pass per build cannot establish a speed change.
+
+| Route | Frames over 12.5 ms | 99th percentile | Worst |
+| --- | ---: | ---: | ---: |
+| Forest | 183 / 1,288 | 33.30 ms | 90.21 ms |
+| Cloud | 27 / 927 | 17.52 ms | 61.78 ms |
+| Cut from above | 211 / 1,236 | 33.31 ms | 106.32 ms |
+| Valley before | 30 / 917 | 19.03 ms | 41.67 ms |
+| Valley after | 16 / 937 | 16.66 ms | 56.73 ms |

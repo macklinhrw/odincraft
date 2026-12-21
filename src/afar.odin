@@ -291,7 +291,8 @@ Ice_Node :: struct {
 	bed, strength, width: f32,
 }
 Ice_Reach :: struct { a, b: Ice_Node }
-ICE_RADIUS :: 1840
+ICE_WALL_RADIUS :: 1840
+ICE_RADIUS :: 2750
 
 index_ice :: proc(fr: ^Far_Rivers, w: ^Continent_World) {
 	clear(&fr.ice)

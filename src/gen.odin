@@ -844,6 +844,15 @@ gen_columns :: proc(level, cx, cz: i32, c: ^Columns, flood: f32 = 0, held_box: ^
 			if s < 64 && c.under[k].roof < 1e8 && c.top[k] > c.ground[k] do continue
 			gx := (heights[k + 1] - heights[k - 1])/f32(2*s)
 			gz := (heights[k + P] - heights[k - P])/f32(2*s)
+			// On the first two coarser rock levels a ledge can span
+			// just one column. Include diagonal neighbours (Sobel)
+			// so its lighting follows the ledge across the steps.
+			if s >= 2 && s <= 4 && MATERIALS[c.mat[k]].strength > 0 {
+				a := heights[k + P + 1] - heights[k - P - 1]
+				b := heights[k + P - 1] - heights[k - P + 1]
+				gx = 0.5*gx + (a - b)/f32(8*s)
+				gz = 0.5*gz + (a + b)/f32(8*s)
+			}
 			inv := 127/math.sqrt(gx*gx + gz*gz + 1)
 			c.slope[k] = {u8(128 - gx*inv), u8(128 - gz*inv)}
 		}

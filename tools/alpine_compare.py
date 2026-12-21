@@ -24,6 +24,7 @@ EARTH = {
     "montblanc": (45.87, 6.90),
     "cook": (-43.64, 170.18),
     "yosemite": (37.74, -119.59),
+    "lauterbrunnen": (46.563, 7.901),
 }
 # Fixed game coordinates in metres on seed 7, Linux x86-64.
 GAME = {
@@ -107,12 +108,18 @@ def valley_widths(h, name):
     elif name == "yosemite":
         angle = np.deg2rad(99)
         x, z = np.broadcast_arrays(along + across * np.cos(angle), across * np.sin(angle))
+    elif name == "lauterbrunnen":
+        # Follow the valley 17 degrees west of south. The bed at
+        # mid-transect lies 350 m east of the window centre.
+        angle = np.deg2rad(17)
+        x = across * np.cos(angle) - along * np.sin(angle) + 350
+        z = across * np.sin(angle) + along * np.cos(angle)
     else:
         raise ValueError(name)
     sections = map_coordinates(h, (N - 1) / 2 + np.array([z, x]) / CELL, order=1)
     # The last band checks whether a gentler shoulder merely moves the
     # steepest part of a wall uphill. Some valleys end below that contour.
-    rises = (15, 50, 150, 400, 800, 1200)
+    rises = (15, 50, 150, 400, 800, 1200, 1600)
     for offset, line in zip(along[:, 0], sections):
         # A tributary beyond the nearest divide may be lower.
         bed = np.argmin(np.where(abs(across[0]) <= 560, line, np.inf))
@@ -164,7 +171,7 @@ def main():
             h = np.fromfile(path, dtype="f").reshape(N, N)
         relief(h).save(args.output / (name + ".png"))
         rows.append({"window": name, **measure(h, lib)})
-        if name in ("yosemite", "north"):
+        if name in ("yosemite", "lauterbrunnen", "north"):
             widths.extend(valley_widths(h, name))
     with (args.output / "valleys.csv").open("w", newline="") as out:
         writer = csv.DictWriter(out, fieldnames=widths[0])

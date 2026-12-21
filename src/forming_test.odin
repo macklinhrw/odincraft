@@ -376,6 +376,35 @@ upper_cliff_retreat_and_shelves :: proc(t: ^testing.T) {
 }
 
 @(test)
+ice_rim_breaks_back_above_the_wall :: proc(t: ^testing.T) {
+	reach := Ice_Reach{{{0, 0}, 810, 1, 350}, {{0, 500}, 790, 1, 350}}
+	worn := Valley_Wall{apron = 190, weathered = 1}
+	rib := worn
+	rib.spur = 75
+	// A high rib changes neither the valley floor nor the lower wall.
+	for x in ([3]f32{0, 480, 740}) {
+		p := [2]f32{x, 250}
+		testing.expect_value(t, ice_section(reach, p, worn, 2900), ice_section(reach, p, rib, 2900))
+	}
+	// Past the direct ice cut, the hillside still climbs. A groove
+	// crosses the rim lower than the rock to either side.
+	p := [2]f32{ICE_WALL_RADIUS, 250}
+	rim := ice_section(reach, p, worn, 2900)
+	higher := ice_section(reach, {1900, 250}, worn, 2900)
+	testing.expect(t, rim > 1600 && higher > rim && higher - rim < 60)
+	testing.expect(t, rim < ice_section(reach, p, rib, 2900) && ice_section(reach, p, rib, 2900) < 2900)
+	groove := worn
+	groove.gully = 40
+	testing.expect(t, ice_section(reach, p, groove, 2900) < rim)
+	// Leave lower terrain, the end of the valley and distant ridges alone.
+	testing.expect_value(t, ice_section(reach, p, worn, 1500), f32(1500))
+	testing.expect_value(t, ice_section(reach, {0, 2400}, worn, 2900), f32(2900))
+	testing.expect_value(t, ice_section(reach, {ICE_RADIUS, 250}, worn, 2900), f32(2900))
+	reach.a.strength, reach.b.strength = 0, 0
+	testing.expect_value(t, ice_section(reach, p, worn, 2900), f32(2900))
+}
+
+@(test)
 major_joints_cross_slate_and_fade_with_distance :: proc(t: ^testing.T) {
 	deepest := f32(0)
 	for i in 0..<128 {
