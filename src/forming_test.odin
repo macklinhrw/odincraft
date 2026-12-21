@@ -37,6 +37,7 @@ land_hash :: proc() -> u64 {
 	h ~= hash.fnv64a(slice.to_bytes(land.grid.weathered))
 	h ~= hash.fnv64a(slice.to_bytes(land.table))
 	h ~= hash.fnv64a(slice.to_bytes(land.soil))
+	if len(land.talus) > 0 do h ~= hash.fnv64a(slice.to_bytes(land.talus))
 	h ~= hash.fnv64a(slice.to_bytes(land.hydro))
 	for &s in rivers.segments do if s.moved {
 		h = h*16777619 ~ hash.fnv64a(slice.to_bytes(s.old_a[:]))
@@ -287,17 +288,54 @@ continent_macro_hash :: proc() -> u64 {
 ice_leaves_a_graded_floor_and_steepens_the_walls :: proc(t: ^testing.T) {
 	reach := Ice_Reach{{{0, 0}, 810, 1, 350}, {{0, 500}, 790, 1, 350}}
 	// A lateral fracture can move the wall without moving the channel.
-	testing.expect_value(t, ice_section(reach, {0, 250}, 80, 2000), f32(800))
-	testing.expect_value(t, ice_section(reach, {0, 250}, -80, 2000), f32(800))
-	testing.expect_value(t, ice_section(reach, {0, 250}, 0, 710), f32(710))
-	testing.expect_value(t, ice_section(reach, {ICE_RADIUS, 250}, 0, 5000), f32(5000))
-	foot := ice_section(reach, {300, 250}, 0, 2000)
-	mid := ice_section(reach, {500, 250}, 0, 2000)
-	high := ice_section(reach, {700, 250}, 0, 2000)
+	testing.expect_value(t, ice_section(reach, {0, 250}, {retreat = 80}, 2000), f32(800))
+	testing.expect_value(t, ice_section(reach, {0, 250}, {retreat = -80}, 2000), f32(800))
+	testing.expect_value(t, ice_section(reach, {0, 250}, {}, 710), f32(710))
+	testing.expect_value(t, ice_section(reach, {ICE_RADIUS, 250}, {}, 5000), f32(5000))
+	foot := ice_section(reach, {300, 250}, {}, 2000)
+	mid := ice_section(reach, {500, 250}, {}, 2000)
+	high := ice_section(reach, {700, 250}, {}, 2000)
 	testing.expect(t, foot < 810 && mid > foot + 80 && high - mid > 2*(mid - foot))
-	testing.expect(t, ice_section(reach, {500, 250}, 60, 2000) < mid)
+	testing.expect(t, ice_section(reach, {500, 250}, {retreat = 60}, 2000) < mid)
 	reach.a.strength, reach.b.strength = 0, 0
-	testing.expect_value(t, ice_section(reach, {0, 250}, 0, 2000), f32(2000))
+	testing.expect_value(t, ice_section(reach, {0, 250}, {}, 2000), f32(2000))
+}
+
+@(test)
+talus_below_glacial_walls :: proc(t: ^testing.T) {
+	reach := Ice_Reach{{{0, 0}, 810, 1, 350}, {{0, 500}, 790, 1, 350}}
+	rock := Valley_Wall{apron = 300}
+	foot := ice_section(reach, {400, 250}, rock, 2500)
+	mid := ice_section(reach, {500, 250}, rock, 2500)
+	testing.expect(t, abs((mid - foot)/100 - REPOSE) < 0.001)
+	// The face keeps its gradient above the bend, before it merges into the ridge.
+	lo := ice_section(reach, {850, 250}, rock, 2500)
+	hi := ice_section(reach, {950, 250}, rock, 2500)
+	top := ice_section(reach, {1050, 250}, rock, 2500)
+	testing.expect(t, abs((top - hi) - (hi - lo)) < 0.001 && hi - lo > 100 && hi - lo < 140)
+	// A chute brings rubble to the apron and stops short of the floor.
+	bare, fan: f32
+	spur := ice_section(reach, {620, 250}, rock, 2500, &bare)
+	rock.gully = 48
+	chute := ice_section(reach, {620, 250}, rock, 2500, &fan)
+	testing.expect(t, chute < spur - 30 && fan > bare && bare > 0)
+	testing.expect_value(t, ice_section(reach, {400, 250}, rock, 2500), foot)
+	for x in ([4]f32{0, 350, 920, ICE_RADIUS}) {
+		fan = 1
+		_ = ice_section(reach, {x, 250}, rock, 2500, &fan)
+		testing.expect_value(t, fan, f32(0))
+	}
+	testing.expect_value(t, ice_section(reach, {620, 250}, rock, 710, &fan), f32(710))
+	testing.expect_value(t, fan, f32(0))
+	for grade in ([2]f32{0.1, 1.5}) {
+		testing.expect_value(t, talus_depth(100, 80, 1, 1, grade), f32(0))
+	}
+	testing.expect(t, talus_depth(100, 80, 1, 1, REPOSE) > 0)
+	p := Point{}
+	p.steep = 1
+	testing.expect(t, FIELDS[.Too_Steep].at(&p) < 0)
+	p.rockfall = 0.6
+	testing.expect(t, FIELDS[.Too_Steep].at(&p) > 0)
 }
 
 @(test)
@@ -501,7 +539,7 @@ tile_formed_bytes :: proc(f: ^Formed) -> int {
 		total += len(g.block) + len(g.bodies)*size_of(Grid_Body) + len(g.lake_floor)*size_of(f32) + len(g.order)*size_of(i32) + len(g.inflows)*size_of(Tile_Inflow)
 	}
 	for l in 1..<len(f.land.z) do total += len(f.land.z[l])*size_of(f32)
-	for sl in ([?][]f32{f.land.slope, f.land.wet, f.land.live, f.land.belt, f.land.belt_rise, f.land.facing, f.land.hump, f.land.inland, f.land.sun, f.land.exposed, f.land.above, f.land.table, f.land.soil, f.land.age, f.land.valley, f.land.slid, f.land.swell, f.land.surf, f.land.supply, f.land.lifted, f.land.rain, f.land.flow}) {
+	for sl in ([?][]f32{f.land.slope, f.land.wet, f.land.live, f.land.belt, f.land.belt_rise, f.land.facing, f.land.hump, f.land.inland, f.land.sun, f.land.exposed, f.land.above, f.land.table, f.land.soil, f.land.age, f.land.valley, f.land.talus, f.land.slid, f.land.swell, f.land.surf, f.land.supply, f.land.lifted, f.land.rain, f.land.flow}) {
 		total += len(sl)*size_of(f32)
 	}
 	total += (len(f.land.flora) + len(f.land.community) + len(f.land.lake))
@@ -920,6 +958,7 @@ continent_tile_seams_and_determinism :: proc(t: ^testing.T) {
 		bound(&tiles_a[i])
 		n2 := land.n*land.n
 		testing.expect_value(t, len(land.valley), n2)
+		testing.expect(t, len(land.talus) == 0 || len(land.talus) == n2)
 		testing.expect_value(t, len(land.slope), n2)
 	}
 	ocean_f := new(Formed)

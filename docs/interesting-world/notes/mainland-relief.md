@@ -86,3 +86,39 @@ A separate flight over 1.2 km of the northern valley gave an 8.33 ms median on b
 ```sh
 build/odincraft --fly --size=1440x810 --near=0 --pos=153480,1610,-711930 --look=11,-8 --hour=7.95 --weather=0.06 --speed=120 --bench=10
 ```
+
+## Middle slopes
+
+The west wall in `c3ef4fb` rose almost straight out of the valley. The [Yosemite geology exhibits](https://www.nps.gov/yose/learn/nature/geology-exhibits.htm) show fallen rock at the feet of cliffs. In the game a spur now has a short apron and a fractured wall can have a long one. Its starting grade is the same as the rubble below a ledge, about 34°. A curved section joins it to a steeper face. Continuing along the tangent keeps the middle of the wall from turning into another cliff farther up.
+
+The drainage grooves on the uncut hillside also cut the wall. They fade out on the lower apron. Where the ice cut exposes a wall, loose stone from the local beds spreads farther below the grooves. More ground keeps its soil in the gaps. The resulting scree is a surface estimate. The model does not track the volume of rock transported down each chute.
+
+### Angles of the two walls
+
+Take the first crossing of each contour on each side of a section. Subtract the distances of two crossings on the same side and use that run with the height difference to get the angle from horizontal. The [survey](../../../tools/README.md#alpine-terrain-at-64-m) uses the same 21 sections and 64 m grids as above. Each cell below gives the median and, in parentheses, the 25th and 75th percentiles for the two sides pooled. There are 42 measurements per band, except for 40 in Yosemite's highest band.
+
+| Height over the bed | Original wall | Revised wall | Yosemite |
+| --- | ---: | ---: | ---: |
+| 50–150 m | 44.8° (39.8–48.6°) | 34.0° (28.3–38.3°) | 37.4° (25.2–42.3°) |
+| 150–400 m | 56.3° (49.6–62.7°) | 39.7° (31.9–49.7°) | 42.1° (31.1–51.5°) |
+| 400–800 m | 49.8° (38.9–64.9°) | 46.8° (35.0–57.5°) | 36.5° (29.2–52.5°) |
+
+The middle band is much closer to the reference. The upper slopes are still steeper and the valley is narrower. Median widths at 15, 50, 150, 400 and 800 m are now 720, 880, 1,200, 1,680 and 2,672 m. The 50 to 800 m width ratio is 33%. At 50 m the difference from the last build is one 16 m sample. Across all four game windows the fraction of terrain enclosed in hollows deeper than 20 m changed by less than 0.01 percentage point in each.
+
+### Repeat the views
+
+Use seed 7 on Linux. The first two cameras keep their altitude as the wall retreats. The last follows the ground. Distant rock now uses the hillside normal sooner for lighting and samples shadows above the block steps. At 1 and 2 m per block the original face lighting remains.
+
+```sh
+build/odincraft --fly --near=0 --size=1440x810 --pos=153369,993,-712807 --look=331,5 --hour=8.9 --weather=0.18,3270 --shot=out/west.png
+build/odincraft --fly --near=0 --size=1440x810 --pos=153480,1610,-711930 --look=11,-8 --hour=7.95 --weather=0.06 --shot=out/valley.png
+build/odincraft --fly --near=0 --size=1440x810 --above=153035,88,-712970 --look=354,0 --hour=8.48 --weather=0.1,3350 --shot=out/falls.png
+```
+
+### Checks after the middle slopes changed
+
+All 31 tests passed. The tile test kept its river crossing, with a 0.010 m difference in stage, and found no closed hollows deeper than 2 m along the sampled tile boundaries after stitching. The starting island and continent maps matched `c3ef4fb` byte for byte. The survey reproduced the old widths on the old grids. A synthetic valley with a 1 in 1 slope and a 1 in 2 slope gave 45° and 26.57°. Removing an upper crossing left the opposite wall's angle intact.
+
+On Linux offscreen Vulkan on the RTX 3090, median frame intervals were 8.33 ms on all three standard routes. Worst intervals were 100.10 ms over forest, 58.45 ms through cloud and 88.54 ms over the moving cut. All three missed the 12.5 ms target.
+
+The first flight up the valley peaked at 84.60 ms. Running the old and new builds back to back on the same route gave medians of 8.33 ms, 99th percentiles of 16.10 and 17.06 ms and worst intervals of 33.50 and 40.00 ms respectively. The old build missed the target on 20 of 938 frames and the new build on 21 of 934. The different visible terrain and the variation between runs limit the comparison.

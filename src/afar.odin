@@ -291,7 +291,7 @@ Ice_Node :: struct {
 	bed, strength, width: f32,
 }
 Ice_Reach :: struct { a, b: Ice_Node }
-ICE_RADIUS :: 1360
+ICE_RADIUS :: 1840
 
 index_ice :: proc(fr: ^Far_Rivers, w: ^Continent_World) {
 	clear(&fr.ice)
@@ -536,6 +536,15 @@ alpine_relief :: proc(wx, wz, cell: f64, exposure: f32) -> f32 {
 	return exposure*(0.60*dh + 0.40*(math.sqrt(dh*dh + 14400) - 120))*band(1000, cell)
 }
 
+// Use one drainage pattern on the surveyed hillside and its cut faces.
+flank_gully :: #force_inline proc(wx, wz: f64, fall: [2]f32) -> f32 {
+	return abs(strike_field(wx, wz, fall, 245, world_seed + 6130))
+}
+
+flank_rill :: #force_inline proc(wx, wz: f64, fall: [2]f32) -> f32 {
+	return abs(strike_field(wx, wz, fall, 76, world_seed + 6620))
+}
+
 // Bimodal province-driven micro-relief below the 512 m macro cell size, fading smoothly to 0
 // by `cell >= 512` so distant terrain matches the average of nearer terrain (ADR 0001).
 // Alluvial plains, piedmont fans, deltas and flat playas stay razor-flat (~0 m), while slopes
@@ -632,14 +641,14 @@ continental_relief :: proc(wx, wz, cell: f64, h, slope, sed: f32, prov: Province
 	if grade > 0.07 && h > 65 && b1 > 0 {
 		fall := gradient/grade
 		high := smoothstep(65, 360, h)*smoothstep(0.07, 0.26, grade)
-		gully := strike_field(wx, wz, fall, 245, world_seed + 6130)
+		gully := flank_gully(wx, wz, fall)
 		depth := min(82*grade, 64)*high*plain_keep*band(350, cell)
-		relief += depth*(1.6*min(abs(gully), 0.94) - 0.65)
+		relief += depth*(1.6*min(gully, 0.94) - 0.65)
 		// The steeper ribs above the ice line retain their smaller
 		// channels where the fine relief of a plain would die out.
 		if w := band(106, cell)*smoothstep(0.34, 0.86, grade)*exposure; w > 0 {
-			rill := strike_field(wx, wz, fall, 76, world_seed + 6620)
-			alpine += w*(depth*(min(abs(gully), 1) - 0.47) + 29*(min(abs(rill), 1) - 0.41))
+			rill := flank_rill(wx, wz, fall)
+			alpine += w*(depth*(min(gully, 1) - 0.47) + 29*(min(rill, 1) - 0.41))
 		}
 	}
 	return alpine + relief*(1 - 0.76*exposure)
@@ -882,6 +891,7 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 	// Smooth curved lake shoreline + bimodal province-driven sub-512 m relief + 4-neighbor exact gradient.
 	is_lake := lake_level > NO_LAKE*0.5 && h < lake_level
 	gx, gz := gradient.x, gradient.y
+	talus: f32
 	curv := curv_macro
 	if !is_lake && h > 0 && cell < f64(CONTINENT_CELL) {
 		river_damp := smoothstep(eff_half*0.85, terrace_outer, rdist) if near_riv else f32(1)
@@ -899,7 +909,7 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 		gx += (fr_x1 - fr_x0)/f32(2*dstep)
 		gz += (fr_z1 - fr_z0)/f32(2*dstep)
 		face := [2]f32{gx, gz}
-		h = valley_section(at, h + fr_c, cell, &face)
+		h = valley_section(at, h + fr_c, cell, &face, &talus)
 		gx, gz = face.x, face.y
 		curv_micro := clamp((0.25*(fr_x0 + fr_x1 + fr_z0 + fr_z1) - fr_c)/max(f32(dstep)*0.22, 6.0), -1, 1)
 		curv = clamp(curv_macro + 0.72*curv_micro, -1, 1)
@@ -1058,6 +1068,8 @@ far_column :: proc(wx, wz, cell: f64, level: i32, c: ^Columns, k: i32) -> f32 {
 		m = sand if h < 2.2 else .Dune
 
 	// True 3D exposed bedrock cliffs, escarpments, mesa walls & scree aprons.
+	case talus > 0 && talus_depth(wx, wz, cell, talus, local_steep) > 0:
+		m = scree
 	case rock_cliff:
 		m = .Red_Sandstone if (ev.aridity < 0.28 && prov == .Sedimentary_Basin) else rock
 	case scree_slope:

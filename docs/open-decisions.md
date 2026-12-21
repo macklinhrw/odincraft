@@ -6,6 +6,16 @@ Background: `ideas.md` (the destination) and `lessons.md` (why earlier attempts 
 
 ## Decided
 
+**2026-12-20, middle slopes of the glacial valleys** (engineering choices for visual review)
+
+- A continuous grass stripe appeared where the slope became too steep for loose stone but could still hold soil. Let repeated rockfall strip soil from that band and concentrate the loose stone nearer the heads of fans.
+- Give the apron the same angle of rest as fallen blocks on ledges. Keep the loose rock on the wall that actually wins the cut, concentrated below gullies, leaving patches of the local grass and wood on stable ground. Let the local beds supply the stone.
+- Check slope lighting against the same geometry. Distant stone treads and risers should read as one hillside, while the closest blocks keep their individual faces.
+- Measure each wall separately between 150 and 400 m above its own local bed, on the same 21 sections as the previous review. Compare the spread of the angles as well as the median. Keep the low floor and check the steeper shoulders separately.
+- Measure the shoulder from 400 to 800 m above the bed as a guard against simply moving the steep band uphill. Let the steepening wall meet a tangent and blend it back into the surveyed hillside over a wider distance.
+- Carry the existing drainage grooves down the surveyed fall line across a cut wall. Let their smaller branches fade into the rock apron. Keep the floor level and keep steep walls between the gullies.
+- Give fallen rock a sloping apron of variable length below the cliff. Keep short aprons on resistant spurs and let them run farther beneath broken rock. Read the same profile at walking and flying scales, keeping the existing limits on stream and floodplain cuts.
+
 **2026-12-20, glacial troughs and rock faces** (engineering choices for visual review)
 
 - Use the survey's accumulated ice scour and the area draining through a valley to set the width of its floor. Ice can have crossed a pass even where today's stream is too small to draw from the air. Follow the surveyed drainage through the detailed terrain, leave the river stage and lake levels in place and reserve the narrow V profile for streams where little ice passed.

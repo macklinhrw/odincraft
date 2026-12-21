@@ -429,10 +429,15 @@ tributary_floor :: proc(at: [2]f32, height: f32) -> f32 {
 	return floor
 }
 
+Valley_Wall :: struct {
+	retreat, apron: f32, // horizontal metres
+	gully: f32, // metres cut below the adjacent face
+}
+
 // A resistant spur and its fractures vary the plan of a wall. The
 // two sets of steep joints cut into the same spur at different angles.
 // Coordinates are metres from the survey origin, shared across tiles.
-wall_retreat :: proc(p: [2]f32, cell: f64) -> f32 {
+valley_wall :: proc(p: [2]f32, cell: f64) -> Valley_Wall {
 	q := [2]f64{f64(p.x), f64(p.y)}
 	spur := alpine_wave(q/1740, world_seed + 6601)
 	u := [2]f64{0.92*q.x + 0.39*q.y, 0.92*q.y - 0.39*q.x}
@@ -442,41 +447,79 @@ wall_retreat :: proc(p: [2]f32, cell: f64) -> f32 {
 		rift := abs(alpine_wave(q/[2]f64{218, 306}, world_seed + 6603))
 		cut += 32*w*(max(1 - 2.3*rift, 0) - 0.35)
 	}
-	return cut
+	// The broad fractures have a longer apron at their foot.
+	weathering := alpine_wave(q/3150, world_seed + 6604)
+	broken := smoothstep(-0.70, 0.76, 0.55*spur + 0.58*weathering + 0.18*(0.4 - joint))
+	// Continue the drainage grooves on the same fall line as the
+	// uncut hillside. Smaller ravines die out on the open apron.
+	gully: f32
+	if w := band(350, cell); w > 0 {
+		at := p/1000
+		gradient, _ := continental_flank(at)
+		if grade := linalg.length(gradient); grade > 0.07 {
+			fall := gradient/grade
+			world := world_of(at)
+			trunk := flank_gully(world.x, world.y, fall)
+			gully = 48*w*smoothstep(0.52, 0, trunk)
+			if fine := band(106, cell); fine > 0 {
+				gully += 17*fine*smoothstep(0.42, 0, flank_rill(world.x, world.y, fall))
+			}
+			gully *= smoothstep(0.07, 0.44, grade)
+		}
+	}
+	return {cut, 35 + 370*broken, gully}
 }
 
 // A gently inclined sediment floor, a skirt of fallen rock and a
 // parabolic wall. Close the ends faster than the sides so a lower
 // downstream sample cannot leave a step across the valley.
-ice_section :: proc(s: Ice_Reach, p: [2]f32, retreat, height: f32) -> f32 {
+ice_section :: proc(s: Ice_Reach, p: [2]f32, rock: Valley_Wall, height: f32, talus: ^f32 = nil) -> f32 {
 	d := s.b.p - s.a.p
 	a := p - s.a.p
 	len2 := max(linalg.dot(d, d), 1)
 	u := linalg.dot(a, d)/len2
 	t := clamp(u, 0, 1)
 	dist := linalg.length(a - t*d)
+	if talus != nil do talus^ = 0
 	if dist >= ICE_RADIUS do return height
 	ice := math.lerp(s.a.strength, s.b.strength, t)
 	bed := math.lerp(s.a.bed, s.b.bed, t)
 	width := math.lerp(s.a.width, s.b.width, t)
-	rise := max(dist - max(width + ice*retreat, 0.40*width), 0)
+	rise := max(dist - max(width + ice*rock.retreat, 0.40*width), 0)
 	end := u - t
-	wall := bed + 0.022*dist + rise*(0.32 + rise/350) + end*end*len2/425
-	weight := smoothstep(0, 0.65, ice)*smoothstep(ICE_RADIUS, 1100, dist)
+	// Continue the toe up to the foot of the cliff. The rock
+	// steepens from there, matching both height and slope at the join.
+	face := max(rise - ice*rock.apron, 0)
+	// Carry on along the tangent once the wall is steep. Letting
+	// the parabola run to the rim leaves a second, steeper cliff.
+	bend := min(face, 195 - 0.34*rock.apron)
+	FLOOR_GRADE :: 0.022
+	wall := bed + FLOOR_GRADE*dist + (REPOSE - FLOOR_GRADE)*rise + bend*(2*face - bend)/410 + end*end*len2/425
+	wall -= ice*rock.gully*smoothstep(75, 320, rise)
+	weight := smoothstep(0, 0.65, ice)*smoothstep(ICE_RADIUS, 1060, dist)
+	if talus != nil {
+		// Fans spread below the chutes and thin out towards the floor.
+		toe := rise/max(ice*rock.apron, 1)
+		talus^ = weight*smoothstep(0, 24, height - wall)*smoothstep(0.12, 1, toe)*
+			smoothstep(195, 0, face)*(0.51 + 0.49*smoothstep(8, 50, rock.gully))
+	}
 	return math.lerp(height, min(wall, height), weight)
 }
 
-valley_section :: proc(at: [2]f32, height: f32, cell: f64, slope: ^[2]f32 = nil) -> f32 {
+valley_section :: proc(at: [2]f32, height: f32, cell: f64, slope: ^[2]f32 = nil, talus: ^f32 = nil) -> f32 {
+	if talus != nil do talus^ = 0
 	floor := tributary_floor(at, height)
 	far_rivers_init()
 	fr := &far_rivers
 	p := at*1000
 	candidates := reaches_at(&fr.troughs, p)
 	if len(candidates) == 0 do return floor
-	retreat := wall_retreat(p, cell)
+	rock := valley_wall(p, cell)
 	best := i32(-1)
 	for j in candidates {
-		if cut := ice_section(fr.ice[j], p, retreat, height); cut < floor {
+		cover: f32
+		if cut := ice_section(fr.ice[j], p, rock, height, &cover if talus != nil else nil); cut < floor {
+			if talus != nil do talus^ = cover
 			best, floor = j, cut
 		}
 	}
@@ -488,8 +531,8 @@ valley_section :: proc(at: [2]f32, height: f32, cell: f64, slope: ^[2]f32 = nil)
 			v: [2]f32
 			v[axis] = step
 			dh := slope^[axis]*step
-			lo := ice_section(fr.ice[best], p - v, wall_retreat(p - v, cell), height - dh)
-			hi := ice_section(fr.ice[best], p + v, wall_retreat(p + v, cell), height + dh)
+			lo := ice_section(fr.ice[best], p - v, valley_wall(p - v, cell), height - dh)
+			hi := ice_section(fr.ice[best], p + v, valley_wall(p + v, cell), height + dh)
 			slope^[axis] = (hi - lo)/(2*step)
 		}
 	}
@@ -501,7 +544,7 @@ valley_section :: proc(at: [2]f32, height: f32, cell: f64, slope: ^[2]f32 = nil)
 // The local river pass cuts its own narrower wet channel below this bank.
 @(private="file")
 Valley_Floor :: struct {
-	height, weight, channel, bedrock: f32,
+	height, weight, channel, bedrock, talus: f32,
 }
 
 @(private="file")
@@ -517,7 +560,8 @@ tile_valley_floors :: proc(g: ^Grid) -> []Valley_Floor {
 			mh, _, area, sed := tile_macro_smooth(wx, wz)
 			weight := max(smoothstep(4, 28, area), 0.75*smoothstep(10, 28, sed))
 			at := known_point(wx, wz)
-			cut := valley_section(at, mh, f64(g.d))
+			talus: f32
+			cut := valley_section(at, mh, f64(g.d), talus = &talus if g.d == LAND_CELL else nil)
 			if cut < mh {
 				mh = cut
 				weight = 1
@@ -539,7 +583,7 @@ tile_valley_floors :: proc(g: ^Grid) -> []Valley_Floor {
 				surface := far_ground(wx, wz, f64(g.d))
 				bedrock = max(surface - 24, 0)*smoothstep(100, 300, mh)
 			}
-			s.floors[c] = {max(mh, 0.25), weight, channel, bedrock}
+			s.floors[c] = {max(mh, 0.25), weight, channel, bedrock, talus*(1 - channel)}
 		}
 	})
 	return floors
@@ -909,6 +953,7 @@ tile_crop :: proc(old: ^Grid) -> ^Grid {
 	swap_crop(&land.table, old_n, new_n, off)
 	swap_crop(&land.soil, old_n, new_n, off)
 	swap_crop(&land.valley, old_n, new_n, off)
+	if len(land.talus) > 0 do swap_crop(&land.talus, old_n, new_n, off)
 	swap_crop(&land.slid, old_n, new_n, off)
 	swap_crop(&land.lake, old_n, new_n, off)
 	swap_crop(&land.swell, old_n, new_n, off)
@@ -1076,6 +1121,13 @@ tile_form_phases :: proc(tx, tz: i32, bands: [8]^Tile_Band, out: ^Formed, out_ba
 		g.lift = p.uplift
 		floors := tile_valley_floors(g)
 		defer delete(floors)
+		if g.d == LAND_CELL {
+			for f, c in floors {
+				if f.talus <= 0 do continue
+				if len(land.talus) == 0 do land.talus = make([]f32, len(floors))
+				land.talus[c] = f.talus
+			}
+		}
 		tile_held_apply(g, pi)
 		// Initial route to discover valley cells along the rim, then bind Macro upstream inflows.
 		route(g)
@@ -1206,7 +1258,7 @@ tile_free :: proc(f: ^Formed) {
 	delete(f.land.facing); delete(f.land.hump); delete(f.land.inland); delete(f.land.sun); delete(f.land.exposed)
 	delete(f.land.above); delete(f.land.table); delete(f.land.soil)
 	delete(f.land.flora); delete(f.land.community); delete(f.land.age)
-	delete(f.land.valley); delete(f.land.slid); delete(f.land.lake)
+	delete(f.land.valley); delete(f.land.talus); delete(f.land.slid); delete(f.land.lake)
 	delete(f.land.swell); delete(f.land.surf); delete(f.land.supply); delete(f.land.lifted)
 	delete(f.land.pebble); delete(f.land.mouth); delete(f.land.rain)
 	delete(f.land.hydro); delete(f.land.flow)

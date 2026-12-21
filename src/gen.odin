@@ -371,6 +371,7 @@ Ground :: struct {
 	water:    f32,   // level of the river or sea standing here, or NO_WATER
 	cover:    Mat,   // river gravel, the loose rock lying under a face, or the stones of a shore; Air for none
 	fallen:   f32,   // depth of the loose rock fallen from a face, under any gravel
+	rockfall: f32,   // fraction of the slope swept by debris below a glacial wall
 	laid:     f32,   // depth of the sand or stones the waves have laid on a shore
 }
 
@@ -466,6 +467,15 @@ joint_depth :: proc(x, z, cell: f64, strike: [2]f32, gap: f32) -> f32 {
 	return open*min(5 + gap, 8)*max(smoothstep(0.34, 0.06, a), 0.70*smoothstep(0.25, 0.03, b))
 }
 
+// Mobile stone settles on the apron. Patches of soil survive between
+// the fans. On a steep face the rock below is exposed instead.
+talus_depth :: proc(wx, wz, cell: f64, cover, grade: f32) -> f32 {
+	held := cover*smoothstep(0.26, 0.59, grade)*smoothstep(1.14, 0.76, grade)
+	if held <= 0 do return 0
+	patch := fbm(wx, wz, 104, cell, 3, world_seed + 6640) + 0.55*fbm(wx, wz, 21, cell, 2, world_seed + 6641)
+	return 3*max(0, held - clamp(0.63 + 0.62*patch, 0.08, 0.95))
+}
+
 // The ground at a point as seen at a cell size.
 ground :: proc(x, z, cell: f64) -> (g: Ground) {
 	l, steep, under := shaped(x, z, cell)
@@ -533,6 +543,13 @@ ground :: proc(x, z, cell: f64) -> (g: Ground) {
 		g.water, g.still = lake.level, true
 	}
 	g.steep = steep*l.rise
+	if len(land.talus) > 0 && g.fallen == 0 && g.water == NO_WATER && !gravel && g.laid == 0 {
+		g.rockfall = land_at(land.talus, land.n, x, z)
+		if g.rockfall > 0 {
+			g.fallen = talus_depth(hx, hz, cell, g.rockfall, g.steep)
+			if g.fallen > 0 do g.cover = MATERIALS[rock_in(g.h - 0.5, under, rock_level(cell))].loose
+		}
+	}
 	if g.laid > 0 do g.cover = MATERIALS[rock_in(g.h - g.laid - 0.5, under, rock_level(cell))].loose
 	if gravel do g.cover = .Gravel
 	// At the mouth of a short steep stream, the blocks its floods rolled there, as large as its rock

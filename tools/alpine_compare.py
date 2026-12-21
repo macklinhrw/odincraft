@@ -114,15 +114,30 @@ def valley_widths(h, name):
         # A tributary beyond the nearest divide may be lower.
         bed = np.argmin(np.where(abs(across[0]) <= 560, line, np.inf))
         row = {"window": name, "offset_m": offset}
+        # Keep the outward-rounded widths for comparison with the earlier
+        # survey. For angles, interpolate within the last 16 m interval on
+        # each bank. Adding the widths would hide one very steep wall.
+        banks = ("west_or_north", "east_or_south")
+        reaches = {}
         for rise in (15, 50, 150, 400, 800):
             width = 0
-            for side in (line[bed::-1], line[bed:]):
-                hits = np.flatnonzero(side > line[bed] + rise)
+            for bank, side in zip(banks, (line[bed::-1], line[bed:])):
+                level = line[bed] + rise
+                hits = np.flatnonzero(side > level)
                 if not len(hits):
                     width = np.nan
-                    break
-                width += 16 * hits[0]
+                    reaches[bank, rise] = np.nan
+                    continue
+                k = hits[0]
+                width += 16 * k
+                fraction = (level - side[k - 1]) / (side[k] - side[k - 1])
+                reaches[bank, rise] = 16 * (k - 1 + fraction)
             row[f"width_at_{rise}m"] = width
+        for low, high in ((50, 150), (150, 400), (400, 800)):
+            for bank in banks:
+                run = reaches[bank, high] - reaches[bank, low]
+                angle = np.degrees(np.arctan2(high - low, run))
+                row[f"{bank}_{low}_{high}_deg"] = round(float(angle), 2)
         yield row
 
 
